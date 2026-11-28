@@ -116,6 +116,7 @@ Done when: 20 hosts in the list cause **zero** connections; opening/closing/swit
 
 | P | Feature | Spec |
 |---|---|---|
+| ✅ P0 | Independent Windows/macOS/Ubuntu release builds with per-platform manifests and compatible legacy updates; Ubuntu x64 packaging and CI (runtime verification pending) | [U] |
 | ✅ P0 | Auto-update: signed updates from GitHub Releases + `latest.json`, banner with notes, check on start (can be off), CI release workflow | [A] §2, [U] |
 | P2 | Paid code signing (Windows certificate, Apple notarization) — optional, removes the first-install warning | [U] §1.1 |
 | ✅ P0 | Settings page (refresh defaults, theme, fonts, shortcuts, auto-lock time, logs, triggers, hotkey, about) | [D] §11 |

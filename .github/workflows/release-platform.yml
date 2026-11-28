@@ -1,0 +1,88 @@
+name: Build release platform
+on:
+  workflow_call:
+    inputs:
+      platform:
+        type: string
+        required: true
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: true
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: true
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ${{ inputs.platform == 'windows' && 'windows-latest' || inputs.platform == 'macos' && 'macos-latest' || 'ubuntu-22.04' }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: prepare
+        uses: actions/github-script@v7
+        env:
+          PLATFORM: ${{ inputs.platform }}
+        with:
+          script: |
+            const { prepare } = require('./.github/scripts/release.cjs');
+            await prepare({ github, context, core, platform: process.env.PLATFORM });
+      - uses: actions/setup-node@v4
+        if: steps.prepare.outputs.ready != 'true'
+        with:
+          node-version: 22
+          cache: npm
+      - name: Ubuntu build dependencies
+        if: inputs.platform == 'ubuntu' && steps.prepare.outputs.ready != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev patchelf libfuse2
+      - name: Rust toolchain
+        if: steps.prepare.outputs.ready != 'true'
+        shell: bash
+        run: |
+          rustup toolchain install
+          if [ "${{ inputs.platform }}" = "macos" ]; then rustup target add aarch64-apple-darwin x86_64-apple-darwin; fi
+      - uses: Swatinem/rust-cache@v2
+        if: steps.prepare.outputs.ready != 'true'
+        with:
+          workspaces: ". -> target"
+      - run: npm ci
+        if: steps.prepare.outputs.ready != 'true'
+      - run: npm run typecheck
+        if: steps.prepare.outputs.ready != 'true'
+      - run: npm --workspace apps/desktop run test
+        if: steps.prepare.outputs.ready != 'true'
+      - run: cargo test -p rookery-core
+        if: steps.prepare.outputs.ready != 'true'
+      - id: bundles
+        if: steps.prepare.outputs.ready != 'true'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        with:
+          # Uploading and shared manifests are handled separately, never by parallel builders.
+          includeUpdaterJson: false
+          args: ${{ inputs.platform == 'windows' && '--bundles nsis' || inputs.platform == 'macos' && '--target universal-apple-darwin' || '--bundles deb,appimage' }}
+      - name: Sign Debian package for the Debian updater target
+        if: inputs.platform == 'ubuntu' && steps.prepare.outputs.ready != 'true'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APP_VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          for package in target/release/bundle/deb/*.deb; do
+            npm run tauri -- signer sign --app-version "$APP_VERSION" "$package"
+          done
+      - name: Upload complete signed platform
+        if: steps.prepare.outputs.ready != 'true'
+        uses: actions/github-script@v7
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          RELEASE_ID: ${{ steps.prepare.outputs.release-id }}
+          ARTIFACT_PATHS: ${{ steps.bundles.outputs.artifactPaths }}
+        with:
+          script: |
+            const { upload } = require('./.github/scripts/release.cjs');
+            await upload({ github, context, platform: process.env.PLATFORM,
+              releaseId: process.env.RELEASE_ID, artifactPaths: process.env.ARTIFACT_PATHS });

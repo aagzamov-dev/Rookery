@@ -4,6 +4,9 @@ The release workflow copies the section for the version (e.g. `## 0.7.0`), plus 
 
 ## 1.2.0
 
+- **Platform releases:** one version with independent Windows, macOS and Ubuntu builds. Downloads appear when ready; failed platforms can retry without rebuilding completed ones. New apps use platform-specific signed update manifests; the legacy endpoint remains coherent for existing clients.
+- **Ubuntu:** x64 `.deb` and AppImage packaging on Ubuntu 22.04, Linux CI checks, atomic local renames without replacement, and Ubuntu install/download guidance. Device PIN needs a desktop keyring; use **Show in folder** instead of backup file clipboard copying. Ubuntu runtime and live publishing remain unverified locally.
+
 - **Docker Images tab:** next to Containers. All images newest first with size, created time and an **In use** badge naming the containers that use each one; search, an **Unused** filter and Refresh. Select images to **Download** them as one `.tar` or `.tar.gz` (restore with `docker load -i`; streams to disk with progress and Cancel, appears complete or not at all) or **Delete** them (`docker rmi`, never forced; images still in use are named and refused). **Clean up** removes dangling or all unused images and shows the space freed.
 
 - **Import images:** pick a `.tar` / `.tar.gz` made with `docker save`. The file is checked on this computer before anything is sent: it lists the image names, warns about each name that already exists on the server (and says when it is the same image, unchanged), and refuses damaged or crafted files. On a server it checks free disk space (including Docker's peak need), uploads to a temporary file, runs `docker load` and always removes the temporary file, also on failure or Cancel. Works with auto sudo.

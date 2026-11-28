@@ -1,170 +1,23 @@
-# Release (docs/06-AUTO-UPDATE.md): only pushing a tag `vX.Y.Z` releases. The tag must match
-# the version in crates/rookery-tauri/tauri.conf.json; it is built for Windows + macOS, its
-# update files are signed, and a GitHub Release with `latest.json` is published (installed
-# apps update from it). Pushes to main never release (they only run CI). A version that is
-# already released is skipped.
-#
-# Needs two repository secrets (Settings → Secrets and variables → Actions):
-#   TAURI_SIGNING_PRIVATE_KEY           contents of ~/.tauri/rookery-updater.key
-#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  contents of ~/.tauri/rookery-updater.key.password
-name: Release
-
+# Serialized publication after ANY platform finishes. The build workflows are independent;
+# pending publisher runs may coalesce because every invocation rescans all completed builds.
+name: Publish release
 on:
-  push:
-    tags: ["v*"]
-
+  workflow_run:
+    workflows: [Release Windows, Release macOS, Release Ubuntu]
+    types: [completed]
 permissions:
   contents: write
-
-# One release run at a time.
 concurrency:
-  group: release
+  group: release-publisher
   cancel-in-progress: false
-
 jobs:
-  version:
-    runs-on: ubuntu-latest
-    outputs:
-      tag: ${{ steps.v.outputs.tag }}
-      version: ${{ steps.v.outputs.version }}
-      release: ${{ steps.v.outputs.release }}
-      since: ${{ steps.v.outputs.since }}
-    steps:
-      - uses: actions/checkout@v4
-      - id: v
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const fs = require("fs");
-            const version = JSON.parse(fs.readFileSync("crates/rookery-tauri/tauri.conf.json", "utf8")).version;
-            const tag = `v${version}`;
-            if (context.ref !== `refs/tags/${tag}`) {
-              core.setFailed(`Tag ${context.ref.slice(10)} does not match the app version ${version} (tauri.conf.json).`);
-              return;
-            }
-            let published = false;
-            try {
-              const { data } = await github.rest.repos.getReleaseByTag({ owner: context.repo.owner, repo: context.repo.repo, tag });
-              published = !data.draft;
-            } catch (e) {
-              if (e.status !== 404) throw e;
-            }
-            if (published) core.notice(`${tag} is already released: nothing to do.`);
-            // The notes cover every version since the last published release (one may have been skipped).
-            let since = "";
-            try {
-              const { data } = await github.rest.repos.getLatestRelease({ owner: context.repo.owner, repo: context.repo.repo });
-              since = data.tag_name.replace(/^v/, "");
-            } catch (e) {
-              if (e.status !== 404) throw e;
-            }
-            core.setOutput("since", since);
-            core.setOutput("tag", tag);
-            core.setOutput("version", version);
-            core.setOutput("release", published ? "false" : "true");
-
-  create-release:
-    needs: version
-    if: needs.version.outputs.release == 'true'
-    runs-on: ubuntu-latest
-    outputs:
-      id: ${{ steps.release.outputs.result }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Release notes (.github/release-notes.md + docs/CHANGELOG.md)
-        env:
-          TAG: ${{ needs.version.outputs.tag }}
-          VERSION: ${{ needs.version.outputs.version }}
-          SINCE: ${{ needs.version.outputs.since }}
-        run: |
-          # The section of this version, plus older ones down to the last release (as "### x.y.z").
-          awk -v v="$VERSION" -v since="$SINCE" '
-            /^## / {
-              h = substr($0, 4)
-              if (started && (h == since || since == "")) exit
-              if (!started) { if (h == v) started = 1; next }
-              print "### " h; next
-            }
-            started { print }
-          ' docs/CHANGELOG.md > changes.md
-          [ -s changes.md ] || echo "See docs/CHANGELOG.md." > changes.md
-          awk -v version="$VERSION" -v tag="$TAG" '
-            /\{\{CHANGES\}\}/ { while ((getline line < "changes.md") > 0) print line; next }
-            { gsub(/\{\{VERSION\}\}/, version); gsub(/\{\{TAG\}\}/, tag); print }
-          ' .github/release-notes.md > notes.md
-          cat notes.md
-      - id: release
-        uses: actions/github-script@v7
-        env:
-          TAG: ${{ needs.version.outputs.tag }}
-        with:
-          script: |
-            const fs = require("fs");
-            const tag = process.env.TAG;
-            const { owner, repo } = context.repo;
-            // A draft left by a failed run is replaced (it was never published).
-            const { data: list } = await github.rest.repos.listReleases({ owner, repo, per_page: 30 });
-            for (const r of list.filter((r) => r.draft && r.tag_name === tag)) {
-              await github.rest.repos.deleteRelease({ owner, repo, release_id: r.id });
-            }
-            const { data } = await github.rest.repos.createRelease({
-              owner,
-              repo,
-              tag_name: tag,
-              target_commitish: context.sha,
-              name: `Rookery ${tag}`,
-              body: fs.readFileSync("notes.md", "utf8"),
-              draft: true,
-              prerelease: false,
-            });
-            return data.id;
-
-  build:
-    needs: [version, create-release]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            args: --bundles nsis
-          - os: macos-latest
-            args: --target universal-apple-darwin
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-      - name: Rust toolchain (from rust-toolchain.toml)
-        shell: bash
-        run: |
-          rustup toolchain install
-          if [ "${{ matrix.os }}" = "macos-latest" ]; then rustup target add aarch64-apple-darwin x86_64-apple-darwin; fi
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ". -> target"
-      - run: npm ci
-      - uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          releaseId: ${{ needs.create-release.outputs.id }}
-          args: ${{ matrix.args }}
-
   publish:
-    needs: [create-release, build]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
+      # workflow_run uses trusted default-branch code, never code/artifacts executed from a build.
+      - uses: actions/checkout@v4
       - uses: actions/github-script@v7
         with:
           script: |
-            // The release was a draft until both builds were attached.
-            await github.rest.repos.updateRelease({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              release_id: ${{ needs.create-release.outputs.id }},
-              draft: false,
-            });
+            const { publish } = require('./.github/scripts/release.cjs');
+            await publish({ github, context });

@@ -10,10 +10,13 @@
 
 | Platform | File |
 |---|---|
-| **Windows 10 / 11** (64-bit) | [Rookery_{{VERSION}}_x64-setup.exe](https://github.com/aagzamov-dev/Rookery/releases/download/{{TAG}}/Rookery_{{VERSION}}_x64-setup.exe) |
-| **macOS** (Apple Silicon & Intel) | [Rookery_{{VERSION}}_universal.dmg](https://github.com/aagzamov-dev/Rookery/releases/download/{{TAG}}/Rookery_{{VERSION}}_universal.dmg) |
+| **Windows 10 / 11** (64-bit) | [Windows installer (.exe)](https://aagzamov-dev.github.io/Rookery/#install) |
+| **Ubuntu 22.04+** (x64) | [Ubuntu package (.deb) or AppImage](https://aagzamov-dev.github.io/Rookery/#install) |
+| **macOS** (Apple Silicon & Intel) | [Universal macOS disk image (.dmg)](https://aagzamov-dev.github.io/Rookery/#install) |
 
-**Already using Rookery?** You don't need to download anything. The app offers this update on its next start, or use **Settings › About › Check for updates**. Your servers, logins and settings are kept.
+Platform downloads appear as each build finishes. If your platform is still building, use its previous download from the [download page](https://aagzamov-dev.github.io/Rookery/#install).
+
+**Already using Rookery?** You don't need to download anything. The app offers this update when its platform is ready (older clients wait for Windows and macOS to finish), or use **Settings › About › Check for updates**. Your servers, logins and settings are kept.
 
 ## First install
 
@@ -23,6 +26,7 @@
   xattr -dr com.apple.quarantine "/Applications/Rookery.app"
   ```
   It removes the "downloaded from the internet" mark that makes macOS block unsigned apps. Updates afterwards install normally.
+- **Ubuntu:** install the `.deb` with `sudo apt install ./<downloaded-file>.deb`, or mark the AppImage executable and run it. A desktop session is required; device PIN uses your desktop keyring.
 - **Coming from MobaXterm, PuTTY or `~/.ssh/config`?** The welcome screen imports your servers.
 - **Using Rookery on another computer?** Open **Backup & sync** and choose the same sync folder and password.
 

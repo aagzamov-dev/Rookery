@@ -1,4 +1,4 @@
-# 03 — Desktop Features (Windows & macOS)
+# 03 — Desktop Features (Windows, macOS & Ubuntu)
 
 Every section says **when it loads**, **what it keeps**, and **what it costs the server**. If a section does not say "loads on open", it loads only when the user opens it.
 
@@ -358,3 +358,5 @@ Look at a database and fix a problem quickly, on production too. Spec: [07-SQL-C
 - **Find databases on this PC**: tries 127.0.0.1 on 3306, 3307, 5432, 5433 (300 ms each, in parallel) and the ports local Docker containers publish (`docker ps`). It reads the server's greeting, so it says "MariaDB 10.4.32" or "MySQL 8.4", and only lists ports that answer like a database. Each row: **Add MySQL on localhost:3306?** (XAMPP / Laragon: root without a password; Postgres: `postgres`; Docker: user / database from the container) or **Open** when it is already saved.
 - **History** (toolbar → History): every run of this connection, newest first, with ✓ / ✗, rows and time. Click puts it into the editor, ▶ runs it, 🔖 saves it as a snippet. Local only (never synced or backed up), the last 200 per connection, **Clear** per connection; deleting a saved connection deletes its history. Scripts that mention a password (`PASSWORD`, `IDENTIFIED BY`) are not kept.
 - **SQL snippets**: **Save as snippet** (toolbar; the selection or the whole editor) and the panel's **Snippets** tab (click = into the editor, ▶ = run). They are a separate kind on the Snippets page ("SQL query"): no alias, hotkey or scope, and terminals, the palette and container quick commands never run them.
+
+Ubuntu 22.04+ x64 packages are built as `.deb` and AppImage. Local rename uses an atomic no-replace operation. Backup file clipboard copying is unavailable on Linux; use **Show in folder**. Device PIN uses the desktop Secret Service keyring. Ubuntu desktop runtime checks remain pending; see [release scope and verification](06-AUTO-UPDATE.md#ubuntu-scope-and-verification).

@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Rookery: a calm SSH and server manager for Windows and macOS</title>
-<meta name="description" content="Rookery is a free, open-source SSH client and server manager for Windows and macOS: terminal, SFTP files, Docker, logs, PostgreSQL / MySQL and a safe file editor, one tab per server, stored encrypted on your computer.">
+<title>Rookery: a calm SSH and server manager for Windows, macOS and Ubuntu</title>
+<meta name="description" content="Rookery is a free, open-source SSH client and server manager for Windows, macOS and Ubuntu: terminal, SFTP files, Docker, logs, PostgreSQL / MySQL and a safe file editor, one tab per server, stored encrypted on your computer.">
 <link rel="canonical" href="https://aagzamov-dev.github.io/Rookery/">
 <meta name="theme-color" content="#1B2230">
 <meta name="color-scheme" content="dark">
@@ -13,7 +13,7 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Rookery">
 <meta property="og:title" content="Rookery: all your servers in one calm app">
-<meta property="og:description" content="Free, open-source SSH client and server manager for Windows and macOS. Terminal, files, Docker, logs, databases and a safe file editor.">
+<meta property="og:description" content="Free, open-source SSH client and server manager for Windows, macOS and Ubuntu. Terminal, files, Docker, logs, databases and a safe file editor.">
 <meta property="og:url" content="https://aagzamov-dev.github.io/Rookery/">
 <meta property="og:image" content="https://aagzamov-dev.github.io/Rookery/screenshots/dashboard.png">
 <meta name="twitter:card" content="summary_large_image">
@@ -30,7 +30,7 @@
   "name": "Rookery",
   "description": "A calm, fast SSH client and server manager: terminal, SFTP files, Docker, logs, PostgreSQL and MySQL, and a safe remote file editor. One tab per server, everything stored encrypted on your own computer.",
   "applicationCategory": "DeveloperApplication",
-  "operatingSystem": "Windows 10, Windows 11, macOS",
+  "operatingSystem": "Windows 10, Windows 11, macOS, Ubuntu 22.04 or newer (x64)",
   "url": "https://aagzamov-dev.github.io/Rookery/",
   "downloadUrl": "https://github.com/aagzamov-dev/Rookery/releases/latest",
   "image": "https://aagzamov-dev.github.io/Rookery/screenshots/dashboard.png",
@@ -49,10 +49,11 @@
     { "@type": "Question", "name": "Does Rookery send my data anywhere?", "acceptedAnswer": { "@type": "Answer", "text": "No. It only connects to your own servers. Sync between your computers uses a folder you choose." } },
     { "@type": "Question", "name": "Why does macOS say Rookery is damaged?", "acceptedAnswer": { "@type": "Answer", "text": "Apple shows this for apps without a paid Apple Developer account. Run xattr -dr com.apple.quarantine \"/Applications/Rookery.app\" once in Terminal and it opens normally." } },
     { "@type": "Question", "name": "Can I import my servers from MobaXterm or PuTTY?", "acceptedAnswer": { "@type": "Answer", "text": "Yes. The welcome screen imports MobaXterm sessions, PuTTY and ~/.ssh/config." } },
-    { "@type": "Question", "name": "Is there a Linux or phone version?", "acceptedAnswer": { "@type": "Answer", "text": "Not yet. Rookery runs on Windows 10 / 11 and macOS (Apple Silicon and Intel)." } }
+    { "@type": "Question", "name": "Is there a Linux or phone version?", "acceptedAnswer": { "@type": "Answer", "text": "Rookery supports Ubuntu 22.04 and newer (x64), Windows and macOS. Phone versions are not available yet." } }
   ]
 }
 </script>
+<script src="downloads.js"></script>
 <script src="main.js" defer></script>
 </head>
 <body>
@@ -86,13 +87,13 @@
 
 <!-- Hero: the download -->
 <section class="hero wrap" id="top">
-  <p class="pill"><span class="dot" aria-hidden="true"></span>Free and open source · Windows and macOS</p>
+  <p class="pill"><span class="dot" aria-hidden="true"></span>Free and open source · Windows, macOS and Ubuntu</p>
   <h1>All your servers in one calm app.</h1>
   <p class="lead">Terminal, files, Docker, logs, databases and a safe file editor. One tab per server. Everything stays encrypted on your computer.</p>
 
   <p class="phone-note" hidden>
     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
-    <span>Rookery is a desktop app. Open this page on your Windows or Mac computer to install it.</span>
+    <span>Rookery is a desktop app. Open this page on your Windows, Mac or Ubuntu computer to install it.</span>
     <button class="btn btn-ghost btn-sm" type="button" data-copy-link>Copy link</button>
   </p>
 
@@ -106,7 +107,8 @@
       Download for macOS
     </a>
   </div>
-  <p class="meta"><span data-version>Latest version</span> · Windows 10 / 11 · macOS (Apple Silicon and Intel) · <a href="https://github.com/aagzamov-dev/Rookery/releases">All releases</a></p>
+  <p><a class="btn btn-outline" data-dl="ubuntu" href="https://github.com/aagzamov-dev/Rookery/releases/latest">Download for Ubuntu</a></p>
+  <p class="meta"><span data-version>Latest version</span> · Windows 10 / 11 · macOS (Apple Silicon and Intel) · Ubuntu 22.04+ (x64) · <a href="https://github.com/aagzamov-dev/Rookery/releases">All releases</a></p>
 </section>
 
 <!-- Slider: a tour of the app -->
@@ -249,6 +251,7 @@
         <li>Run it. No admin rights needed.</li>
         <li>If Windows warns: <b>More info → Run anyway</b>.</li>
       </ol>
+      <p class="small" data-download-status="windows"></p>
       <a class="btn btn-outline" data-dl="windows" href="https://github.com/aagzamov-dev/Rookery/releases/latest">Download for Windows</a>
     </article>
     <article class="panel">
@@ -261,7 +264,20 @@
         <li>Open Rookery.</li>
       </ol>
       <p class="small">Why? Apple warns about apps without a paid developer account. Rookery doesn’t have one yet. The app is not damaged.</p>
+      <p class="small" data-download-status="mac"></p>
       <a class="btn btn-outline" data-dl="mac" href="https://github.com/aagzamov-dev/Rookery/releases/latest">Download for macOS</a>
+    </article>
+    <article class="panel">
+      <h3 class="os">Ubuntu 22.04+ <span class="small">64-bit Intel / AMD</span></h3>
+      <ol class="steps">
+        <li>Download the .deb package.</li>
+        <li>In its download folder, run <code>sudo apt install ./&lt;downloaded-file&gt;.deb</code> (use the downloaded filename).</li>
+        <li>Open Rookery from your applications.</li>
+      </ol>
+      <p class="small">A desktop session is required. Device PIN uses your desktop keyring. AppImage is also available; mark it executable before opening it. AppImage may need <code>libfuse2</code> (22.04) or <code>libfuse2t64</code> (24.04+).</p>
+      <p class="small" data-download-status="ubuntu"></p>
+      <a class="btn btn-outline" data-dl="ubuntu" href="https://github.com/aagzamov-dev/Rookery/releases/latest">Download for Ubuntu (.deb)</a>
+      <a data-dl="appimage" href="https://github.com/aagzamov-dev/Rookery/releases/latest">Download AppImage</a>
     </article>
   </div>
 </section>
@@ -288,7 +304,7 @@
     <details><summary>Does it send my data anywhere?</summary><p>No. It only connects to your own servers. Sync between your computers uses a folder you choose.</p></details>
     <details><summary>Why does macOS say the app is damaged?</summary><p>Apple shows this for apps without a paid developer account. Run the command from <a href="#install">Install</a> once and it opens normally.</p></details>
     <details><summary>Can I bring my servers from MobaXterm or PuTTY?</summary><p>Yes. The welcome screen imports MobaXterm, PuTTY and ~/.ssh/config.</p></details>
-    <details><summary>Is there a Linux or phone version?</summary><p>Not yet. Windows and macOS for now.</p></details>
+    <details><summary>Is there a Linux or phone version?</summary><p>Ubuntu 22.04 and newer (x64) is supported. Phone versions are not available yet.</p></details>
   </div>
 </section>
 

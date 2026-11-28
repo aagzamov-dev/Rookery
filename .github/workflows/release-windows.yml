@@ -1,0 +1,17 @@
+name: Release Windows
+on:
+  push:
+    tags: ["v*"]
+  # Select the original version TAG when retrying a platform manually.
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  release:
+    uses: ./.github/workflows/release-platform.yml
+    with:
+      platform: windows
+    secrets: inherit

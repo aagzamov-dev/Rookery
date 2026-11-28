@@ -339,7 +339,7 @@ function FileCard({ onDone, onError }: Notify) {
           <Button className="h-7" onClick={() => void revealItemInDir(saved).catch(onError)}>
             <FolderOpen size={12} /> Show in folder
           </Button>
-          <Button className="h-7" onClick={() => void api.fileCopyToClipboard(saved).then(() => onDone("File copied — paste it into Telegram or any chat.")).catch(onError)}>
+          <Button className="h-7" disabled={/Linux/i.test(navigator.platform)} title={/Linux/i.test(navigator.platform) ? "Use Show in folder to attach this backup on Linux." : undefined} onClick={() => void api.fileCopyToClipboard(saved).then(() => onDone("File copied — paste it into Telegram or any chat.")).catch(onError)}>
             <Copy size={12} /> Copy file
           </Button>
         </div>

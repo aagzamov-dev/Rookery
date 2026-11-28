@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest, macos-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -19,6 +19,12 @@ jobs:
         with:
           node-version: 20
           cache: npm
+      - name: Ubuntu desktop build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev
+      - run: node --test .github/scripts/release.test.cjs site/downloads.test.cjs
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: npm ci

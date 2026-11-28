@@ -1,4 +1,4 @@
-// Self-update (docs/06-AUTO-UPDATE.md): read latest.json from GitHub Releases, verify the
+// Self-update (docs/06-AUTO-UPDATE.md): read the platform manifest from GitHub Releases, verify the
 // signature (done by the plugin with the public key in tauri.conf.json), install, restart.
 import { create } from "zustand";
 import { getVersion } from "@tauri-apps/api/app";
@@ -108,7 +108,7 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
         else if (ev.event === "Progress") set((s) => ({ progress: { done: (s.progress?.done ?? 0) + ev.data.chunkLength, total: s.progress?.total ?? null } }));
         else if (ev.event === "Finished") set({ phase: "installing" });
       });
-      // Windows: the installer closes the app and starts the new one. macOS: restart here.
+      // Windows: the installer closes the app and starts the new one. macOS/Linux: restart here.
       await relaunch();
     } catch (e) {
       set({ phase: "error", error: String(e) });

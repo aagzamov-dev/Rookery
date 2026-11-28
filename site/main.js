@@ -49,46 +49,43 @@
 
   // ------------------------------------------------------------ latest release
 
-  const links = { windows: RELEASES, mac: RELEASES };
-  const files = { windows: "", mac: "" };
+  const links = { windows: RELEASES, mac: RELEASES, ubuntu: RELEASES, appimage: RELEASES };
+  const files = { windows: "", mac: "", ubuntu: "", appimage: "" };
 
-  function apply(version) {
+  function fromReleases(releases) {
+    const { latest, downloads } = globalThis.RookeryDownloads.selectDownloads(releases);
+    for (const [platform, download] of Object.entries(downloads)) {
+      links[platform] = download.url;
+      files[platform] = download.name;
+    }
     $$("[data-dl]").forEach((a) => (a.href = links[a.dataset.dl]));
     $$("[data-dl-again]").forEach((a) => (a.href = links[a.dataset.dlAgain]));
     $$("[data-file]").forEach((s) => files[s.dataset.file] && (s.textContent = files[s.dataset.file]));
-    if (version) $$("[data-version]").forEach((s) => (s.textContent = `Version ${version}`));
-  }
-
-  function fromRelease(rel) {
-    const find = (re) => (rel.assets || []).find((a) => re.test(a.name));
-    const exe = find(/_x64-setup\.exe$/i);
-    const dmg = find(/\.dmg$/i);
-    if (exe) [links.windows, files.windows] = [exe.browser_download_url, exe.name];
-    if (dmg) [links.mac, files.mac] = [dmg.browser_download_url, dmg.name];
-    apply(String(rel.tag_name || "").replace(/^v/, ""));
+    if (latest) $$("[data-version]").forEach((s) => (s.textContent = `Latest version ${latest}`));
+    $$("[data-download-status]").forEach((s) => {
+      const download = downloads[s.dataset.downloadStatus];
+      s.textContent = download
+        ? `Version ${download.version}${download.version !== latest ? ` · ${latest} is building` : ""}`
+        : "Download will appear when the build is ready";
+    });
   }
 
   (async () => {
-    const KEY = "rookery.release";
+    const KEY = "rookery.releases";
     try {
       const cached = JSON.parse(sessionStorage.getItem(KEY) || "null");
-      if (cached && Date.now() - cached.at < 10 * 60 * 1000) return fromRelease(cached.rel);
-    } catch {
-      /* storage blocked: fetch */
-    }
+      if (cached && Date.now() - cached.at < 60 * 1000) fromReleases(cached.releases);
+    } catch { /* storage blocked: fetch */ }
     try {
-      const r = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { headers: { Accept: "application/vnd.github+json" } });
+      const r = await fetch(`https://api.github.com/repos/${REPO}/releases?per_page=100`, { headers: { Accept: "application/vnd.github+json" } });
       if (!r.ok) return;
-      const rel = await r.json();
-      fromRelease(rel);
+      const releases = await r.json();
+      if (!Array.isArray(releases)) return;
+      fromReleases(releases);
       try {
-        sessionStorage.setItem(KEY, JSON.stringify({ at: Date.now(), rel: { tag_name: rel.tag_name, assets: (rel.assets || []).map((a) => ({ name: a.name, browser_download_url: a.browser_download_url })) } }));
-      } catch {
-        /* fine */
-      }
-    } catch {
-      /* offline or rate-limited: the buttons open the releases page */
-    }
+        sessionStorage.setItem(KEY, JSON.stringify({ at: Date.now(), releases }));
+      } catch { /* fine */ }
+    } catch { /* offline or rate-limited: cached links or the releases page remain usable */ }
   })();
 
   // ------------------------------------------------------------ download → steps

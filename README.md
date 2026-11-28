@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Your servers. One workspace.</b><br />
-  SSH terminals, files, Docker, databases and config editing — together in a desktop app for Windows and macOS.
+  SSH terminals, files, Docker, databases and config editing — together in a desktop app for Windows, macOS and Ubuntu.
 </p>
 
 <p align="center">
@@ -35,14 +35,17 @@ Group servers by environment, client or home lab. Switch between them with their
 
 ## Try Rookery
 
-**[Download for Windows or macOS](https://aagzamov-dev.github.io/Rookery/#install)** · [All release files](https://github.com/aagzamov-dev/Rookery/releases/latest)
+**[Download for Windows, macOS or Ubuntu](https://aagzamov-dev.github.io/Rookery/#install)** · [All release files](https://github.com/aagzamov-dev/Rookery/releases/latest)
 
 | Platform | Choose this download |
 |---|---|
 | **Windows 10 / 11, x64** | The `.exe` installer. Installs for your user without administrator access. |
 | **macOS, Apple Silicon or Intel** | The universal `.dmg`. Open it and drag Rookery into Applications. |
+| **Ubuntu 22.04+, x64** | The `.deb` package, or the portable `.AppImage`. A graphical desktop session is required. |
 
 **First-install note:** the app is not yet Windows code-signed or Apple-notarized. Windows may show SmartScreen; macOS may block opening it. The [download page](https://aagzamov-dev.github.io/Rookery/#install) includes the platform-specific steps. Only bypass these warnings for a download you trust from this project's releases. In-app updates are separately verified with Rookery's update signature.
+
+Platform downloads appear independently as their builds finish. The download page keeps the previous download available while another platform builds. Ubuntu device PIN needs an unlocked desktop Secret Service keyring (normally GNOME Keyring); local backup **Copy file** is unavailable, so use **Show in folder** to attach it.
 
 ### Your first connection
 
@@ -113,6 +116,15 @@ cd Rookery
 npm ci
 npm run dev
 ```
+
+On Ubuntu 22.04 or newer, install the native build dependencies first:
+
+```bash
+sudo apt update
+sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev
+```
+
+For AppImage packaging, also install `patchelf` and `libfuse2` (Ubuntu 22.04) or `libfuse2t64` (Ubuntu 24.04+). `npm run build -- --bundles deb,appimage` creates Ubuntu packages; release signing requires the existing Tauri signing key. Native Ubuntu desktop behavior still needs runtime verification; CI now checks compilation and core tests there.
 
 ### Explore with demo data
 

@@ -48,7 +48,7 @@ Migrations with `rusqlite_migration`; schema version stored in `settings`.
 - The same `VK` and format are used by **export files and mobile**, so one vault moves everywhere.
 
 ### 2.2 Fast unlock (PIN / biometrics)
-- The PIN never encrypts the vault. On PIN setup: `PK = argon2id(pin, salt2)`; store `wrap(PK, VK)` **in the OS keychain** (Windows Credential Manager / macOS Keychain / Android Keystore), never on disk.
+- The PIN never encrypts the vault. On PIN setup: `PK = argon2id(pin, salt2)`; store `wrap(PK, VK)` **in the OS keychain** (Windows Credential Manager / macOS Keychain / Ubuntu Secret Service keyring / Android Keystore), never on disk.
 - Unlock with PIN: read keychain entry → unwrap `VK`. A copied `vault.bin` + `rookery.db` is useless without the master password because the PIN-wrapped key only exists in the keychain of that machine/user.
 - Biometrics: keychain item protected by Windows Hello / Touch ID; unlock = OS prompt → `VK`.
 - `VK` lives only in memory, zeroized on lock.
@@ -151,7 +151,7 @@ plaintext = { format:"rookery-data", version:1, groups, hosts, identities (+ the
 - After a merge the UI reloads hosts, snippets, shortcuts and dashboard settings. The title bar briefly shows "Synced · 3 added".
 
 ### 5.4 Backup file
-- **Save backup…** (default name `Rookery backup <device> <date>.rookerybackup`), then **Show in folder** or **Copy file**. Copy file puts the file itself on the clipboard (`Set-Clipboard -LiteralPath` on Windows, `osascript` on macOS) to paste into Telegram.
+- **Save backup…** (default name `Rookery backup <device> <date>.rookerybackup`), then **Show in folder** or **Copy file**. Copy file puts the file itself on the clipboard (`Set-Clipboard -LiteralPath` on Windows, `osascript` on macOS) to paste into Telegram. On Linux, file clipboard copying is unavailable; use **Show in folder** to attach the saved backup.
 - **Import backup…** shows device, date and counts first. It tries the saved sync password, and asks for the password if the file was made with another one.
 
 ### 5.5 Later

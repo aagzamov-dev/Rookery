@@ -1,8 +1,8 @@
-# 06 — Auto-update (TODO, planned for v0.6)
+# 06 — Auto-update and platform releases
 
 Status: **built in v0.6.0**. Only a pushed tag `vX.Y.Z` releases; pushes to `main` never do.
 - App side: `tauri-plugin-updater` (signed), the banner, and Settings › About.
-- CI: `.github/workflows/release.yml` (tag `v*` → Windows NSIS + macOS universal → published Release with `latest.json`) and `ci.yml` (tests on every push).
+- CI: independent `release-windows.yml`, `release-macos.yml`, and `release-ubuntu.yml` build the same version tag through `release-platform.yml`. `release.yml` serializes publication as each platform finishes. `ci.yml` checks Windows, macOS and Ubuntu.
 
 Until a release exists, updates are manual: run the newer `Rookery_x.y.z_x64-setup.exe` over the old one. Data in `%APPDATA%\Rookery` is kept.
 
@@ -31,29 +31,27 @@ build + sign                  latest.json               ◀──(1)── check
 | Needed for auto-update | **Yes** | No (but recommended) |
 | Where | Private key + password: password manager + GitHub secret. Public key: in `tauri.conf.json` | Cert in CI secrets |
 
-### 1.2 `latest.json` (static file, no server code)
-```json
-{
-  "version": "0.2.0",
-  "notes": "Backup to Google Drive, import from ~/.ssh/config…",
-  "pub_date": "2026-11-20T10:00:00Z",
-  "platforms": {
-    "windows-x86_64": { "url": "https://github.com/<org>/rookery/releases/download/v0.2.0/Rookery_0.2.0_x64-setup.exe", "signature": "<contents of .sig>" },
-    "darwin-aarch64": { "url": ".../Rookery_aarch64.app.tar.gz", "signature": "..." },
-    "darwin-x86_64":  { "url": ".../Rookery_x64.app.tar.gz", "signature": "..." }
-  }
-}
-```
-Fixed URL the app checks: `https://github.com/<org>/rookery/releases/latest/download/latest.json`.
+### 1.2 Platform manifests and existing clients
+
+New builds check `https://github.com/aagzamov-dev/Rookery/releases/latest/download/latest-{{target}}-{{arch}}.json`. Tauri substitutes `windows`, `darwin` or `linux` and the machine architecture. Each file has its own real `version`, `notes`, `pub_date`, and `platforms` map. Windows uses the signed NSIS installer, macOS uses the signed universal `.app.tar.gz`, and Linux uses bundle-specific `linux-x86_64-appimage` / `linux-x86_64-deb` entries. The `.deb` is signed explicitly with the same key and its app version.
+
+The first ready platform makes the shared GitHub release public. Before publication, the publisher copies previous platform manifests into that release for platforms still building. Their version and binary remain paired correctly; an old binary is never announced as a newer version. The website also offers each platform's newest completed installer and shows when the latest build is still pending.
+
+Already-installed apps use the original `latest.json` endpoint. This endpoint retains the previous coherent manifest until **both Windows and macOS** finish. Those clients therefore keep their existing update behavior for the transition release; after upgrading, their next update is independent. Downloads are independent immediately. Linux does not delay the legacy manifest. The existing signing key and public key remain unchanged.
+
+Builds upload installers and signatures first and a `ready-<platform>.json` completion marker last. A single publisher reconciles all ready releases, so concurrent builders and coalesced workflow events cannot overwrite another platform's updater entries. Replays skip unchanged manifests, and finishing an older tag never makes it the latest release. A late older-platform build refreshes fallback manifests on newer releases too.
+
+The `workflow_run` publisher executes code from the default branch; merge these workflow/helper changes there **before** creating the next version tag. Marker data is parsed and checked, never executed.
 
 ### 1.3 In the app
-1. **Check.** On start (once a day max), or when the user clicks Settings › About › "Check for updates". This downloads only `latest.json`. The request carries no servers, vault data, IDs or telemetry. If offline, it fails silently.
+1. **Check.** On start (once a day max), or when the user clicks Settings › About › "Check for updates". This downloads only the platform manifest (legacy clients download `latest.json`). The request carries no servers, vault data, IDs or telemetry. If offline, it fails silently.
 2. **Compare.** If the semver is greater than the current version, show a banner: "Update 0.2.0 available · What's new · Update · Later · Skip this version".
 3. **Download.** Show progress in the banner, then download into a temp folder.
 4. **Verify.** Check the signature against the public key compiled into the app. On a mismatch, refuse and show "Update could not be verified". Never install unverified files.
 5. **Install.**
    - Windows: close the app, run the NSIS installer in passive mode (progress bar only), relaunch.
    - macOS: replace the `.app` in place and restart.
+   - Ubuntu: replace the AppImage and restart, or install the signed `.deb` through the system package installer (an administrator prompt may appear).
 6. **After restart.** Run DB migrations (already automatic) and show a toast: "Updated to 0.2.0 — what's new".
 
 ### 1.4 Before installing
@@ -70,7 +68,7 @@ Fixed URL the app checks: `https://github.com/<org>/rookery/releases/latest/down
 - [ ] Add `tauri-plugin-updater` + `tauri-plugin-process` (relaunch), capability permissions, `plugins.updater.pubkey` and `endpoints` in `tauri.conf.json`, and `bundle.createUpdaterArtifacts: true`.
 
 ### CI release pipeline
-- [ ] GitHub Actions workflow with `tauri-action`. On tag `v*`: build Windows (NSIS) + macOS (universal or arm64 + x64), sign updater artifacts, create a GitHub Release with installers, `.sig` files and the generated `latest.json`.
+- [x] Independent platform workflows: Windows NSIS, macOS universal, Ubuntu 22.04 x64 `.deb` + AppImage; signed artifacts, retryable completion markers and serialized per-platform manifests with a compatible legacy `latest.json`.
 - [x] Release notes from docs/CHANGELOG.md through .github/release-notes.md.
 - [ ] Optional: Windows code-signing cert + Apple notarization secrets (removes OS warnings).
 
@@ -107,8 +105,8 @@ Each release:
    ```
    git commit -am "Release x.y.z" && git tag vx.y.z && git push && git push --tags
    ```
-   Only the tag starts a release; pushing `main` alone runs CI only. The tag must match the version in `tauri.conf.json` (otherwise the run fails), and a version that is already published is skipped. Runs never overlap, and a draft left by a failed run is replaced when you push the tag again (`git push --force origin vx.y.z` after moving it).
-4. About 20 minutes later, Releases has the Windows `.exe`, the macOS `.dmg` / `.app.tar.gz`, the `.sig` files and `latest.json`. Installed apps offer the update on their next start (or via "Check for updates").
+   Only the tag starts a release; pushing `main` alone runs CI only. The tag must match the version in `tauri.conf.json`. Each platform uploads independently to the same release. Completed platforms are skipped on retries; do not move a published tag or delete its release.
+4. As each platform finishes, the serialized publisher adds its manifests and makes its downloads available. Other platforms continue building. Existing `latest.json` clients wait for Windows + macOS only; upgraded clients use their platform manifest.
 
 macOS without Apple notarization: the first download shows "damaged / unidentified developer". Run `xattr -dr com.apple.quarantine "/Applications/Rookery.app"` once (it removes the "downloaded from the internet" mark); updates afterwards install normally, because the updater downloads them itself.
 
@@ -121,3 +119,13 @@ Windows without a code-signing certificate: SmartScreen warns on the first insta
 - **Forward only.** To fix a bad release, ship a higher version. Downgrades are not offered; an older build may not open a newer DB.
 - **Data stays.** Updates replace program files only. `%APPDATA%\Rookery` (DB, vault, cache) is never touched by the installer.
 - **Privacy.** The update check is the only request the app makes on its own. Document it in Settings and allow turning it off.
+
+### Retry a failed platform
+
+Use **Actions → Release Windows / Release macOS / Release Ubuntu → Re-run failed jobs**, or **Run workflow** and select the original `vX.Y.Z` tag. Do not move/force-push a published tag and do not delete the shared release. Completed platforms are preserved; pending platforms can finish even after the release is public. A failed publisher can be rerun independently. The same signing secrets are used on all platforms; no new secrets are required.
+
+### Ubuntu scope and verification
+
+Ubuntu 22.04 is the build baseline, x86-64 only. Install `.deb` with `sudo apt install ./<downloaded-file>.deb`; use an executable AppImage for portable installs. AppImage execution may require `libfuse2` (22.04) or `libfuse2t64` (24.04+). A graphical session and a Secret Service keyring (normally GNOME Keyring) are needed for desktop/PIN behavior. Master-password vault access does not depend on PIN setup. Ubuntu local renames use atomic `RENAME_NOREPLACE`; backup file clipboard copying is unavailable, with **Show in folder** retained.
+
+PR CI adds Ubuntu core tests and desktop compilation; release builds also run typecheck, frontend tests and core tests before signing. Local mocked GitHub tests cover independent readiness, coherent legacy manifests, retries, first publication, delayed older tags and late fallback updates. Actual Ubuntu packages, keyring, Wayland/X11, notification/hotkey behavior, administrator-assisted `.deb` updates and GitHub publishing still need validation on their target systems.

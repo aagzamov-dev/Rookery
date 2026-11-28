@@ -186,10 +186,24 @@ fn rename_exclusive(from: &Path, to: &Path) -> Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let from = std::ffi::CString::new(from.as_os_str().as_bytes())
+            .map_err(|_| Error::Other("Invalid path.".into()))?;
+        let to = std::ffi::CString::new(to.as_os_str().as_bytes())
+            .map_err(|_| Error::Other("Invalid path.".into()))?;
+        // The kernel checks and renames atomically, including dangling destination symlinks.
+        let result = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         Err(Error::Other(
-            "Local rename is supported on macOS and Windows.".into(),
+            "Local rename is supported on macOS, Windows and Linux.".into(),
         ))
     }
 }
@@ -627,6 +641,33 @@ mod tests {
         assert_eq!(read(&display(&next), 20).unwrap().0, b"original");
         assert!(path("relative/file").is_err());
         assert!(path(&format!("{}/../file", display(dir.path()))).is_err());
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[test]
+    fn native_rename_refuses_existing_files_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let destination = dir.path().join("destination");
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::write(&destination, b"destination").unwrap();
+        assert!(rename_exclusive(&source, &destination).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), b"source");
+        assert_eq!(std::fs::read(&destination).unwrap(), b"destination");
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(rename_exclusive(&source, &folder).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn native_rename_refuses_dangling_destination_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let link = dir.path().join("link");
+        std::fs::write(&source, b"source").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing"), &link).unwrap();
+        assert!(rename_exclusive(&source, &link).is_err());
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&source).unwrap(), b"source");
     }
     #[cfg(unix)]
     #[test]
