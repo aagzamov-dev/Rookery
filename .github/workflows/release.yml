@@ -2,6 +2,7 @@
 # pending publisher runs may coalesce because every invocation rescans all completed builds.
 name: Publish release
 on:
+  workflow_dispatch:
   workflow_run:
     workflows: [Release Windows, Release macOS, Release Ubuntu]
     types: [completed]
@@ -16,6 +17,8 @@ jobs:
     steps:
       # workflow_run uses trusted default-branch code, never code/artifacts executed from a build.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
       - uses: actions/github-script@v7
         with:
           script: |
