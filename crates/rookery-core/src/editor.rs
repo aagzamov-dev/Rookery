@@ -863,18 +863,22 @@ impl Backups {
     }
 
     pub fn add(&self, host_id: &str, path: &str, bytes: &[u8]) -> Result<()> {
+        self.add_at(host_id, path, bytes, now_ms())
+    }
+
+    fn add_at(&self, host_id: &str, path: &str, bytes: &[u8], now: i64) -> Result<()> {
         let dir = self.dir(host_id, path);
         std::fs::create_dir_all(&dir)?;
         let mut idx = Self::index(&dir);
         idx.host_id = host_id.into();
         idx.path = path.into();
         let sha = sha256_hex(bytes);
-        let now = now_ms();
         // The same version twice (save, save again): one copy is enough.
         if !idx.entries.iter().any(|e| e.sha256 == sha) {
             let id = format!("{now}-{}", &new_id()[..6]);
             std::fs::write(dir.join(format!("{id}.bak")), bytes)?;
-            idx.entries.push(EditorBackup { id, at: now, size: bytes.len() as u64, sha256: sha });
+            // Stable timestamp sorting must retain capture order when several saves share a millisecond.
+            idx.entries.insert(0, EditorBackup { id, at: now, size: bytes.len() as u64, sha256: sha });
         }
         let removed = prune(&mut idx.entries, now, BACKUPS_KEEP, BACKUP_MAX_AGE_MS);
         let tmp = dir.join("index.json.tmp");
@@ -999,12 +1003,38 @@ mod tests {
     }
 
     #[test]
+    fn backups_in_one_millisecond_keep_newest_captures_after_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backups = Backups::new(tmp.path().to_path_buf());
+        let now = 1_000;
+        for version in 0..25 {
+            backups.add_at("h1", "/file", format!("version={version}").as_bytes(), now).unwrap();
+        }
+        // An existing version remains deduplicated without displacing newer captures.
+        backups.add_at("h1", "/file", b"version=10", now).unwrap();
+        let backups = Backups::new(tmp.path().to_path_buf());
+        let list = backups.list("h1", "/file").unwrap();
+        assert_eq!(list.len(), BACKUPS_KEEP);
+        for (entry, version) in list.iter().zip((5..25).rev()) {
+            assert_eq!(entry.at, now);
+            assert_eq!(backups.read("h1", "/file", &entry.id).unwrap(), format!("version={version}").as_bytes());
+        }
+        let oldest = list.last().unwrap().id.clone();
+        backups.add_at("h1", "/file", b"version=25", now).unwrap();
+        let list = backups.list("h1", "/file").unwrap();
+        assert_eq!(list.len(), BACKUPS_KEEP);
+        assert_eq!(backups.read("h1", "/file", &list[0].id).unwrap(), b"version=25");
+        assert!(backups.read("h1", "/file", &oldest).is_err());
+    }
+
+    #[test]
     fn backup_files_round_trip_and_dedupe() {
         let tmp = tempfile::tempdir().unwrap();
         let b = Backups::new(tmp.path().to_path_buf());
-        b.add("h1", "/srv/app/.env", b"A=1\n").unwrap();
-        b.add("h1", "/srv/app/.env", b"A=1\n").unwrap(); // same content: no second copy
-        b.add("h1", "/srv/app/.env", b"A=2\n").unwrap();
+        let now = 1_000;
+        b.add_at("h1", "/srv/app/.env", b"A=1\n", now).unwrap();
+        b.add_at("h1", "/srv/app/.env", b"A=1\n", now).unwrap(); // same content: no second copy
+        b.add_at("h1", "/srv/app/.env", b"A=2\n", now).unwrap();
         let list = b.list("h1", "/srv/app/.env").unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(b.read("h1", "/srv/app/.env", &list[0].id).unwrap(), b"A=2\n");

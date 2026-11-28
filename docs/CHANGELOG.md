@@ -4,6 +4,8 @@ The release workflow copies the section for the version (e.g. `## 0.7.0`), plus 
 
 ## 1.2.0
 
+- **Editor backups:** saves captured in the same millisecond stay newest first, including retention cleanup; repeated file contents remain deduplicated.
+
 - **Platform releases:** one version with independent Windows, macOS and Ubuntu builds. Downloads appear when ready; failed platforms can retry without rebuilding completed ones. New apps use platform-specific signed update manifests; the legacy endpoint remains coherent for existing clients.
 - **Ubuntu:** x64 `.deb` and AppImage packaging on Ubuntu 22.04, Linux CI checks, atomic local renames without replacement, and Ubuntu install/download guidance. Device PIN needs a desktop keyring; use **Show in folder** instead of backup file clipboard copying. Ubuntu runtime and live publishing remain unverified locally.
 
