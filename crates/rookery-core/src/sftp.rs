@@ -23,6 +23,9 @@ use crate::ssh::{exec, exec_stream, ConnectionManager, Lease, StreamChunk};
 use crate::terminal::shell_quote;
 use crate::{new_id, CoreEvent, Error, Result};
 
+mod upload;
+pub(crate) use upload::{UploadDestination, UploadProgress};
+
 const CHUNK: usize = 64 * 1024;
 const PROGRESS_EVERY: Duration = Duration::from_millis(150);
 const EDIT_MAX_BYTES: u64 = 20 * 1024 * 1024;
@@ -53,6 +56,8 @@ pub struct Sftp {
     cache_dir: PathBuf,
     sessions: tokio::sync::Mutex<HashMap<String, Arc<Conn>>>,
     transfers: Mutex<HashMap<String, JoinHandle<()>>>,
+    uploads: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    stopping_uploads: AtomicBool,
     edits: Mutex<HashMap<String, EditWatch>>,
     transfer_slots: Arc<Semaphore>,
     status: Mutex<HashMap<String, Transfer>>,
@@ -110,6 +115,8 @@ impl Sftp {
             cache_dir,
             sessions: Default::default(),
             transfers: Default::default(),
+            uploads: Default::default(),
+            stopping_uploads: AtomicBool::new(false),
             edits: Default::default(),
             transfer_slots: Arc::new(Semaphore::new(4)),
             status: Default::default(),
@@ -393,134 +400,13 @@ impl Sftp {
     fn emit(&self, t: &Transfer) {
         let mut status = self.status.lock();
         if status.len() >= 100 && !status.contains_key(&t.id) {
-            if let Some(id) = status.iter().find(|(_, value)| value.state != TransferState::Running).map(|(id, _)| id.clone()) {
+            if let Some(id) = status.iter().find(|(_, value)| !matches!(value.state, TransferState::Running | TransferState::Paused | TransferState::Verifying)).map(|(id, _)| id.clone()) {
                 status.remove(&id);
             }
         }
         status.insert(t.id.clone(), t.clone());
         drop(status);
         let _ = self.events.send(CoreEvent::Transfer { transfer: t.clone() });
-    }
-
-    pub async fn upload(self: &Arc<Self>, host_id: &str, local: PathBuf, remote_dir: &str) -> Result<String> {
-        let name = local
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .ok_or_else(|| Error::Other("not a file".into()))?;
-        let total = tokio::fs::metadata(&local).await?.len();
-        let remote = format!("{}/{}", remote_dir.trim_end_matches('/'), name);
-        let id = new_id();
-        let mut t = Transfer {
-            id: id.clone(),
-            host_id: host_id.to_string(),
-            name,
-            upload: true,
-            remote: remote.clone(),
-            bytes: 0,
-            total,
-            state: TransferState::Running,
-            error: None,
-        };
-        let me = self.clone();
-        let host = host_id.to_string();
-        let permit = self.transfer_slots.clone().try_acquire_owned()
-            .map_err(|_| Error::Other("Four transfers are already running; wait for one to finish".into()))?;
-        self.emit(&t);
-        let (start, ready) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            let _permit = permit;
-            if ready.await.is_err() { return; }
-            let mut recovery = None;
-            let res: Result<()> = async {
-                let c = me.conn(&host).await?;
-                let mut src = tokio::fs::File::open(&local).await?;
-                let (staging, original) = prepare_upload(&c, &remote).await?;
-                recovery = Some(staging.clone());
-                let mut dst = create_staging(&c, &staging).await?;
-                let mut buf = vec![0u8; CHUNK];
-                let mut last = Instant::now();
-                loop {
-                    let n = src.read(&mut buf).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    dst.write_all(&buf[..n]).await?;
-                    t.bytes += n as u64;
-                    if last.elapsed() >= PROGRESS_EVERY {
-                        me.emit(&t);
-                        last = Instant::now();
-                    }
-                }
-                dst.shutdown().await?;
-                finish_upload(&c, &staging, &remote, &original).await?;
-                recovery = None;
-                Ok(())
-            }
-            .await;
-            match res {
-                Ok(()) => t.state = TransferState::Done,
-                Err(e) => {
-                    t.state = TransferState::Failed;
-                    me.sessions.lock().await.remove(&t.host_id);
-                    t.error = Some(match &recovery {
-                        Some(path) => format!("{e}. Partial recovery file: {path}"),
-                        None => e.to_string(),
-                    });
-                }
-            }
-            me.emit(&t);
-            me.transfers.lock().remove(&t.id);
-        });
-        self.transfers.lock().insert(id.clone(), task);
-        let _ = start.send(());
-        Ok(id)
-    }
-
-    /// Upload `local` to a NEW remote file (created exclusively with mode 600, so an existing file
-    /// is never touched) for a caller that owns the whole pipeline, e.g. the image import: no
-    /// `Transfer` row, no staging rename. `progress` gets the bytes sent so far; `cancel` stops the
-    /// upload (`Ok(false)`). The partly written file is left for the caller to delete.
-    pub(crate) async fn put_new_file(&self, host_id: &str, local: &Path, remote: &str, cancel: &AtomicBool, mut progress: impl FnMut(u64) + Send) -> Result<bool> {
-        let c = self.conn(host_id).await?;
-        let mut src = tokio::fs::File::open(local).await.map_err(|e| Error::Other(format!("Cannot read {}: {e}", local.display())))?;
-        let mut dst = create_staging(&c, remote).await?;
-        let mut buf = vec![0u8; CHUNK];
-        let (mut sent, mut last) = (0u64, Instant::now());
-        // Only trouble on the server side makes the shared session suspect; a local read error does not.
-        let mut server_side = false;
-        let result: Result<bool> = async {
-            loop {
-                if cancel.load(Ordering::SeqCst) {
-                    return Ok(false);
-                }
-                let n = src.read(&mut buf).await.map_err(|e| Error::Other(format!("Cannot read {}: {e}", local.display())))?;
-                if n == 0 {
-                    break;
-                }
-                server_side = true;
-                dst.write_all(&buf[..n]).await?;
-                server_side = false;
-                sent += n as u64;
-                if last.elapsed() >= PROGRESS_EVERY {
-                    progress(sent);
-                    last = Instant::now();
-                }
-            }
-            progress(sent);
-            Ok(true)
-        }
-        .await;
-        let closed = dst.shutdown().await;
-        match result {
-            Ok(true) => closed.map(|_| true).map_err(Error::from),
-            Ok(false) => Ok(false),
-            Err(e) => {
-                if server_side {
-                    self.sessions.lock().await.remove(host_id);
-                }
-                Err(e)
-            }
-        }
     }
 
     /// Forget the cached SFTP session of this server (the next call opens a new one), e.g. after
@@ -720,6 +606,10 @@ impl Sftp {
     }
 
     pub fn cancel(&self, transfer_id: &str) {
+        if let Some(cancel) = self.uploads.lock().get(transfer_id) {
+            cancel.store(true, Ordering::SeqCst);
+            return;
+        }
         if let Some(t) = self.transfers.lock().remove(transfer_id) {
             t.abort();
             let status = self.status.lock().get(transfer_id).cloned();
@@ -903,6 +793,9 @@ pub(crate) async fn finish_upload(c: &Conn, staging: &str, remote: &str, origina
     };
     let command = format!("{check} && {install}");
     let result = exec(c.lease.handle().await?.as_ref(), &command, Duration::from_secs(10)).await?;
+    if result.exit.is_none() {
+        return Err(Error::Ssh("The connection ended without confirming publication".into()));
+    }
     if result.exit != Some(0) {
         return Err(Error::Other(format!("Upload was staged but could not safely replace the destination. Check {staging} before retrying")));
     }
@@ -943,10 +836,99 @@ pub(crate) async fn exercise_staged_uploads(core: &crate::Core, host_id: &str) {
     let renewed = core.sftp.conn(host_id).await.unwrap();
     assert!(!Arc::ptr_eq(&c, &renewed));
     assert_eq!(core.sftp.read_small(host_id, &remote, 100).await.unwrap(), b"external change");
+    exercise_resumable_upload(core, host_id, &dir).await;
     core.sftp.delete(host_id, &dir, true, true).await.unwrap();
     drop(c);
     drop(renewed);
     core.sftp.close(host_id).await;
+}
+
+#[cfg(test)]
+async fn exercise_resumable_upload(core: &crate::Core, host_id: &str, remote_dir: &str) {
+    use sha2::{Digest, Sha256};
+
+    let mut host = core.db.get_host(host_id).unwrap();
+    let auto_reconnect = host.auto_reconnect;
+    host.auto_reconnect = false;
+    core.db.save_host(host.clone()).unwrap();
+
+    let local_dir = tempfile::tempdir().unwrap();
+    let local = local_dir.path().join("resume.bin");
+    let bytes = vec![0x5a; 16 * 1024 * 1024];
+    tokio::fs::write(&local, &bytes).await.unwrap();
+    let digest = Sha256::digest(&bytes).into();
+    let stage_path = format!("{remote_dir}/staging");
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let mut paused_tx = Some(paused_tx);
+    let mut interrupted = false;
+    let mut resumed = false;
+    let cancel = AtomicBool::new(false);
+    let send = core.sftp.put_verified_file(host_id, &local, &stage_path, digest, &cancel, |event| {
+        match event {
+            UploadProgress::Sending(offset) if offset > 0 && offset < bytes.len() as u64 => {
+                if interrupted {
+                    resumed = true;
+                } else {
+                    interrupted = true;
+                    eprintln!("Interrupting SFTP after {offset} acknowledged bytes");
+                    // Close the transport at an acknowledged checkpoint before any further write.
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(core.connections.close(host_id));
+                    });
+                }
+            }
+            UploadProgress::Paused(offset) => {
+                if let Some(tx) = paused_tx.take() { let _ = tx.send(offset); }
+            }
+            _ => {}
+        }
+    });
+    let (sent, _lease) = tokio::time::timeout(Duration::from_secs(45), async {
+        tokio::pin!(send);
+        let offset = tokio::select! {
+            result = &mut send => panic!("upload ended before the disconnect pause: {result:?}"),
+            offset = paused_rx => offset.unwrap(),
+        };
+        assert!(offset > 0 && offset < bytes.len() as u64);
+        eprintln!("SFTP upload paused at {offset} bytes. Reconnecting");
+        if let Ok(container) = std::env::var("ROOKERY_TEST_RESTART_SSH_CONTAINER") {
+            assert!(container.starts_with("rookery-validation-") && container.ends_with("-ssh"));
+            let result = tokio::process::Command::new("docker")
+                .args(["restart", "--time", "1", &container]).output().await.unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            eprintln!("Disposable SSH container restarted");
+        }
+        let lease = loop {
+            match core.connections.acquire(host_id).await {
+                Ok(lease) => break lease,
+                Err(Error::Ssh(_)) => tokio::time::sleep(Duration::from_millis(250)).await,
+                Err(error) => panic!("reconnect failed: {error}"),
+            }
+        };
+        eprintln!("SSH transport reconnected");
+        (send.await, lease)
+    }).await.expect("the paused upload should resume after reconnect");
+    assert!(sent.unwrap() && interrupted && resumed);
+    eprintln!("Verified SFTP upload resumed");
+    let staged = core.sftp.read_small(host_id, &stage_path, bytes.len() as u64).await.unwrap();
+    assert_eq!(Sha256::digest(&staged)[..], digest);
+
+    let mut events = core.subscribe_events();
+    let id = core.sftp.upload(host_id, local, remote_dir).await.unwrap();
+    let finished = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            if let CoreEvent::Transfer { transfer } = events.recv().await.unwrap() {
+                if transfer.id == id && matches!(transfer.state, TransferState::Done | TransferState::Failed | TransferState::Cancelled) {
+                    break transfer;
+                }
+            }
+        }
+    }).await.expect("the verified upload should publish");
+    assert_eq!(finished.state, TransferState::Done, "{:?}", finished.error);
+    let published = core.sftp.read_small(host_id, &finished.remote, bytes.len() as u64).await.unwrap();
+    assert_eq!(Sha256::digest(&published)[..], digest);
+    host.auto_reconnect = auto_reconnect;
+    core.db.save_host(host).unwrap();
 }
 
 #[cfg(test)]

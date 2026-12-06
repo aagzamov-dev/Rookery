@@ -10,7 +10,7 @@ import type { ImageExportJob } from "../../ipc/bindings/ImageExportJob";
 import type { ImageImportJob } from "../../ipc/bindings/ImageImportJob";
 import type { LogExportJob } from "../../ipc/bindings/LogExportJob";
 import { useDocker, useDockerImages, useDockerSudo, useImageExports, useImageImports, useLogExports } from "../../stores/docker";
-import { loadedLabel } from "./images";
+import { matchedImportRefs, normalizeRef } from "./images";
 import { useHosts } from "../../stores/hosts";
 import { COMPUTER_ID } from "../local/target";
 import { Button, Field, Modal, Select, TextInput } from "../../ui/primitives";
@@ -112,15 +112,16 @@ export function SudoDialog({ hostId, onClose }: { hostId: string; onClose: () =>
 }
 
 /** Header button: shows whether auto sudo is on and opens [`SudoDialog`]. */
-export function SudoButton({ hostId, onOpen }: { hostId: string; onOpen: () => void }) {
+export function SudoButton({ hostId, onOpen, disabled }: { hostId: string; onOpen: () => void; disabled?: boolean }) {
   const state = useDockerSudo((s) => s.byHost[hostId]);
   useEffect(() => {
-    void useDockerSudo.getState().load(hostId);
-  }, [hostId]);
+    if (!disabled) void useDockerSudo.getState().load(hostId);
+  }, [disabled, hostId]);
   const on = !!state?.enabled;
   return (
     <button
       onClick={onOpen}
+      disabled={disabled}
       title={on ? (state?.error ?? "Docker runs with sudo on this server") : "Use sudo for Docker on this server"}
       className={clsx(
         "flex h-7 items-center gap-1.5 rounded-md border px-2 text-xs",
@@ -399,14 +400,14 @@ function ImageExportRow({ job }: { job: ImageExportJob }) {
 }
 
 /** Running and finished image imports of this server, under the Docker header. */
-export function ImageImportStatus({ hostId }: { hostId: string }) {
+export function ImageImportStatus({ hostId, disconnected = false, activeOnly = false, onViewImages, onReviewImport }: { hostId: string; disconnected?: boolean; activeOnly?: boolean; onViewImages?: (refs: string[]) => void; onReviewImport?: (path: string) => void }) {
   const all = useImageImports((s) => s.jobs);
-  const jobs = Object.values(all).filter((j) => j.host_id === hostId);
+  const jobs = Object.values(all).filter((j) => j.host_id === hostId && (!activeOnly || j.state === "running"));
   if (jobs.length === 0) return null;
   return (
     <div className="flex flex-col border-b border-line">
       {jobs.map((j) => (
-        <ImageImportRow key={j.id} job={j} />
+        <ImageImportRow key={j.id} job={j} disconnected={disconnected} onViewImages={onViewImages} onReviewImport={onReviewImport} />
       ))}
     </div>
   );
@@ -414,41 +415,79 @@ export function ImageImportStatus({ hostId }: { hostId: string }) {
 
 const baseName = (path: string) => path.split(/[\\/]/).pop() || path;
 
-function ImageImportRow({ job }: { job: ImageImportJob }) {
+function importPhase(job: ImageImportJob, name: string): string {
+  switch (job.phase) {
+    case "paused": return `Paused · waiting for server · ${size(job.bytes)} of ${size(job.total)}`;
+    case "uploading": return `Uploading ${name} · ${size(job.bytes)} of ${size(job.total)}`;
+    case "verifying_upload": return "Verifying uploaded archive…";
+    case "loading": return "Loading archive into Docker…";
+    case "verifying_images": return "Checking Docker for imported images…";
+    default: return `Checking ${name}…`;
+  }
+}
+
+function ImageImportRow({ job, disconnected, onViewImages, onReviewImport }: { job: ImageImportJob; disconnected: boolean; onViewImages?: (refs: string[]) => void; onReviewImport?: (path: string) => void }) {
   const dismiss = useImageImports((s) => s.dismiss);
+  const inventory = useDockerImages((s) => s.byHost[job.host_id]);
   const running = job.state === "running";
+  const paused = running && job.phase === "paused";
   const uploading = running && job.phase === "uploading";
   const loading = running && job.phase === "loading";
   const pct = job.total ? Math.min(100, Math.round((job.bytes / job.total) * 100)) : 0;
   const name = baseName(job.path);
   const remote = job.host_id !== COMPUTER_ID;
-  const loaded = job.loaded.map(loadedLabel);
+  const stopsWaiting = remote && (loading || job.phase === "verifying_images");
+  const done = job.state === "done";
+  const uncertain = job.state === "unknown";
+  const expected = uncertain ? job.expected.filter((tag) => tag.ids.length > 0) : job.expected;
+  const knownRefs = new Set([...job.loaded, ...expected.map(({ tag }) => tag)].map(normalizeRef));
+  const checking = (done || uncertain) && !!inventory?.loading;
+  const matches = (done || uncertain) && !disconnected && inventory && !inventory.error && !checking
+    ? matchedImportRefs(inventory.images, job.loaded, expected)
+    : [];
+  const allExpectedPresent = job.expected.length > 0 && job.expected.every(({ ids }) => ids.length > 0) && matches.length === knownRefs.size;
+  const needsCheck = (done || uncertain) && !checking && (!inventory || !!inventory.error || matches.length < knownRefs.size || (uncertain && !allExpectedPresent));
+  const message = running ? importPhase(job, name)
+    : job.state === "cancelled" ? "Image import cancelled"
+    : job.state === "failed" ? `Image import failed · ${job.error ?? "Unknown error"}`
+    : checking ? "Checking imported images…"
+    : uncertain ? allExpectedPresent ? "Expected images are present. Load result unconfirmed." : "Import result unknown"
+    : disconnected ? "Docker load finished. Reconnect to check the image list."
+    : inventory?.error || !inventory ? "Docker load finished. Image list couldn’t refresh."
+    : matches.length < knownRefs.size ? `Docker load finished. Found ${matches.length} of ${knownRefs.size} reported image references.`
+    : matches.length > 0 ? `Imported ${name} · ${matches.length} ${matches.length === 1 ? "match" : "matches"} in the image list`
+    : `Docker load finished for ${name}. No image references were reported.`;
   return (
-    <div className={clsx("flex items-start gap-2 px-3.5 py-1.5 text-xs", job.state === "failed" ? "bg-[#33232A] text-[#FFA8A8]" : "bg-panel2")}>
-      <span className="mt-0.5 flex-none">{running ? <Loader2 size={12} className="animate-spin text-accent" /> : <Upload size={12} className="text-muted" />}</span>
-      <span className="min-w-0 flex-1">
-        <span className="block truncate" title={job.state === "failed" ? (job.error ?? undefined) : undefined}>
-          {running && job.phase === "checking" && `Reading ${name}…`}
-          {uploading && `Uploading ${name} · ${size(job.bytes)} of ${size(job.total)}`}
-          {loading && (remote ? `Loading ${name} into Docker on the server (docker load)… this can take several minutes` : `Loading ${name} into Docker (docker load)… this can take several minutes`)}
-          {job.state === "done" && (loaded.length > 0 ? `Imported ${loaded.join(", ")}` : `Imported ${name}; docker load reported no image names`)}
-          {job.state === "cancelled" && "Image import cancelled."}
-          {job.state === "failed" && `Image import failed: ${job.error ?? "unknown error"}`}
-        </span>
-        {job.note && <span className={clsx("block break-words", job.state === "failed" ? "" : "text-muted")}>{job.note}</span>}
+    <div className={clsx("flex flex-wrap items-start gap-2 px-3.5 py-1.5 text-xs", job.state === "failed" ? "bg-[#33232A] text-[#FFA8A8]" : "bg-panel2")}>
+      <span className="mt-0.5 flex-none">{(running && !paused) || checking ? <Loader2 size={12} className="animate-spin text-accent" /> : <Upload size={12} className="text-muted" />}</span>
+      <span className="min-w-0 flex-1 break-words">
+        <span className="block" aria-live={uploading ? "off" : "polite"}>{message}</span>
+        {job.note && <span className={clsx("block", job.state === "failed" ? "" : "text-muted")}>{job.note}</span>}
+        {(done || uncertain) && inventory?.error && <span className="block text-muted">{inventory.error}</span>}
       </span>
-      {uploading && (
-        <span className="mt-1 h-1.5 w-24 flex-none overflow-hidden rounded-full bg-line" aria-label={`${pct}%`}>
-          <span className="block h-full bg-accent" style={{ width: `${pct}%` }} />
+      {(uploading || paused) && (
+        <span className="mt-1 h-1.5 w-24 flex-none overflow-hidden rounded-full bg-line" role="progressbar" aria-label="Archive upload" aria-valuenow={pct}>
+          <span className={clsx("block h-full", paused ? "bg-warn" : "bg-accent")} style={{ width: `${pct}%` }} />
         </span>
+      )}
+      {needsCheck && (
+        <button className="flex-none text-accent disabled:opacity-50" disabled={disconnected} onClick={() => void useDockerImages.getState().load(job.host_id)}>
+          Retry image check
+        </button>
+      )}
+      {matches.length > 0 && onViewImages && (
+        <button className="flex-none text-accent" onClick={() => onViewImages(matches)}>View imported images</button>
+      )}
+      {(uncertain || job.state === "failed") && onReviewImport && (
+        <button className="flex-none text-accent disabled:opacity-50" disabled={disconnected} onClick={() => onReviewImport(job.path)}>Review import again</button>
       )}
       {running && (
         <button
           className="flex-none text-accent"
-          title={loading && remote ? "Stops waiting. docker load may keep running on the server and the images may still appear." : undefined}
+          title={stopsWaiting ? "Stops waiting while Docker may continue loading on the server." : undefined}
           onClick={() => void api.dockerImagesImportCancel(job.id)}
         >
-          {loading && remote ? "Stop waiting" : "Cancel"}
+          {stopsWaiting ? "Stop waiting" : "Cancel"}
         </button>
       )}
       {!running && (

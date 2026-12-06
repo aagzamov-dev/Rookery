@@ -61,9 +61,10 @@ function Tool({ label, onClick, disabled, children }: { label: string; onClick: 
   );
 }
 
-export function FileTree({ hostId, visible, activePath, onOpen, onOpenPath, onQuickOpen }: {
+export function FileTree({ hostId, visible, disconnected, activePath, onOpen, onOpenPath, onQuickOpen }: {
   hostId: string;
   visible: boolean;
+  disconnected: boolean;
   activePath: string | null;
   onOpen: (path: string) => void;
   onOpenPath: () => void;
@@ -78,6 +79,8 @@ export function FileTree({ hostId, visible, activePath, onOpen, onOpenPath, onQu
   const [lists, setLists] = useState<Record<string, Listing>>({});
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const menu = useContextMenu();
+  const closeMenu = menu.close;
+  useEffect(() => { if (disconnected) closeMenu(); }, [closeMenu, disconnected]);
   const [note, setNote] = useState<string | null>(null);
   const ctx: FileCtx = { hostId, note: setNote };
   const self = useRef<HTMLDivElement>(null);
@@ -166,7 +169,7 @@ export function FileTree({ hostId, visible, activePath, onOpen, onOpenPath, onQu
   const upload = async (dir: string) => {
     const picked = await openDialog({ multiple: true, title: `Upload to ${dir}` });
     const list = picked == null ? [] : Array.isArray(picked) ? picked : [picked];
-    if (list.length) await api.sftpUpload(hostId, list, dir).catch((x) => setNote(asCoreError(x).message));
+    if (list.length && active.current) await api.sftpUpload(hostId, list, dir).catch((x) => setNote(asCoreError(x).message));
   };
 
   /** ⋮ in the header and right-click on empty space: the folder shown on top. */
@@ -275,9 +278,10 @@ export function FileTree({ hostId, visible, activePath, onOpen, onOpenPath, onQu
       <div key={e.path}>
         <div className="group/t relative">
         <button
+          disabled={disconnected}
           onClick={() => (e.kind === "file" ? onOpen(e.path) : void toggle(e))}
           onDoubleClick={() => void enter(e)}
-          onContextMenu={menu.open(() => itemsFor(e))}
+          onContextMenu={disconnected ? undefined : menu.open(() => itemsFor(e))}
           title={e.kind === "file" ? e.path : `${e.path}\nDouble-click to show only this folder`}
           style={{ paddingLeft: 6 + depth * 14 }}
           className={clsx(
@@ -301,6 +305,7 @@ export function FileTree({ hostId, visible, activePath, onOpen, onOpenPath, onQu
         </button>
         <button
           aria-label={`Actions for ${e.name}`}
+          disabled={disconnected}
           title="Actions"
           onClick={menu.below(() => itemsFor(e))}
           className="absolute top-0 right-0.5 grid h-6 w-6 place-items-center rounded text-muted opacity-0 group-hover/t:opacity-100 hover:bg-line hover:text-text focus-visible:opacity-100"
@@ -319,31 +324,31 @@ export function FileTree({ hostId, visible, activePath, onOpen, onOpenPath, onQu
   const shown = hidden.length ? [parts[0], null, ...parts.slice(-2)] : parts;
 
   return (
-    <div ref={self} onKeyDown={onKeyDown} className="flex w-64 flex-none flex-col border-r border-line bg-panel">
+    <div ref={self} onKeyDown={disconnected ? undefined : onKeyDown} className="flex w-64 flex-none flex-col border-r border-line bg-panel">
       <div className="flex h-9 flex-none items-center gap-0.5 border-b border-line px-1.5">
-        <Tool label="Back (Alt+←)" onClick={goBack} disabled={back.length === 0}>
+        <Tool label="Back (Alt+←)" onClick={goBack} disabled={disconnected || back.length === 0}>
           <ArrowLeft size={13} />
         </Tool>
-        <Tool label="Up one folder (Alt+↑)" onClick={() => root && go(parentPath(root))} disabled={!root || root === "/"}>
+        <Tool label="Up one folder (Alt+↑)" onClick={() => root && go(parentPath(root))} disabled={disconnected || !root || root === "/"}>
           <CornerLeftUp size={13} />
         </Tool>
-        <Tool label="Home folder" onClick={goHome}>
+        <Tool label="Home folder" disabled={disconnected} onClick={goHome}>
           <Home size={13} />
         </Tool>
-        <Tool label="Go to folder…" onClick={() => void goTo()}>
+        <Tool label="Go to folder…" disabled={disconnected} onClick={() => void goTo()}>
           <FolderSearch size={13} />
         </Tool>
         <span className="flex-1" />
-        <Tool label="Reload folders" onClick={refresh}>
+        <Tool label="Reload folders" disabled={disconnected} onClick={refresh}>
           <RefreshCw size={12} />
         </Tool>
-        <Tool label={`Quick open: recent files and names (${isMac ? "⌘P" : "Ctrl+P"})`} onClick={onQuickOpen}>
+        <Tool label={`Quick open: recent files and names (${isMac ? "⌘P" : "Ctrl+P"})`} disabled={disconnected} onClick={onQuickOpen}>
           <Search size={13} />
         </Tool>
-        <Tool label="Open file by path… (Ctrl+O)" onClick={onOpenPath}>
+        <Tool label="Open file by path… (Ctrl+O)" disabled={disconnected} onClick={onOpenPath}>
           <FilePlus2 size={13} />
         </Tool>
-        <Tool label="New file, new folder, upload…" onClick={menu.below(rootItems)} disabled={!root}>
+        <Tool label="New file, new folder, upload…" onClick={menu.below(rootItems)} disabled={disconnected || !root}>
           <MoreVertical size={13} />
         </Tool>
       </div>
@@ -352,6 +357,7 @@ export function FileTree({ hostId, visible, activePath, onOpen, onOpenPath, onQu
           c === null ? (
             <button
               key="more"
+              disabled={disconnected}
               title={hidden.map((h) => h[1]).join("\n")}
               onClick={menu.open(() => hidden.map(([name, path]) => ({ label: name, icon: <Folder size={13} />, onClick: () => go(path) })))}
               className="flex-none rounded px-1 text-muted hover:bg-panel2 hover:text-text"
@@ -362,6 +368,7 @@ export function FileTree({ hostId, visible, activePath, onOpen, onOpenPath, onQu
             <span key={c[1]} className={clsx("flex min-w-0 items-center", i === shown.length - 1 ? "flex-none" : "")}>
               {i > 1 && <span className="flex-none px-0.5 text-line">/</span>}
               <button
+                disabled={disconnected}
                 onClick={() => c[1] !== root && go(c[1])}
                 title={c[1]}
                 className={clsx("truncate rounded px-1 py-0.5 hover:bg-panel2", i === shown.length - 1 ? "font-medium text-text" : "text-muted hover:text-text")}
@@ -378,7 +385,7 @@ export function FileTree({ hostId, visible, activePath, onOpen, onOpenPath, onQu
           {pins.map((p) => (
             <div key={p} className={clsx("group/p flex h-6 items-center gap-1.5 pr-1 pl-3 text-[13px] hover:bg-panel2", activePath === p && "bg-accent-bg")}>
               <Pin size={11} className="flex-none text-accent" />
-              <button onClick={() => onOpen(p)} title={p} className="min-w-0 flex-1 truncate text-left outline-none">
+              <button disabled={disconnected} onClick={() => onOpen(p)} title={p} className="min-w-0 flex-1 truncate text-left outline-none">
                 {p.slice(p.lastIndexOf("/") + 1)} <span className="text-[11px] text-muted">{parentPath(p)}</span>
               </button>
               <button aria-label={`Unpin ${p}`} onClick={() => useEditor.getState().togglePin(hostId, p)} className="invisible grid h-5 w-5 place-items-center rounded text-muted group-hover/p:visible hover:text-text">
@@ -388,7 +395,7 @@ export function FileTree({ hostId, visible, activePath, onOpen, onOpenPath, onQu
           ))}
         </div>
       )}
-      <div className="min-h-0 flex-1 overflow-auto py-1" onContextMenu={menu.open(rootItems)}>
+      <div className="min-h-0 flex-1 overflow-auto py-1" onContextMenu={disconnected ? undefined : menu.open(rootItems)}>
         {root && rows(root, 0)}
       </div>
       {note && (

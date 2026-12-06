@@ -1,6 +1,10 @@
 @import "tailwindcss";
 @import "@xterm/xterm/css/xterm.css";
 
+:root {
+  color-scheme: dark;
+}
+
 /* Design tokens from the canvas (https://claude.ai/artifact/B6ZbSxMVvfykQtpF5ojndo) */
 @theme {
   --color-bg: #1b2230;

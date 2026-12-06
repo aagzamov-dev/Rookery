@@ -5,10 +5,11 @@ import { Box, Database, Download, Loader2, Play, RotateCw, ScrollText, Search, S
 import { api, asCoreError } from "../../ipc/api";
 import type { Container } from "../../ipc/bindings/Container";
 import { askConfirm } from "../../stores/dialogs";
-import { dockerCli, isProblem, statsFor, useDocker, useDockerSudo } from "../../stores/docker";
+import { dockerCli, isProblem, statsFor, useDocker, useDockerSudo, useImageImports } from "../../stores/docker";
 import { DownloadLogsDialog, ImageExportStatus, ImageImportStatus, LogExportStatus, SudoButton, SudoDialog } from "./DockerTools";
 import { DockerTabs, ImagesView, type DockerTab } from "./ImagesView";
 import { useHosts } from "../../stores/hosts";
+import { useSessions } from "../../stores/sessions";
 import { useSql } from "../../stores/sql";
 import { isDatabaseImage } from "../sql/shortcuts";
 import { streamKey, useLogs } from "../../stores/logs";
@@ -26,7 +27,7 @@ type Act = "start" | "stop" | "restart" | "kill" | "remove";
  * Loads on first open (docker ps), then updates only from `docker events`.
  * Live CPU/RAM and the logs panel run only while this view is visible.
  */
-export function DockerView({ hostId, visible: active = true }: { hostId: string; visible?: boolean }) {
+export function DockerView({ hostId, visible: active = true, disconnected = false }: { hostId: string; visible?: boolean; disconnected?: boolean }) {
   const d = useDocker((s) => s.byHost[hostId]);
   const select = useDocker((s) => s.select);
   const host = useHosts((s) => s.hosts.find((h) => h.id === hostId));
@@ -61,6 +62,7 @@ export function DockerView({ hostId, visible: active = true }: { hostId: string;
   const prod = host?.env_label === "prod";
 
   const act = async (c: Container, a: Act) => {
+    if (disconnected) return;
     const dangerous = a === "remove" || a === "kill" || prod;
     if (dangerous) {
       const ok = await askConfirm({
@@ -77,6 +79,7 @@ export function DockerView({ hostId, visible: active = true }: { hostId: string;
       });
       if (!ok) return;
     }
+    if (remote && useSessions.getState().byHost[hostId]?.state !== "connected") return;
     setErr(null);
     setBusy((b) => ({ ...b, [c.id]: a }));
     try {
@@ -108,7 +111,12 @@ export function DockerView({ hostId, visible: active = true }: { hostId: string;
     if (key) setTimeout(() => terminalRegistry.focus(key), 50);
   };
 
-  if (tab === "images") return <ImagesView hostId={hostId} visible={active} onTab={setTab} />;
+  if (tab === "images") return <ImagesView hostId={hostId} visible={active} disconnected={disconnected} onTab={setTab} />;
+
+  const viewImported = (refs: string[]) => {
+    useImageImports.getState().show(hostId, refs);
+    setTab("images");
+  };
 
   // Loading and error screens keep the switch, so Images stay reachable while `docker ps` is slow or failing.
   const frame = (body: React.ReactNode) => (
@@ -116,6 +124,7 @@ export function DockerView({ hostId, visible: active = true }: { hostId: string;
       <div className="flex items-center border-b border-line px-3.5 py-2.5">
         <DockerTabs value={tab} onChange={setTab} />
       </div>
+      <ImageImportStatus hostId={hostId} disconnected={disconnected} onViewImages={viewImported} />
       {body}
     </div>
   );
@@ -124,7 +133,7 @@ export function DockerView({ hostId, visible: active = true }: { hostId: string;
     return frame(
       <div className="grid flex-1 place-items-center text-muted">
         <span className="flex items-center gap-2">
-          <Loader2 size={14} className="animate-spin" /> Loading containers…
+          {disconnected ? "Reconnect to load containers" : <><Loader2 size={14} className="animate-spin" /> Loading containers…</>}
         </span>
       </div>,
     );
@@ -137,15 +146,15 @@ export function DockerView({ hostId, visible: active = true }: { hostId: string;
           <Box size={26} className="mx-auto mb-3 text-muted" />
           <p className="m-0 leading-relaxed text-muted">{d.error}</p>
           <div className="mt-3 flex justify-center gap-2">
-            {remote && (
+            {remote && !disconnected && (
               <button className="flex items-center gap-1.5 rounded-md border border-accent-line bg-accent-bg px-3 py-1.5" onClick={() => setDialog("sudo")}>
                 <ShieldCheck size={13} className="text-accent" /> Use sudo…
               </button>
             )}
-            <button className="rounded-md border border-line px-3 py-1.5" onClick={() => useDocker.getState().forget(hostId)}>Reload Docker</button>
+            <button className="rounded-md border border-line px-3 py-1.5" disabled={disconnected} onClick={() => useDocker.getState().forget(hostId)}>Reload Docker</button>
           </div>
         </div>
-        {dialog === "sudo" && <SudoDialog hostId={hostId} onClose={() => setDialog(null)} />}
+        {!disconnected && dialog === "sudo" && <SudoDialog hostId={hostId} onClose={() => setDialog(null)} />}
       </div>,
     );
   }
@@ -163,7 +172,7 @@ export function DockerView({ hostId, visible: active = true }: { hostId: string;
               Problems {problemCount}
             </button>
           )}
-          {d.error && (
+          {d.error && !disconnected && (
             <span className="text-xs text-[#F7CB6A]">
               {d.error} <button className="underline" onClick={() => useDocker.getState().forget(hostId)}>Reload Docker</button>
               {remote && <> · <button className="underline" onClick={() => setDialog("sudo")}>Use sudo…</button></>}
@@ -175,17 +184,18 @@ export function DockerView({ hostId, visible: active = true }: { hostId: string;
           </label>
           <button
             onClick={() => setDialog("logs")}
-            disabled={containers.length === 0}
+            disabled={disconnected || containers.length === 0}
             title="Download logs of chosen containers as a zip"
             className="flex h-7 items-center gap-1.5 rounded-md border border-line px-2 text-xs text-muted hover:text-text disabled:opacity-50"
           >
             <Download size={12} /> Logs zip
           </button>
-          {remote && <SudoButton hostId={hostId} onOpen={() => setDialog("sudo")} />}
+          {remote && <SudoButton hostId={hostId} onOpen={() => setDialog("sudo")} disabled={disconnected} />}
         </div>
         <LogExportStatus hostId={hostId} />
         <ImageExportStatus hostId={hostId} />
-        <ImageImportStatus hostId={hostId} />
+        <ImageImportStatus hostId={hostId} disconnected={disconnected} onViewImages={viewImported} />
+        {disconnected && <p className="m-0 border-b border-line px-3.5 py-2 text-xs text-warn">Server disconnected. Cached containers may be out of date. Reconnect to use Docker actions.</p>}
         {err && <div className="border-b border-[#5A2D33] bg-[#33232A] px-3.5 py-2 text-xs text-[#FFA8A8]">{err}</div>}
         <div className="min-h-0 flex-1 overflow-auto">
           <div className="min-w-[640px]">
@@ -234,27 +244,27 @@ export function DockerView({ hostId, visible: active = true }: { hostId: string;
                         <Btn label="Logs" onClick={() => select(hostId, c.id)}>
                           <ScrollText size={14} />
                         </Btn>
-                        <Btn label="Shell in container (opens a terminal in this tab)" onClick={() => shell(c)} disabled={!run}>
+                        <Btn label="Shell in container (opens a terminal in this tab)" onClick={() => shell(c)} disabled={disconnected || !run}>
                           <SquareTerminal size={14} />
                         </Btn>
                         {isDatabaseImage(c.image) && (
-                          <Btn label="Open in SQL (this server's Database view)" onClick={() => void openInSql(c)} disabled={!run || !!b}>
+                          <Btn label="Open in SQL (this server's Database view)" onClick={() => void openInSql(c)} disabled={disconnected || !run || !!b}>
                             {b === "sql" ? <Loader2 size={14} className="animate-spin" /> : <Database size={14} />}
                           </Btn>
                         )}
-                        <Btn label="Restart" onClick={() => void act(c, "restart")} disabled={!!b}>
+                        <Btn label="Restart" onClick={() => void act(c, "restart")} disabled={disconnected || !!b}>
                           {b === "restart" ? <Loader2 size={14} className="animate-spin" /> : <RotateCw size={14} />}
                         </Btn>
                         {run ? (
-                          <Btn label="Stop" onClick={() => void act(c, "stop")} disabled={!!b}>
+                          <Btn label="Stop" onClick={() => void act(c, "stop")} disabled={disconnected || !!b}>
                             {b === "stop" ? <Loader2 size={14} className="animate-spin" /> : <Square size={13} />}
                           </Btn>
                         ) : (
-                          <Btn label="Start" onClick={() => void act(c, "start")} disabled={!!b}>
+                          <Btn label="Start" onClick={() => void act(c, "start")} disabled={disconnected || !!b}>
                             {b === "start" ? <Loader2 size={14} className="animate-spin" /> : <Play size={13} />}
                           </Btn>
                         )}
-                        <Btn label="Remove" onClick={() => void act(c, "remove")} disabled={!!b || run}>
+                        <Btn label="Remove" onClick={() => void act(c, "remove")} disabled={disconnected || !!b || run}>
                           <Trash2 size={13} />
                         </Btn>
                       </span>
@@ -282,11 +292,11 @@ export function DockerView({ hostId, visible: active = true }: { hostId: string;
         </div>
       </section>
 
-      {dialog === "sudo" && <SudoDialog hostId={hostId} onClose={() => setDialog(null)} />}
-      {dialog === "logs" && <DownloadLogsDialog hostId={hostId} containers={containers} preselect={selected?.id ?? null} onClose={() => setDialog(null)} />}
-      {selected && active && (
+      {!disconnected && dialog === "sudo" && <SudoDialog hostId={hostId} onClose={() => setDialog(null)} />}
+      {!disconnected && dialog === "logs" && <DownloadLogsDialog hostId={hostId} containers={containers} preselect={selected?.id ?? null} onClose={() => setDialog(null)} />}
+      {selected && (active || disconnected) && (
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-line min-[1250px]:w-[44%] min-[1250px]:flex-none">
-          <ContainerLogs key={selected.id} hostId={hostId} container={selected} onClose={() => select(hostId, null)} />
+          <ContainerLogs key={selected.id} hostId={hostId} container={selected} disconnected={disconnected} onClose={() => select(hostId, null)} />
         </div>
       )}
     </div>
@@ -332,18 +342,18 @@ function QuickCommands({ hostId, container }: { hostId: string; container: Conta
   );
 }
 
-function ContainerLogs({ hostId, container, onClose }: { hostId: string; container: Container; onClose: () => void }) {
+function ContainerLogs({ hostId, container, disconnected, onClose }: { hostId: string; container: Container; disconnected: boolean; onClose: () => void }) {
   const stream = useLogs((s) => s.streams[streamKey(hostId, `docker:${container.id}`)]);
   const clear = useLogs((s) => s.clear);
   return (
     <div className="flex h-full min-h-0 flex-col">
-    {hostId !== COMPUTER_ID && <QuickCommands hostId={hostId} container={container} />}
+    {hostId !== COMPUTER_ID && !disconnected && <QuickCommands hostId={hostId} container={container} />}
     <div className="min-h-0 flex-1">
     <HistoryLogViewer
       hostId={hostId}
       source="docker"
       target={container.id}
-      visible
+      visible={!disconnected}
       title={
         <span>
           Logs <span className="ml-1 font-mono text-xs font-normal text-accent">{container.name}</span>

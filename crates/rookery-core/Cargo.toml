@@ -49,6 +49,7 @@ mysql_async = { version = "0.37", default-features = false, features = ["default
 dirs = "6"
 sysinfo = { version = "0.37.2", default-features = false, features = ["system", "disk", "network"] }
 sha2 = "0.10"
+ring = "0.17"
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 time = { version = "0.3", features = ["serde", "formatting", "parsing", "local-offset", "macros"] }
 

@@ -125,6 +125,7 @@ pub fn run() {
             commands::session_detach,
             commands::session_info,
             commands::sessions_all,
+            commands::session_network_restored,
             commands::host_trust_key,
             commands::term_open,
             commands::term_write,
@@ -234,20 +235,23 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Rookery")
         .run(move |app, event| {
-            // Quitting during an image import: give it one bounded moment to delete the file it uploaded.
+            // Give active uploads a bounded opportunity to remove their staging files before exit.
             if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
                 // Our own `exit(0)` below carries a code; once waiting has begun it is never repeated.
                 if code.is_some() || quitting.load(Ordering::SeqCst) {
                     return;
                 }
                 let imports = app.state::<AppState>().core.image_imports.clone();
-                if imports.has_running() {
+                let sftp = app.state::<AppState>().core.sftp.clone();
+                if imports.has_running() || sftp.has_uploads() {
                     quitting.store(true, Ordering::SeqCst);
                     api.prevent_exit();
                     imports.begin_shutdown();
+                    sftp.stop_uploads();
                     let handle = app.clone();
                     tauri::async_runtime::spawn(async move {
-                        imports.wait_idle(std::time::Duration::from_secs(30)).await;
+                        let deadline = std::time::Duration::from_secs(30);
+                        tokio::join!(imports.wait_idle(deadline), sftp.wait_uploads(deadline));
                         handle.exit(0);
                     });
                 }

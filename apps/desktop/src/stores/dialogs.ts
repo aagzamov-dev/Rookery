@@ -1,5 +1,6 @@
 // Promise-based dialogs: `await askConfirm(...)` from anywhere (terminal registry, snippet runner).
 import { create } from "zustand";
+import type { ReactNode } from "react";
 
 let nextId = 1;
 
@@ -8,8 +9,10 @@ export interface ConfirmRequest {
   kind: "confirm";
   title: string;
   body?: string;
+  content?: ReactNode;
   /** Shown in a monospace preview box (command, pasted text). */
   preview?: string;
+  collapsePreview?: boolean;
   confirmLabel: string;
   danger?: boolean;
   /** The confirm button stays off until this exact text is typed (PROD database name). */

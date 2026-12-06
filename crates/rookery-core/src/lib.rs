@@ -157,12 +157,15 @@ impl Core {
         self.image_exports.cancel_all();
         // Locked first: nothing new can start (imports are refused), and the secrets are gone right away.
         self.image_imports.begin_shutdown();
+        self.sftp.stop_uploads();
         self.vault.lock().lock();
         self.sudo.clear();
         // A cancelled import deletes the file it uploaded (SFTP / `rm`, no vault or sudo needed) over
         // its session, which is still open: wait for that before the connections close.
-        self.image_imports.wait_idle(std::time::Duration::from_secs(30)).await;
+        let deadline = std::time::Duration::from_secs(30);
+        tokio::join!(self.image_imports.wait_idle(deadline), self.sftp.wait_uploads(deadline));
         self.image_imports.allow_new();
+        self.sftp.allow_uploads();
         self.sql.close_all().await;
         self.subscriptions.stop_all().await;
         if close_sessions {

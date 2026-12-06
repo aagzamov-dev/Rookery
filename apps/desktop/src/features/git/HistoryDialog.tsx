@@ -2,6 +2,8 @@
 import { useEffect, useMemo, useState } from "react";
 import clsx from "clsx";
 import { Loader2 } from "lucide-react";
+import { useSessions } from "../../stores/sessions";
+import { COMPUTER_ID } from "../local/target";
 import { api, asCoreError } from "../../ipc/api";
 import type { BlameLine } from "../../ipc/bindings/BlameLine";
 import type { GitCommit } from "../../ipc/bindings/GitCommit";
@@ -24,6 +26,7 @@ export default function GitHistoryDialog() {
 
 function HistoryDialog({ target, onClose }: { target: Target; onClose: () => void }) {
   const { hostId, root, path } = target;
+  const disconnected = useSessions((s) => hostId !== COMPUTER_ID && s.byHost[hostId]?.state !== "connected");
   const [tab, setTab] = useState<Tab>(target.tab);
   const [commits, setCommits] = useState<GitCommit[] | null>(null);
   const [picked, setPicked] = useState<GitCommit | null>(null);
@@ -35,7 +38,8 @@ function HistoryDialog({ target, onClose }: { target: Target; onClose: () => voi
   const [want, setWant] = useState<string | null>(null);
 
   useEffect(() => {
-    if (tab !== "history" || commits) return;
+    if (disconnected || tab !== "history" || commits) return;
+    setError(null);
     setLoading(true);
     api.gitHistory(hostId, root, path).then(
       (c) => {
@@ -49,10 +53,11 @@ function HistoryDialog({ target, onClose }: { target: Target; onClose: () => voi
       },
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `want` is read once when the list arrives
-  }, [tab, commits, hostId, root, path]);
+  }, [disconnected, tab, commits, hostId, root, path]);
 
   useEffect(() => {
-    if (tab !== "blame" || blame) return;
+    if (disconnected || tab !== "blame" || blame) return;
+    setError(null);
     setLoading(true);
     api.gitBlame(hostId, root, path).then(
       (b) => {
@@ -64,10 +69,10 @@ function HistoryDialog({ target, onClose }: { target: Target; onClose: () => voi
         setLoading(false);
       },
     );
-  }, [tab, blame, hostId, root, path]);
+  }, [disconnected, tab, blame, hostId, root, path]);
 
   useEffect(() => {
-    if (!picked) return;
+    if (disconnected || !picked) return;
     let live = true;
     setDiff(null);
     api.gitFileAt(hostId, root, picked.hash, picked.path).then(
@@ -77,7 +82,7 @@ function HistoryDialog({ target, onClose }: { target: Target; onClose: () => voi
     return () => {
       live = false;
     };
-  }, [picked, hostId, root]);
+  }, [disconnected, picked, hostId, root]);
 
   /** Blame rows: author/commit only on the first line of each run of the same commit. */
   const rows = useMemo(() => (blame ?? []).map((b, i, all) => ({ ...b, first: i === 0 || all[i - 1].short !== b.short })), [blame]);
@@ -102,15 +107,16 @@ function HistoryDialog({ target, onClose }: { target: Target; onClose: () => voi
           <span className="truncate font-mono text-muted" title={root}>
             {root}
           </span>
-          {loading && <Loader2 size={13} className="animate-spin text-muted" />}
+          {!disconnected && loading && <Loader2 size={13} className="animate-spin text-muted" />}
         </div>
-        {error && <div role="alert" className="rounded-md border border-[#5A2D33] bg-[#33232A] px-3 py-2 text-xs text-[#FFA8A8]">{error}</div>}
+        {disconnected && <div role="status" className="text-xs text-warn">Server disconnected. Reconnect to load more history.</div>}
+        {!disconnected && error && <div role="alert" className="rounded-md border border-[#5A2D33] bg-[#33232A] px-3 py-2 text-xs text-[#FFA8A8]">{error}</div>}
         {tab === "history" ? (
           <div className="flex min-h-0 flex-1 gap-2">
             <div role="listbox" aria-label="Commits" className="w-[300px] flex-none overflow-auto rounded-md border border-line">
               {commits?.length === 0 && <div className="p-3 text-xs text-muted">No commits for this file yet.</div>}
               {commits?.map((c) => (
-                <button key={c.hash} role="option" aria-selected={picked?.hash === c.hash} onClick={() => setPicked(c)} className={clsx("flex w-full flex-col gap-0.5 border-b border-line px-2.5 py-1.5 text-left", picked?.hash === c.hash ? "bg-accent-bg" : "hover:bg-panel2")}>
+                <button key={c.hash} disabled={disconnected} role="option" aria-selected={picked?.hash === c.hash} onClick={() => setPicked(c)} className={clsx("flex w-full flex-col gap-0.5 border-b border-line px-2.5 py-1.5 text-left", picked?.hash === c.hash ? "bg-accent-bg" : "hover:bg-panel2")}>
                   <span className="truncate text-xs text-text" title={c.subject}>
                     {c.subject}
                   </span>
@@ -126,7 +132,7 @@ function HistoryDialog({ target, onClose }: { target: Target; onClose: () => voi
             </div>
             <div className="min-w-0 flex-1 overflow-hidden rounded-md border border-line">
               {!picked ? null : !diff ? (
-                <div role="status" className="p-3 text-xs text-muted">Loading…</div>
+                <div role="status" className="p-3 text-xs text-muted">{disconnected ? "Diff unavailable while disconnected" : "Loading…"}</div>
               ) : diff.notice ? (
                 <div className="p-3 text-xs text-muted">{diff.notice}</div>
               ) : (
@@ -145,7 +151,7 @@ function HistoryDialog({ target, onClose }: { target: Target; onClose: () => voi
                         (/^0+$/.test(b.short) ? (
                           <span>not committed yet</span>
                         ) : (
-                          <button onClick={() => openCommit(b.short)} title={`${b.summary}\n${b.author}, ${date(b.time)}`} className="truncate text-left hover:text-text">
+                          <button disabled={disconnected} onClick={() => openCommit(b.short)} title={`${b.summary}\n${b.author}, ${date(b.time)}`} className="truncate text-left hover:text-text">
                             {b.short} {b.author} · {new Date(b.time * 1000).toLocaleDateString()}
                           </button>
                         ))}

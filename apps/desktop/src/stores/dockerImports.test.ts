@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { DockerImage } from "../ipc/bindings/DockerImage";
 import type { ImageImportJob } from "../ipc/bindings/ImageImportJob";
 
 const dockerImages = vi.fn();
@@ -18,10 +19,13 @@ const job = (over: Partial<ImageImportJob>): ImageImportJob => ({
   bytes: 0,
   total: 10,
   loaded: [],
+  expected: [],
   error: null,
   note: null,
   ...over,
 });
+
+const image: DockerImage = { id: "1".repeat(64), repository: "myapp", tag: "latest", reference: "myapp:latest", size: 100, created_at: 1, containers: [] };
 
 describe("useImageImports", () => {
   beforeEach(() => {
@@ -31,7 +35,8 @@ describe("useImageImports", () => {
     useDockerImages.setState({ byHost: { h1: { images: [], error: null, at: 1, loading: false } } });
   });
 
-  it("keeps progress and reloads the images once, when the job ends", () => {
+  it("keeps progress and pins only verified rows after the job ends", async () => {
+    dockerImages.mockResolvedValueOnce([image]);
     const s = useImageImports.getState();
     s.received(job({ bytes: 3 }));
     s.received(job({ bytes: 10, phase: "loading" }));
@@ -40,7 +45,7 @@ describe("useImageImports", () => {
     s.received(job({ state: "done", phase: "", loaded: ["myapp:latest"] })); // repeated event
     expect(dockerImages).toHaveBeenCalledTimes(1);
     expect(useImageImports.getState().jobs.j1.state).toBe("done");
-    expect(useImageImports.getState().recent.h1).toEqual(["myapp:latest"]);
+    await vi.waitFor(() => expect(useImageImports.getState().recent.h1).toEqual(["myapp:latest"]));
   });
 
   it("also reloads after a failure or cancel (a load may have added images)", () => {
@@ -56,8 +61,18 @@ describe("useImageImports", () => {
     expect(dockerImages).not.toHaveBeenCalled();
   });
 
+  it("does not pin stale inventory when the list refresh fails after a completed load", async () => {
+    dockerImages.mockRejectedValueOnce(new Error("disconnected"));
+    useDockerImages.setState({ byHost: { h1: { images: [image], error: null, at: 1, loading: false } } });
+    useImageImports.getState().received(job({ state: "done", loaded: ["myapp:latest"] }));
+    await vi.waitFor(() => expect(useDockerImages.getState().byHost.h1.error).toBe("disconnected"));
+    expect(useImageImports.getState().jobs.j1.state).toBe("done");
+    expect(useImageImports.getState().recent.h1).toBeUndefined();
+  });
+
   it("forgets the pinned images when their status row is dismissed", () => {
     useImageImports.getState().received(job({ state: "done", loaded: ["a:1"] }));
+    useImageImports.getState().show("h1", ["a:1"]);
     useImageImports.getState().dismiss("j1");
     expect(useImageImports.getState().jobs).toEqual({});
     expect(useImageImports.getState().recent).toEqual({});

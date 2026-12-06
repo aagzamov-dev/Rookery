@@ -11,6 +11,7 @@ interface SessionsState {
   /** Take the tab's lease (connects). Safe to call repeatedly. */
   attach: (hostId: string) => Promise<void>;
   detach: (hostId: string) => Promise<void>;
+  refreshAttached: () => Promise<void>;
   clearError: (hostId: string) => void;
 }
 
@@ -20,7 +21,10 @@ export const useSessions = create<SessionsState>((set, get) => ({
   attaching: {},
   errors: {},
 
-  setInfo: (info) => set((s) => ({ byHost: { ...s.byHost, [info.host_id]: info } })),
+  setInfo: (info) => set((s) => ({
+    byHost: { ...s.byHost, [info.host_id]: info },
+    errors: info.state === "connected" && s.errors[info.host_id] ? { ...s.errors, [info.host_id]: null } : s.errors,
+  })),
 
   attach: async (hostId) => {
     const s = get();
@@ -47,6 +51,21 @@ export const useSessions = create<SessionsState>((set, get) => ({
       return { attachIds };
     });
     await api.sessionDetach(id);
+  },
+
+  refreshAttached: async () => {
+    const { attachIds, byHost } = get();
+    const hostIds = Object.keys(attachIds);
+    if (hostIds.length === 0) return;
+    await api.sessionNetworkRestored(hostIds);
+    const sessions = await api.sessionsAll();
+    for (const info of sessions) {
+      const hostId = info.host_id;
+      const current = get();
+      if (attachIds[hostId] && current.attachIds[hostId] === attachIds[hostId] && current.byHost[hostId] === byHost[hostId]) {
+        current.setInfo(info);
+      }
+    }
   },
 
   clearError: (hostId) => set((st) => ({ errors: { ...st.errors, [hostId]: null } })),

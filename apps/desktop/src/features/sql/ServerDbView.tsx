@@ -28,7 +28,7 @@ const DEFAULTS_PORT: Record<DbEngine, number> = { postgres: 5432, mysql: 3306 };
  * logins. The next time the view opens, it connects with it by itself. A login that failed is
  * never saved. Unticking it forgets the password.
  */
-export function ServerDbView({ hostId, visible = true, requestsActive = visible }: { hostId: string; visible?: boolean; requestsActive?: boolean }) {
+export function ServerDbView({ hostId, visible = true, requestsActive = visible, disconnected = false }: { hostId: string; visible?: boolean; requestsActive?: boolean; disconnected?: boolean }) {
   const host = useHosts((s) => s.hosts.find((h) => h.id === hostId));
   const [engine, setEngine] = useState<DbEngine>("postgres");
   const [address, setAddress] = useState("127.0.0.1");
@@ -112,6 +112,7 @@ export function ServerDbView({ hostId, visible = true, requestsActive = visible 
 
   /** Connect with a remembered login (the password stays in the vault). */
   const connectSaved = async (c: DbConnection) => {
+    if (disconnected) return;
     fill(c);
     setBusy(true);
     setError(null);
@@ -178,6 +179,7 @@ export function ServerDbView({ hostId, visible = true, requestsActive = visible 
   };
 
   const connect = async () => {
+    if (disconnected) return;
     // Nothing typed and this login's password is remembered: use the vault.
     if (!password && current?.has_password) return connectSaved(current);
     setBusy(true);
@@ -217,6 +219,7 @@ export function ServerDbView({ hostId, visible = true, requestsActive = visible 
       <SqlTab
         visible={visible}
         requestsActive={requestsActive}
+        disconnected={disconnected}
         tabKey={sqlKeyForHost(hostId)}
         sessionId={sessionId}
         label={host?.name ?? "server"}
@@ -269,7 +272,7 @@ export function ServerDbView({ hostId, visible = true, requestsActive = visible 
             <span className="text-xs text-muted">Saved logins on this server</span>
             {saved.map((c) => (
               <div key={c.id} className="flex items-center gap-2 rounded-lg border border-line bg-bg px-2.5 py-1.5">
-                <button type="button" onClick={() => (c.has_password ? void connectSaved(c) : fill(c))} className="flex min-w-0 flex-1 items-center gap-2 text-left text-[13px] hover:text-accent" title={c.has_password ? "Connect with the saved password" : "Fill in (no password saved)"}>
+                <button type="button" disabled={disconnected && c.has_password} onClick={() => (c.has_password ? void connectSaved(c) : fill(c))} className="flex min-w-0 flex-1 items-center gap-2 text-left text-[13px] hover:text-accent" title={c.has_password ? "Connect with the saved password" : "Fill in (no password saved)"}>
                   <span aria-hidden>{c.engine === "mysql" ? "🐬" : "🐘"}</span>
                   <span className="truncate font-mono text-xs">
                     {c.username}@{c.address}:{c.port}
@@ -337,7 +340,7 @@ export function ServerDbView({ hostId, visible = true, requestsActive = visible 
         </label>
         {error && <div className="rounded-lg border border-[#5A2D33] bg-[#33232A] px-3 py-2 text-[13px] text-prod-fg">{error}</div>}
         <div className="flex justify-end">
-          <Button variant="primary" type="submit" disabled={busy || !user.trim()}>
+          <Button variant="primary" type="submit" title={disconnected ? "Reconnect to the server first" : undefined} disabled={disconnected || busy || !user.trim()}>
             {busy && <Loader2 size={14} className="animate-spin" />}
             Connect
           </Button>

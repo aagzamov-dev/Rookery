@@ -85,11 +85,14 @@ function Confirm({ req }: { req: ConfirmRequest }) {
       }
     >
       {req.body && <p className="m-0 leading-relaxed text-muted">{req.body}</p>}
-      {req.preview && (
-        <pre className="m-0 max-h-64 overflow-auto rounded-lg border border-line bg-term p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-[#D3D9E4]">
-          {req.preview}
-        </pre>
+      {req.content}
+      {req.preview && req.collapsePreview && (
+        <details>
+          <summary className="cursor-pointer text-xs text-muted">Details</summary>
+          <CommandPreview text={req.preview} />
+        </details>
       )}
+      {req.preview && !req.collapsePreview && <CommandPreview text={req.preview} />}
       {req.typeToConfirm != null && (
         <form
           onSubmit={(e) => {
@@ -105,6 +108,10 @@ function Confirm({ req }: { req: ConfirmRequest }) {
       )}
     </Modal>
   );
+}
+
+function CommandPreview({ text }: { text: string }) {
+  return <pre className="m-0 max-h-64 overflow-auto rounded-lg border border-line bg-term p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-[#D3D9E4]">{text}</pre>;
 }
 
 function Choice({ req }: { req: ChoiceRequest }) {

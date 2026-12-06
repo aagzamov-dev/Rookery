@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DockerImage } from "../../ipc/bindings/DockerImage";
-import { unchangedTags, importedImages, loadedLabel, normalizeRef, overwriteWarning, overwrittenTags, pinImported, agoText, exportFileName, filterImages, formatBytes, imageName, inUse, isUnused, sortNewest, totalSize, uniqueRefs, archivePath, imageKey } from "./images";
+import { archivePreviewRows, importedImages, matchedImportRefs, normalizeRef, pinImported, agoText, exportFileName, filterImages, formatBytes, imageName, inUse, isUnused, sortNewest, totalSize, uniqueRefs, archivePath, imageKey } from "./images";
 
 const img = (over: Partial<DockerImage>): DockerImage => ({
   id: "a".repeat(64),
@@ -25,17 +25,19 @@ describe("image list helpers", () => {
   });
 
   it("filters unused images, dangling ones included", () => {
-    expect(filterImages([old, fresh, dangling], "", true).map((i) => i.reference)).toEqual(["app:1", "333333333333"]);
+    expect(filterImages([old, fresh, dangling], "", "unused").map((i) => i.reference)).toEqual(["app:1", "333333333333"]);
     expect(isUnused(fresh)).toBe(false);
+    expect(filterImages([old, fresh, dangling], "APP", "used")).toEqual([fresh]);
+    expect(filterImages([old, fresh, dangling], "APP:1", "used")).toEqual([]);
   });
 
   it("searches repository, tag and id", () => {
     const all = [old, fresh, dangling];
-    expect(filterImages(all, "APP:2", false)).toEqual([fresh]);
-    expect(filterImages(all, "latest", false)).toEqual([]);
-    expect(filterImages(all, "sha256:3333", false)).toEqual([dangling]);
-    expect(filterImages(all, "  ", false)).toHaveLength(3);
-    expect(filterImages(all, "app", true)).toEqual([old]);
+    expect(filterImages(all, "APP:2", "all")).toEqual([fresh]);
+    expect(filterImages(all, "latest", "all")).toEqual([]);
+    expect(filterImages(all, "sha256:3333", "all")).toEqual([dangling]);
+    expect(filterImages(all, "  ", "all")).toHaveLength(3);
+    expect(filterImages(all, "app", "unused")).toEqual([old]);
   });
 
   it("counts an image shown under several tags once in the total", () => {
@@ -99,57 +101,39 @@ describe("importing: names that would be taken over", () => {
   const dangling = img({ id: "3".repeat(64), repository: "<none>", tag: "<none>", reference: "333333333333" });
   const repoOnly = img({ id: "4".repeat(64), repository: "myapp", tag: "<none>", reference: "444444444444" });
 
-  it("finds the archive names an image already has", () => {
-    const r = overwrittenTags(["myapp:latest", "myapp:2", "registry.local:5000/team/api:v3"], [web, api, dangling]);
-    expect(r.map((o) => o.tag)).toEqual(["myapp:latest", "registry.local:5000/team/api:v3"]);
-    expect(r[0].existing).toBe(web);
+  it("classifies new, unchanged, and replacement tags in archive order", () => {
+    expect(archivePreviewRows(
+      ["myapp:latest", "myapp:2", "registry.local:5000/team/api:v3"],
+      [web, api, dangling, repoOnly],
+      [{ tag: "myapp:latest", ids: [web.id] }],
+    )).toEqual([
+      { tag: "myapp:latest", status: "present" },
+      { tag: "myapp:2", status: "new" },
+      { tag: "registry.local:5000/team/api:v3", status: "replaces" },
+    ]);
   });
 
-  it("says nothing for new names, untagged archives and untagged rows", () => {
-    expect(overwrittenTags(["myapp:2"], [web])).toEqual([]);
-    expect(overwrittenTags([], [web, api])).toEqual([]);
-    expect(overwrittenTags(["myapp:<none>", "<none>:<none>"], [dangling, repoOnly])).toEqual([]);
-    expect(overwrittenTags(["myapp:latest"], [])).toEqual([]);
-  });
-
-  it("tells each name once and ignores case-different names (names are case-sensitive)", () => {
-    expect(overwrittenTags(["myapp:latest", "myapp:latest"], [web])).toHaveLength(1);
-    expect(overwrittenTags(["MyApp:latest"], [web])).toEqual([]);
-  });
-
-  it("matches docker.io spellings of the same name", () => {
+  it("treats unproven IDs as replacements and normalizes duplicate names", () => {
     expect(normalizeRef("docker.io/library/myapp:latest")).toBe("myapp:latest");
-    expect(normalizeRef("docker.io/acme/web:1")).toBe("acme/web:1");
-    expect(normalizeRef("library/a/b:1")).toBe("library/a/b:1");
-    expect(overwrittenTags(["docker.io/library/myapp:latest"], [web])).toHaveLength(1);
+    expect(archivePreviewRows(
+      ["docker.io/library/myapp:latest", "myapp:latest"],
+      [{ ...web, id: `sha256:${web.id}` }],
+      [{ tag: "docker.io/library/myapp:latest", ids: [web.id] }],
+    )).toEqual([{ tag: "myapp:latest", status: "present" }]);
+    expect(archivePreviewRows(["myapp:latest"], [web], [{ tag: "other:1", ids: [web.id] }]))
+      .toEqual([{ tag: "myapp:latest", status: "replaces" }]);
+    expect(archivePreviewRows(["myapp:latest"], [web], [{ tag: "myapp:latest", ids: [api.id] }]))
+      .toEqual([{ tag: "myapp:latest", status: "replaces" }]);
+    expect(archivePreviewRows(["myapp:latest"], [repoOnly, dangling], []))
+      .toEqual([{ tag: "myapp:latest", status: "new" }]);
+    expect(archivePreviewRows([], [web, api], [])).toEqual([]);
   });
 
-  it("treats a name as unchanged only when the proven id is the server's id", () => {
-    const ids = [{ tag: "myapp:latest", ids: ["9".repeat(64), "1".repeat(64)] }];
-    expect(overwrittenTags(["myapp:latest"], [web], ids)).toEqual([]);
-    expect(unchangedTags(["myapp:latest"], [web], ids)).toEqual(["myapp:latest"]);
-    // another image holds the name: still a warning
-    const other = { ...web, id: "7".repeat(64) };
-    expect(overwrittenTags(["myapp:latest"], [other], ids)).toHaveLength(1);
-    expect(unchangedTags(["myapp:latest"], [other], ids)).toEqual([]);
-    // ids proven for a different name do not count, and no ids (not verified) keep the warning
-    expect(overwrittenTags(["myapp:latest"], [web], [{ tag: "other:1", ids: ["1".repeat(64)] }])).toHaveLength(1);
-    expect(overwrittenTags(["myapp:latest"], [web], [])).toHaveLength(1);
-    expect(unchangedTags(["myapp:latest"], [web])).toEqual([]);
-    // a sha256: prefix on the server side and docker.io spellings still match
-    expect(unchangedTags(["docker.io/library/myapp:latest"], [{ ...web, id: `sha256:${"1".repeat(64)}` }], ids)).toEqual(["myapp:latest"]);
-  });
-
-  it("keeps the warning for a name the core could not prove (e.g. the archive's two lists disagree)", () => {
-    // The core leaves such a name out of tag_ids even though its id would match the server's image.
-    const proven = [{ tag: "other:1", ids: ["1".repeat(64)] }];
-    expect(overwrittenTags(["myapp:latest"], [web], proven).map((o) => o.tag)).toEqual(["myapp:latest"]);
-    expect(unchangedTags(["myapp:latest"], [web], proven)).toEqual([]);
-    expect(unchangedTags(["myapp:latest", "other:1"], [web, img({ id: "1".repeat(64), repository: "other", tag: "1", reference: "other:1" })], proven)).toEqual(["other:1"]);
-  });
-
-  it("words the warning with the name", () => {
-    expect(overwriteWarning({ tag: "myapp:latest", existing: web })).toBe("myapp:latest already exists. Importing gives this name to the new image; the old one stays but becomes untagged.");
+  it("requires the expected ID when checking a known tag after load", () => {
+    const expected = [{ tag: "docker.io/library/myapp:latest", ids: [web.id] }];
+    expect(matchedImportRefs([web], [], expected)).toEqual(["myapp:latest"]);
+    expect(matchedImportRefs([{ ...web, id: api.id }], ["myapp:latest"], expected)).toEqual([]);
+    expect(matchedImportRefs([dangling], [`sha256:${dangling.id}`], [])).toEqual([`sha256:${dangling.id}`]);
   });
 
   it("puts what docker load reported first", () => {
@@ -159,10 +143,5 @@ describe("importing: names that would be taken over", () => {
     expect(pinImported(list, ["registry.local:5000/team/api:v3"]).map((i) => i.reference)).toEqual(["registry.local:5000/team/api:v3", "old:1", "myapp:latest", "333333333333"]);
     expect(pinImported(list, [])).toBe(list);
     expect(pinImported(list, ["nothing:here"])).toEqual(list);
-  });
-
-  it("labels untagged loads by id", () => {
-    expect(loadedLabel("myapp:latest")).toBe("myapp:latest");
-    expect(loadedLabel(`sha256:${"ab".repeat(32)}`)).toBe("untagged image abababababab");
   });
 });

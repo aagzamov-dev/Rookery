@@ -7,6 +7,8 @@ import type { ImageImportJob } from "../ipc/bindings/ImageImportJob";
 import type { LogExportJob } from "../ipc/bindings/LogExportJob";
 import type { SudoState } from "../ipc/bindings/SudoState";
 import { api, asCoreError } from "../ipc/api";
+import { matchedImportRefs } from "../features/docker/images";
+import { useSessions } from "./sessions";
 
 export interface HostDocker {
   containers: Container[];
@@ -184,6 +186,7 @@ interface ImageImportsState {
   /** Per server: what the last finished import loaded, so the list shows it first. */
   recent: Record<string, string[]>;
   received: (job: ImageImportJob) => void;
+  show: (hostId: string, refs: string[]) => void;
   dismiss: (id: string) => void;
 }
 
@@ -194,15 +197,22 @@ export const anyImageImportRunning = (jobs: Record<string, ImageImportJob>): boo
 export const useImageImports = create<ImageImportsState>((set, get) => ({
   jobs: {},
   recent: {},
+  show: (hostId, refs) => set((s) => ({ recent: { ...s.recent, [hostId]: refs } })),
   received: (job) => {
     const first = get().jobs[job.id]?.state !== job.state && job.state !== "running";
-    set((s) => ({
-      jobs: { ...s.jobs, [job.id]: job },
-      recent: first && job.loaded.length > 0 ? { ...s.recent, [job.host_id]: job.loaded } : s.recent,
-    }));
+    set((s) => ({ jobs: { ...s.jobs, [job.id]: job } }));
     // The images list is read again once, when the job ends: imported images show up (a cancelled
     // or failed load may also have added some). A list that was never opened loads on first open.
-    if (first && useDockerImages.getState().byHost[job.host_id]) void useDockerImages.getState().load(job.host_id);
+    const session = useSessions.getState().byHost[job.host_id];
+    if (first && (!session || session.state === "connected") && useDockerImages.getState().byHost[job.host_id]) {
+      void useDockerImages.getState().load(job.host_id).then(() => {
+        const inventory = useDockerImages.getState().byHost[job.host_id];
+        const latest = Object.values(get().jobs).filter((item) => item.host_id === job.host_id).at(-1);
+        if (job.state !== "done" || latest?.id !== job.id || !inventory || inventory.loading || inventory.error) return;
+        const matches = matchedImportRefs(inventory.images, job.loaded, job.expected);
+        if (matches.length > 0) get().show(job.host_id, matches);
+      });
+    }
   },
   dismiss: (id) =>
     set((s) => {

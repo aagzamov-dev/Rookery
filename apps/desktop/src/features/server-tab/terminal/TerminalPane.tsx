@@ -9,11 +9,12 @@ interface Props {
   hostId: string;
   visible: boolean;
   active?: boolean;
+  disconnected?: boolean;
   opts: TermOptions;
 }
 
 /** Hosts one registry terminal. Stays mounted while its tab exists. */
-export function TerminalPane({ termKey, hostId, visible, active = visible, opts }: Props) {
+export function TerminalPane({ termKey, hostId, visible, active = visible, disconnected = false, opts }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const attached = useRef(false);
   const sudo = useTermUi((s) => !!s.sudoPrompt[termKey]);
@@ -26,6 +27,10 @@ export function TerminalPane({ termKey, hostId, visible, active = visible, opts 
     // Disposal happens when the slot or tab is closed, not on unmount.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [termKey, hostId, active]);
+
+  useEffect(() => {
+    terminalRegistry.setInputBlocked(termKey, disconnected);
+  }, [active, disconnected, termKey]);
 
   useEffect(() => {
     terminalRegistry.setVisible(termKey, active);
@@ -48,6 +53,8 @@ export function TerminalPane({ termKey, hostId, visible, active = visible, opts 
       {findOpen && <FindBar termKey={termKey} />}
       {sudo && (
         <button
+          disabled={disconnected}
+          title={disconnected ? "Reconnect to fill the sudo password" : undefined}
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => void terminalRegistry.sudoFill(termKey)}
           className="absolute right-4 bottom-4 flex items-center gap-2 rounded-lg border border-accent-line bg-accent-bg px-3 py-2 text-xs text-text shadow-lg hover:brightness-110"

@@ -15,11 +15,13 @@ export function sortNewest(images: DockerImage[]): DockerImage[] {
 /** No container (running or stopped) uses it; dangling images are included. */
 export const isUnused = (i: DockerImage) => i.containers.length === 0;
 
+export type ImageUsage = "all" | "used" | "unused";
+
 /** Search in repository, tag and id (the id also matches by prefix with or without `sha256:`). */
-export function filterImages(images: DockerImage[], query: string, unusedOnly: boolean): DockerImage[] {
+export function filterImages(images: DockerImage[], query: string, usage: ImageUsage): DockerImage[] {
   const q = query.trim().toLowerCase().replace(/^sha256:/, "");
   return images.filter((i) => {
-    if (unusedOnly && !isUnused(i)) return false;
+    if (usage !== "all" && isUnused(i) !== (usage === "unused")) return false;
     if (!q) return true;
     return i.repository.toLowerCase().includes(q) || i.tag.toLowerCase().includes(q) || `${i.repository}:${i.tag}`.toLowerCase().includes(q) || i.id.toLowerCase().includes(q);
   });
@@ -111,63 +113,39 @@ export function normalizeRef(ref: string): string {
   return r;
 }
 
-/** An imported name that a different image on the server already has. */
-export interface Overwrite {
-  tag: string;
-  existing: DockerImage;
-}
-
-/** The names of the archive that images on the server already have, each once, with the existing row. */
-function takenNames(tags: string[], images: DockerImage[]): Overwrite[] {
-  const byName = new Map<string, DockerImage>();
-  for (const i of images) if (!isUntagged(i) && !byName.has(`${i.repository}:${i.tag}`)) byName.set(`${i.repository}:${i.tag}`, i);
-  const seen = new Set<string>();
-  const out: Overwrite[] = [];
-  for (const raw of tags) {
-    const tag = normalizeRef(raw);
-    const existing = byName.get(tag);
-    if (existing && !seen.has(tag)) {
-      seen.add(tag);
-      out.push({ tag, existing });
-    }
+/** Classify each tag against the live inventory used for confirmation. */
+export function archivePreviewRows(tags: string[], inventory: DockerImage[], tagIds: ImageTagIds[]) {
+  const existing = new Map<string, DockerImage>();
+  for (const image of inventory) {
+    if (isUntagged(image)) continue;
+    const ref = normalizeRef(`${image.repository}:${image.tag}`);
+    if (!existing.has(ref)) existing.set(ref, image);
   }
-  return out;
+  const proven = new Map(tagIds.map(({ tag, ids }) => [normalizeRef(tag), ids]));
+  return [...new Set(tags.map(normalizeRef))].map((tag) => {
+    const match = existing.get(tag);
+    const same = match && proven.get(tag)?.includes(match.id.replace(/^sha256:/, ""));
+    return { tag, status: !match ? "new" : same ? "present" : "replaces" } as const;
+  });
 }
-
-/**
- * The server's image is the very image the archive carries. The core only lists ids for a name when the
- * archive's own lists agree about it and every pairing was proven by hashing the file; a name without
- * an entry (forged, disagreeing or unverifiable) is never "unchanged".
- */
-const isSameImage = (o: Overwrite, tagIds: ImageTagIds[]): boolean => {
-  const ids = tagIds.filter((t) => normalizeRef(t.tag) === o.tag).flatMap((t) => t.ids);
-  return ids.includes(o.existing.id.replace(/^sha256:/, ""));
-};
-
-/**
- * Which of the archive's names are taken by a DIFFERENT image already on the server (untagged rows
- * have no name to take). A name whose server image is verified to be the same one is not here: see
- * `unchangedTags`. Without verified ids every taken name counts, the safe side.
- */
-export function overwrittenTags(tags: string[], images: DockerImage[], tagIds: ImageTagIds[] = []): Overwrite[] {
-  return takenNames(tags, images).filter((o) => !isSameImage(o, tagIds));
-}
-
-/** Names the server already has as exactly this image: importing changes nothing for them. */
-export function unchangedTags(tags: string[], images: DockerImage[], tagIds: ImageTagIds[] = []): string[] {
-  return takenNames(tags, images).filter((o) => isSameImage(o, tagIds)).map((o) => o.tag);
-}
-
-export const overwriteWarning = (o: Overwrite): string => `${o.tag} already exists. Importing gives this name to the new image; the old one stays but becomes untagged.`;
-
-/** What `docker load` reported for one image: a name, or `sha256:<id>` for an untagged image. */
-export const loadedLabel = (loaded: string): string => (loaded.startsWith("sha256:") ? `untagged image ${shortId(loaded)}` : loaded);
 
 const isLoaded = (i: DockerImage, loaded: string[]): boolean =>
-  loaded.some((l) => (l.startsWith("sha256:") ? i.id.startsWith(l.slice("sha256:".length)) : !isUntagged(i) && `${i.repository}:${i.tag}` === normalizeRef(l)));
+  loaded.some((l) => (l.startsWith("sha256:") ? i.id.startsWith(l.slice("sha256:".length)) : !isUntagged(i) && normalizeRef(`${i.repository}:${i.tag}`) === normalizeRef(l)));
 
 /** Rows `docker load` just reported, in the list's order. */
 export const importedImages = (images: DockerImage[], loaded: string[]): DockerImage[] => images.filter((i) => isLoaded(i, loaded));
+
+/** Match an expected tag only to its proven image ID when the archive supplied one. */
+export function matchedImportRefs(images: DockerImage[], loaded: string[], expected: ImageTagIds[]): string[] {
+  const known = new Map(expected.map((item) => [normalizeRef(item.tag), item.ids]));
+  return [...new Set([...loaded.map(normalizeRef), ...known.keys()])].filter((ref) =>
+    images.some((image) => {
+      if (!isLoaded(image, [ref])) return false;
+      const ids = known.get(ref);
+      return !ids?.length || ids.includes(image.id.replace(/^sha256:/, ""));
+    }),
+  );
+}
 
 /** The imported rows first (in list order), then the rest: a new import is not lost among older-built images. */
 export function pinImported(images: DockerImage[], loaded: string[]): DockerImage[] {

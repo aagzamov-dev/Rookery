@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import clsx from "clsx";
 import { Loader2, Play, RefreshCw, RotateCw, ScrollText, Search, Square } from "lucide-react";
 import { api, asCoreError } from "../../ipc/api";
@@ -19,9 +19,12 @@ export function ServicesView({ hostId, visible }: { hostId: string; visible: boo
   const [err, setErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [q, setQ] = useState("");
+  const active = useRef(visible);
+  active.current = visible;
   const [show, setShow] = useState<"all" | "running" | "failed">("all");
 
   const load = async (force = false) => {
+    if (!active.current) return;
     const c = cache.get(hostId);
     if (!force && c && Date.now() - c.at < FRESH_MS) return setList(c.list);
     setLoading(true);
@@ -44,9 +47,10 @@ export function ServicesView({ hostId, visible }: { hostId: string; visible: boo
 
   // Actions run in a terminal so you type the sudo password yourself (never stored or sent silently).
   const inTerminal = async (cmd: string, title: string, confirmProd: boolean) => {
+    if (!active.current) return;
     if (confirmProd && host?.env_label === "prod") {
       const ok = await askConfirm({ title: `Run on PROD — ${host.name}?`, preview: cmd, confirmLabel: "Run", danger: true });
-      if (!ok) return;
+      if (!ok || !active.current) return;
     }
     const key = useTabs.getState().addTerminal(hostId, { title });
     if (!key) return;
@@ -82,7 +86,7 @@ export function ServicesView({ hostId, visible }: { hostId: string; visible: boo
             <Search size={12} />
             <input aria-label="Filter services" placeholder="Filter" value={q} onChange={(e) => setQ(e.target.value)} className="w-32 bg-transparent text-xs text-text outline-none" />
           </label>
-          <button aria-label="Refresh" title="Refresh" onClick={() => void load(true)} className="grid h-7 w-7 place-items-center rounded-md border border-line text-muted hover:text-text">
+          <button aria-label="Refresh" disabled={!visible} title={visible ? "Refresh" : "Reconnect to refresh services"} onClick={() => void load(true)} className="grid h-7 w-7 place-items-center rounded-md border border-line text-muted hover:text-text">
             <RefreshCw size={13} className={loading ? "animate-spin" : ""} />
           </button>
         </div>
@@ -107,18 +111,18 @@ export function ServicesView({ hostId, visible }: { hostId: string; visible: boo
               </span>
               <span className="truncate text-xs text-muted">{s.description}</span>
               <span className="invisible flex justify-end gap-0.5 group-hover/s:visible">
-                <Btn label="Follow journal" onClick={() => void inTerminal(`journalctl -u ${sq(s.name)} -f -n 200`, `journal ${s.name}`, false)}>
+                <Btn disabled={!visible} label="Follow journal" onClick={() => void inTerminal(`journalctl -u ${sq(s.name)} -f -n 200`, `journal ${s.name}`, false)}>
                   <ScrollText size={14} />
                 </Btn>
-                <Btn label="Restart (asks for sudo in a terminal)" onClick={() => void inTerminal(`sudo systemctl restart ${sq(s.name)} && systemctl status ${sq(s.name)} --no-pager -n 5`, `restart ${s.name}`, true)}>
+                <Btn disabled={!visible} label="Restart (asks for sudo in a terminal)" onClick={() => void inTerminal(`sudo systemctl restart ${sq(s.name)} && systemctl status ${sq(s.name)} --no-pager -n 5`, `restart ${s.name}`, true)}>
                   <RotateCw size={14} />
                 </Btn>
                 {s.sub === "running" ? (
-                  <Btn label="Stop (asks for sudo in a terminal)" onClick={() => void inTerminal(`sudo systemctl stop ${sq(s.name)}`, `stop ${s.name}`, true)}>
+                  <Btn disabled={!visible} label="Stop (asks for sudo in a terminal)" onClick={() => void inTerminal(`sudo systemctl stop ${sq(s.name)}`, `stop ${s.name}`, true)}>
                     <Square size={13} />
                   </Btn>
                 ) : (
-                  <Btn label="Start (asks for sudo in a terminal)" onClick={() => void inTerminal(`sudo systemctl start ${sq(s.name)} && systemctl status ${sq(s.name)} --no-pager -n 5`, `start ${s.name}`, true)}>
+                  <Btn disabled={!visible} label="Start (asks for sudo in a terminal)" onClick={() => void inTerminal(`sudo systemctl start ${sq(s.name)} && systemctl status ${sq(s.name)} --no-pager -n 5`, `start ${s.name}`, true)}>
                     <Play size={13} />
                   </Btn>
                 )}
@@ -131,9 +135,9 @@ export function ServicesView({ hostId, visible }: { hostId: string; visible: boo
   );
 }
 
-function Btn({ label, onClick, children }: { label: string; onClick: () => void; children: React.ReactNode }) {
+function Btn({ label, onClick, disabled, children }: { label: string; disabled?: boolean; onClick: () => void; children: React.ReactNode }) {
   return (
-    <button aria-label={label} title={label} onClick={onClick} className="grid h-[30px] w-[30px] place-items-center rounded-md text-muted hover:bg-line hover:text-text">
+    <button aria-label={label} disabled={disabled} title={disabled ? "Reconnect for server actions" : label} onClick={onClick} className="grid h-[30px] w-[30px] place-items-center rounded-md text-muted hover:bg-line hover:text-text">
       {children}
     </button>
   );

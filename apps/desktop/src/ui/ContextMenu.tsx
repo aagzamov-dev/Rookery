@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import clsx from "clsx";
 import { Check } from "lucide-react";
@@ -91,8 +91,10 @@ export function ContextMenu({ x, y, items, onClose, className }: { x: number; y:
 export function useContextMenu(className?: string) {
   const [state, setState] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const unlocked = useVault((s) => !!s.status?.unlocked);
+  const close = useCallback(() => setState(null), []);
   useEffect(() => { if (!unlocked) setState(null); }, [unlocked]);
   return {
+    close,
     open: (items: MenuItem[] | (() => MenuItem[])) => (e: React.MouseEvent) => {
       e.preventDefault();
       e.stopPropagation();

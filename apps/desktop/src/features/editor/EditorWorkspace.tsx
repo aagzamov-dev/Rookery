@@ -75,7 +75,9 @@ const METHOD: Record<string, string> = {
   unchanged: "it already had this text",
 };
 
-export function EditorWorkspace({ hostId, visible }: { hostId: string; visible: boolean }) {
+const SAVE_WHILE_OFFLINE = "Reconnect to save to the server. Your draft is still open.";
+
+export function EditorWorkspace({ hostId, visible, disconnected = false }: { hostId: string; visible: boolean; disconnected?: boolean }) {
   const host = useHosts((s) => s.hosts.find((h) => h.id === hostId));
   const he = useEditor((s) => s.byHost[hostId]);
   const prefs = useEditor((s) => s.prefs);
@@ -97,6 +99,8 @@ export function EditorWorkspace({ hostId, visible }: { hostId: string; visible: 
   const [history, setHistory] = useState(false);
   const [quick, setQuick] = useState(false);
   const tabMenu = useContextMenu();
+  const closeTabMenu = tabMenu.close;
+  useEffect(() => { if (disconnected) closeTabMenu(); }, [closeTabMenu, disconnected]);
   const treeRoot = useEditor((s) => s.roots[hostId] ?? null);
   const editorEl = useRef<HTMLDivElement>(null);
   const savingKeys = useRef(new Set<string>());
@@ -120,8 +124,8 @@ export function EditorWorkspace({ hostId, visible }: { hostId: string; visible: 
 
   useEffect(() => {
     const view = mounted.get(hostId)?.view;
-    if (view && (!visible || !unlocked)) closeSearchPanel(view);
-  }, [hostId, visible, unlocked]);
+    if (view && ((!visible && !disconnected) || !unlocked)) closeSearchPanel(view);
+  }, [hostId, visible, disconnected, unlocked]);
 
   useEffect(() => {
     const m = mounted.get(hostId);
@@ -174,6 +178,10 @@ export function EditorWorkspace({ hostId, visible }: { hostId: string; visible: 
   // ------------------------------------------------------------ open
   const open = useCallback(
     async (path: string) => {
+      if (disconnected) {
+        setNote({ kind: "error", text: "Reconnect to open files from the server." });
+        return;
+      }
       try {
         await openFileOrSudo(hostId, path);
         setNote(null);
@@ -181,10 +189,14 @@ export function EditorWorkspace({ hostId, visible }: { hostId: string; visible: 
         setNote({ kind: "error", text: asCoreError(e).message });
       }
     },
-    [hostId],
+    [hostId, disconnected],
   );
 
   const openPath = async () => {
+    if (disconnected) {
+      setNote({ kind: "error", text: "Reconnect to open files from the server." });
+      return;
+    }
     const dir = doc ? parentPath(doc.path) : "~";
     const p = await askText({ title: "Open file", label: hostId === COMPUTER_ID ? "Path on this computer (absolute, or ~/…)" : "Path on the server (absolute, or ~/…)", value: dir.endsWith("/") ? dir : `${dir}/`, confirmLabel: "Open" });
     if (p) await open(p);
@@ -202,6 +214,10 @@ export function EditorWorkspace({ hostId, visible }: { hostId: string; visible: 
     if (asked === "normal" && text === d.baseText) {
       flash({ kind: "info", text: "No changes to save." }, 2000);
       return true;
+    }
+    if (disconnected) {
+      flash({ kind: "error", text: SAVE_WHILE_OFFLINE });
+      return false;
     }
     if (isProd && !reviewed) {
       setReview({ key, text, mode });
@@ -292,6 +308,7 @@ export function EditorWorkspace({ hostId, visible }: { hostId: string; visible: 
   };
 
   const compare = async (d: EditorDoc) => {
+    if (disconnected) return;
     try {
       const f = d.sudo ? await api.editorOpenSudo(hostId, d.realPath) : await api.editorOpen(hostId, d.realPath);
       setMerge({ key: d.key, mine: textOf(d.key), theirs: f.content, theirsVersion: f.version, compare: true });
@@ -301,6 +318,7 @@ export function EditorWorkspace({ hostId, visible }: { hostId: string; visible: 
   };
 
   const dropMine = async (d: EditorDoc) => {
+    if (disconnected) return;
     if (d.dirty) {
       const ok = await askConfirm({ title: `Reload ${d.name} from ${location}?`, body: "Your unsaved changes in this tab are lost.", confirmLabel: "Reload", danger: true });
       if (!ok) return;
@@ -310,7 +328,7 @@ export function EditorWorkspace({ hostId, visible }: { hostId: string; visible: 
 
   /** Quick open: ⌘P on macOS (Ctrl+P moves the cursor up there), Ctrl+P elsewhere; before the editor sees it. */
   const onKeyCapture = (e: ReactKeyboardEvent) => {
-    if (merge || review || history || quick) return;
+    if (disconnected || merge || review || history || quick) return;
     const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
     if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
       e.preventDefault();
@@ -358,25 +376,26 @@ export function EditorWorkspace({ hostId, visible }: { hostId: string; visible: 
       { label: "Close saved tabs", onClick: () => void closeMany((useEditor.getState().byHost[hostId]?.docs ?? []).filter((x) => !x.dirty).map((x) => x.key)) },
       { label: "Close all", onClick: () => void closeMany(all) },
       { kind: "separator" },
-      { label: "Rename…", icon: <Pencil size={13} />, onClick: () => void renameEntry(ctx, entry), disabled: d.dirty },
+      { label: "Rename…", icon: <Pencil size={13} />, onClick: () => void renameEntry(ctx, entry), disabled: d.dirty || disconnected },
       { label: "Copy path", icon: <Copy size={13} />, onClick: () => void copyText(d.path).catch(() => {}) },
       {
         label: "Show in Files",
         icon: <FolderOpen size={13} />,
+        disabled: disconnected,
         onClick: () => {
           void useFiles.getState().open(hostId, parentPath(d.path));
           useTabs.getState().setView(hostId, "files");
         },
       },
       { kind: "separator" },
-      { label: "Git history", icon: <GitCommitHorizontal size={13} />, onClick: () => void showFileHistory(hostId, d.realPath, "history").catch((e) => ctx.note(asCoreError(e).message)) },
-      { label: "Git blame", icon: <GitCommitHorizontal size={13} />, onClick: () => void showFileHistory(hostId, d.realPath, "blame").catch((e) => ctx.note(asCoreError(e).message)) },
+      { label: "Git history", icon: <GitCommitHorizontal size={13} />, disabled: disconnected, onClick: () => void showFileHistory(hostId, d.realPath, "history").catch((e) => ctx.note(asCoreError(e).message)) },
+      { label: "Git blame", icon: <GitCommitHorizontal size={13} />, disabled: disconnected, onClick: () => void showFileHistory(hostId, d.realPath, "blame").catch((e) => ctx.note(asCoreError(e).message)) },
     ];
   };
 
   return (
     <div className="relative isolate flex h-full min-h-0 overflow-hidden bg-bg" onKeyDown={onKey} onKeyDownCapture={onKeyCapture}>
-      <FileTree hostId={hostId} visible={visible} activePath={doc?.path ?? null} onOpen={(p) => void open(p)} onOpenPath={() => void openPath()} onQuickOpen={() => setQuick(true)} />
+      <FileTree hostId={hostId} visible={visible} disconnected={disconnected} activePath={doc?.path ?? null} onOpen={(p) => void open(p)} onOpenPath={() => void openPath()} onQuickOpen={() => setQuick(true)} />
 
       <div className="flex min-w-0 flex-1 flex-col" style={{ ["--ed-font" as string]: fontFamily, ["--ed-size" as string]: `${fontSize}px` }}>
         {/* tabs */}
@@ -463,8 +482,8 @@ export function EditorWorkspace({ hostId, visible }: { hostId: string; visible: 
             )}
             <button
               onClick={() => void save(doc.key)}
-              disabled={doc.readOnly || saving === doc.key}
-              title="Save (Ctrl+S)"
+              disabled={disconnected || doc.readOnly || saving === doc.key}
+              title={disconnected ? "Reconnect to save to the server" : "Save (Ctrl+S)"}
               className={clsx(
                 "ml-1 flex h-7 items-center gap-1.5 rounded-md px-3 font-medium disabled:opacity-50",
                 doc.dirty ? (isProd ? "bg-[#33232A] text-prod-fg ring-1 ring-[#5A2D33]" : "bg-accent text-bg") : "text-muted hover:bg-panel2 hover:text-text",
@@ -477,7 +496,8 @@ export function EditorWorkspace({ hostId, visible }: { hostId: string; visible: 
         )}
 
         {/* banners */}
-        {doc && <Banners doc={doc} onCompare={() => void compare(doc)} onReload={() => void dropMine(doc)} />}
+        {disconnected && <p className="m-0 border-b border-line px-3 py-1.5 text-xs text-warn">Reconnect to load or save files. You can keep editing your open drafts.</p>}
+        {doc && !disconnected && <Banners doc={doc} onCompare={() => void compare(doc)} onReload={() => void dropMine(doc)} />}
         {note && (
           <div
             className={clsx(
@@ -495,7 +515,7 @@ export function EditorWorkspace({ hostId, visible }: { hostId: string; visible: 
         {/* editor */}
         <div className="relative min-h-0 flex-1">
           <div ref={editorEl} className="absolute inset-0" style={{ display: doc ? "block" : "none" }} />
-          {!doc && <Empty onOpenPath={() => void openPath()} />}
+          {!doc && !disconnected && <Empty onOpenPath={() => void openPath()} />}
         </div>
 
         {/* status */}
@@ -522,7 +542,7 @@ export function EditorWorkspace({ hostId, visible }: { hostId: string; visible: 
         )}
       </div>
 
-      {merge && doc && getDoc(merge.key) && (
+      {merge && !disconnected && doc && getDoc(merge.key) && (
         <MergeDialog
           doc={getDoc(merge.key)!}
           input={merge}
@@ -555,7 +575,7 @@ export function EditorWorkspace({ hostId, visible }: { hostId: string; visible: 
           }}
         />
       )}
-      {review && getDoc(review.key) && (
+      {review && !disconnected && getDoc(review.key) && (
         <ReviewDialog
           doc={getDoc(review.key)!}
           text={review.text}

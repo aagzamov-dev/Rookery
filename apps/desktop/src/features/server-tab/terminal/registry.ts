@@ -220,6 +220,7 @@ class TerminalRegistry {
     }
 
     term.onData((data) => {
+      if (term.options.disableStdin) return;
       if (entry.exited) {
         if (data === "\r") void this.connect(entry);
         return;
@@ -309,12 +310,13 @@ class TerminalRegistry {
   }
 
   private write(e: Entry, data: string) {
-    if (!e.termId) return;
+    if (!e.termId || e.term.options.disableStdin) return;
     if (e.local) void api.localTermWrite(e.termId, data);
     else void api.termWrite(e.termId, data);
   }
 
   private send(e: Entry, data: string) {
+    if (e.term.options.disableStdin) return;
     if (e.termId) this.write(e, data);
     else e.pending += data;
   }
@@ -449,6 +451,7 @@ class TerminalRegistry {
   /** Type text at the prompt without pressing Enter (bracketed paste when the shell supports it). */
   typeText(key: string, text: string) {
     const e = this.byKey.get(key);
+    if (e?.term.options.disableStdin) return;
     if (e?.termId) {
       e.term.paste(text);
       e.lineBuf = null;
@@ -462,7 +465,7 @@ class TerminalRegistry {
   /** Send raw input (custom keys / macros). */
   sendRaw(key: string, data: string) {
     const e = this.byKey.get(key);
-    if (!e) return;
+    if (!e || e.term.options.disableStdin) return;
     trackLine(e, data);
     this.send(e, data);
     this.broadcastFrom(e, data);
@@ -473,6 +476,7 @@ class TerminalRegistry {
     const raw = command.replace(/\r?\n/g, "\r") + "\r";
     const e = this.byKey.get(key);
     if (e) {
+      if (e.term.options.disableStdin) return;
       e.cmdStart = Date.now();
       e.cmdText = command.split("\n")[0];
       this.send(e, raw);
@@ -515,7 +519,7 @@ class TerminalRegistry {
 
   async sudoFill(key: string) {
     const e = this.byKey.get(key);
-    if (!e?.termId || e.local) return;
+    if (!e?.termId || e.local || e.term.options.disableStdin) return;
     useTermUi.getState().setSudo(key, false);
     try {
       await api.termSudoFill(e.termId);
@@ -635,6 +639,11 @@ class TerminalRegistry {
   setVisible(key: string, v: boolean) {
     const e = this.byKey.get(key);
     if (e) e.visible = v;
+  }
+
+  setInputBlocked(key: string, blocked: boolean) {
+    const entry = this.byKey.get(key);
+    if (entry) entry.term.options.disableStdin = blocked;
   }
 
   fit(key: string) {

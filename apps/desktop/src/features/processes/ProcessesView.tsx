@@ -52,6 +52,7 @@ export function ProcessesView({ hostId, visible }: { hostId: string; visible: bo
   }, [visible, paused, hostId]);
 
   const kill = async (p: Process, force: boolean) => {
+    if (!active.current) return;
     const ok = await askConfirm({
       title: `${force ? "Force kill" : "Stop"} ${p.command} (PID ${p.pid})?`,
       body: `${force ? "SIGKILL ends it immediately (no cleanup)." : "SIGTERM asks it to exit cleanly."}${host?.env_label === "prod" ? " This is a PRODUCTION server." : ""}`,
@@ -59,7 +60,7 @@ export function ProcessesView({ hostId, visible }: { hostId: string; visible: bo
       confirmLabel: force ? "Force kill" : "Stop process",
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || !active.current) return;
     try {
       await api.processKill(hostId, p.pid, force, true);
       setNote(`Sent ${force ? "SIGKILL" : "SIGTERM"} to ${p.pid}`);
@@ -93,7 +94,7 @@ export function ProcessesView({ hostId, visible }: { hostId: string; visible: bo
           <button aria-label={paused ? "Resume" : "Pause"} title={paused ? "Resume" : "Pause"} onClick={() => setPaused(!paused)} className="grid h-7 w-7 place-items-center rounded-md border border-line text-muted hover:text-text">
             {paused ? <Play size={12} /> : <Pause size={12} />}
           </button>
-          <button aria-label="Refresh" title="Refresh" onClick={() => void load()} className="grid h-7 w-7 place-items-center rounded-md border border-line text-muted hover:text-text">
+          <button aria-label="Refresh" disabled={!visible} title={visible ? "Refresh" : "Reconnect to refresh processes"} onClick={() => void load()} className="grid h-7 w-7 place-items-center rounded-md border border-line text-muted hover:text-text">
             <RefreshCw size={12} />
           </button>
         </div>
@@ -125,10 +126,10 @@ export function ProcessesView({ hostId, visible }: { hostId: string; visible: bo
               <span className="text-right text-xs text-muted">{fmtElapsed(p.elapsed_s)}</span>
               <span className="truncate font-mono text-xs">{p.command}</span>
               <span className="invisible flex justify-end gap-0.5 group-hover/p:visible">
-                <button aria-label="Stop (SIGTERM)" title="Stop (SIGTERM)" onClick={() => void kill(p, false)} className="grid h-7 w-7 place-items-center rounded text-muted hover:bg-line hover:text-text">
+                <button aria-label="Stop (SIGTERM)" disabled={!visible} title={visible ? "Stop (SIGTERM)" : "Reconnect for server actions"} onClick={() => void kill(p, false)} className="grid h-7 w-7 place-items-center rounded text-muted hover:bg-line hover:text-text">
                   <X size={13} />
                 </button>
-                <button aria-label="Force kill (SIGKILL)" title="Force kill (SIGKILL)" onClick={() => void kill(p, true)} className="grid h-7 w-7 place-items-center rounded text-muted hover:bg-line hover:text-[#FFA8A8]">
+                <button aria-label="Force kill (SIGKILL)" disabled={!visible} title={visible ? "Force kill (SIGKILL)" : "Reconnect for server actions"} onClick={() => void kill(p, true)} className="grid h-7 w-7 place-items-center rounded text-muted hover:bg-line hover:text-[#FFA8A8]">
                   <Skull size={13} />
                 </button>
               </span>

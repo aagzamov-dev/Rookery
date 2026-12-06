@@ -35,7 +35,7 @@ export function LogsView({ hostId, visible }: { hostId: string; visible: boolean
     <div className="flex h-full min-h-0 gap-3 bg-bg p-3">
       <aside className="flex min-h-0 w-[280px] flex-none flex-col gap-3 overflow-y-auto rounded-xl border border-line bg-panel p-3">
         <h2 className="m-0 text-sm font-semibold">Log files</h2>
-        <Button onClick={() => setBrowsing(true)}>
+        <Button disabled={!visible} title={visible ? undefined : "Reconnect to browse remote files"} onClick={() => setBrowsing(true)}>
           <FolderOpen size={14} /> Browse files
         </Button>
         <form
@@ -43,7 +43,7 @@ export function LogsView({ hostId, visible }: { hostId: string; visible: boolean
           onSubmit={(e) => {
             e.preventDefault();
             const p = custom.trim();
-            if (!p.startsWith("/")) return;
+            if (!visible || !p.startsWith("/")) return;
             if (!saved.includes(p)) setSaved([...saved, p]);
             pick(p);
             setCustom("");
@@ -56,12 +56,12 @@ export function LogsView({ hostId, visible }: { hostId: string; visible: boolean
             onChange={(e) => setCustom(e.target.value)}
             className="h-8 min-w-0 flex-1 rounded-md border border-line bg-bg px-2 font-mono text-xs outline-none focus:border-accent-line"
           />
-          <button aria-label="Follow this file" title="Follow" className="grid h-8 w-8 place-items-center rounded-md bg-accent text-bg">
+          <button aria-label="Follow this file" disabled={!visible} title={visible ? "Follow" : "Reconnect to follow a file"} className="grid h-8 w-8 place-items-center rounded-md bg-accent text-bg">
             <Plus size={14} />
           </button>
         </form>
-        {saved.length > 0 && <List title="Saved" items={saved} current={target} onPick={pick} onRemove={(p) => setSaved(saved.filter((x) => x !== p))} />}
-        <List title="Common" items={presets.filter((p) => !saved.includes(p))} current={target} onPick={pick} />
+        {saved.length > 0 && <List title="Saved" items={saved} current={target} onPick={pick} disabled={!visible} onRemove={(p) => setSaved(saved.filter((x) => x !== p))} />}
+        <List title="Common" items={presets.filter((p) => !saved.includes(p))} current={target} onPick={pick} disabled={!visible} />
         <p className="m-0 mt-auto text-[11px] leading-relaxed text-muted">Lines stream with tail -F while this view is open and stop when you leave it.</p>
       </aside>
       <div className="min-w-0 flex-1 overflow-hidden rounded-xl border border-line">
@@ -102,14 +102,14 @@ export function LogsView({ hostId, visible }: { hostId: string; visible: boolean
   );
 }
 
-function List({ title, items, current, onPick, onRemove }: { title: string; items: string[]; current: string | null; onPick: (p: string) => void; onRemove?: (p: string) => void }) {
+function List({ title, items, current, onPick, onRemove, disabled }: { title: string; items: string[]; current: string | null; disabled?: boolean; onPick: (p: string) => void; onRemove?: (p: string) => void }) {
   return (
     <div className="flex flex-col gap-0.5">
       <span className="px-1 text-[11px] tracking-wider text-muted uppercase">{title}</span>
       {items.map((p) => (
         <div key={p} className={clsx("group/l flex items-center gap-2 rounded-md px-2 py-1.5", current === p ? "bg-accent-bg" : "hover:bg-panel2")}>
           <FileText size={13} className="flex-none text-muted" />
-          <button onClick={() => onPick(p)} className="min-w-0 flex-1 truncate text-left font-mono text-xs" title={p}>
+          <button disabled={disabled} onClick={() => onPick(p)} className="min-w-0 flex-1 truncate text-left font-mono text-xs" title={p}>
             {p}
           </button>
           {onRemove && (

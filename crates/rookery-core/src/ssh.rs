@@ -6,7 +6,7 @@
 //! - While leased, a watcher reconnects with exponential backoff if the link drops.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use russh::client::{self, Handle};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey};
 use russh::{ChannelMsg, Disconnect};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
 use tokio::task::JoinHandle;
 
 use crate::db::Db;
@@ -206,6 +206,8 @@ struct Entry {
     generation: AtomicU64,
     info: Mutex<SessionInfo>,
     watcher: Mutex<Option<JoinHandle<()>>>,
+    network_restored: Notify,
+    reconnect_requires_action: AtomicBool,
 }
 
 impl Entry {
@@ -241,6 +243,7 @@ impl Entry {
             }
             Err(e) => {
                 drop(guard);
+                self.reconnect_requires_action.store(!matches!(e, Error::Ssh(_)), Ordering::SeqCst);
                 self.set_state(SessionState::Error, None, Some(e.to_string()));
                 Err(e)
             }
@@ -257,7 +260,10 @@ impl Entry {
         *slot = Some(tokio::spawn(async move {
             let mut backoff = Duration::from_secs(1);
             loop {
-                tokio::time::sleep(WATCH_EVERY).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(WATCH_EVERY) => {}
+                    _ = entry.network_restored.notified() => {}
+                }
                 if entry.leases.load(Ordering::SeqCst) == 0 {
                     return;
                 }
@@ -269,13 +275,20 @@ impl Entry {
                 let auto = entry.connector.db.get_host(&entry.host_id).map(|h| h.auto_reconnect).unwrap_or(false);
                 if !auto {
                     *entry.handle.lock().await = None;
+                    entry.reconnect_requires_action.store(false, Ordering::SeqCst);
                     entry.set_state(SessionState::Error, None, Some("connection lost".into()));
                     return;
                 }
                 entry.set_state(SessionState::Reconnecting, None, Some("connection lost".into()));
-                tokio::time::sleep(backoff).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = entry.network_restored.notified() => {}
+                }
                 backoff = (backoff * 2).min(BACKOFF_MAX);
                 let mut guard = entry.handle.lock().await;
+                if guard.as_ref().is_some_and(|handle| !handle.is_closed()) {
+                    continue;
+                }
                 match entry.connector.connect(&entry.host_id).await {
                     Ok((h, latency)) => {
                         *guard = Some(h);
@@ -283,9 +296,10 @@ impl Entry {
                         entry.set_state(SessionState::Connected, Some(latency), None);
                         backoff = Duration::from_secs(1);
                     }
-                    Err(e @ (Error::VaultLocked | Error::AuthFailed | Error::HostKeyChanged { .. })) => {
+                    Err(e) if !matches!(e, Error::Ssh(_)) => {
                         *guard = None;
                         drop(guard);
+                        entry.reconnect_requires_action.store(true, Ordering::SeqCst);
                         entry.set_state(SessionState::Error, None, Some(e.to_string()));
                         return;
                     }
@@ -393,6 +407,8 @@ impl ConnectionManager {
                         leases: 0,
                     }),
                     watcher: Mutex::new(None),
+                    network_restored: Notify::new(),
+                    reconnect_requires_action: AtomicBool::new(false),
                 })
             })
             .clone()
@@ -410,6 +426,27 @@ impl ConnectionManager {
         // and a UI that (re)loaded meanwhile would otherwise never learn it is connected.
         let _ = self.events.send(CoreEvent::Session { info: self.info(host_id) });
         Ok(lease)
+    }
+
+    /// Wake existing watchers so they can recheck their SSH transport after a network change.
+    pub fn network_restored(&self, host_ids: &[String]) {
+        let entries = self.entries.lock();
+        for host_id in host_ids {
+            if let Some(entry) = entries.get(host_id) {
+                if entry.leases.load(Ordering::SeqCst) > 0 {
+                    entry.network_restored.notify_one();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn reconnect_requires_action(&self, host_id: &str) -> bool {
+        self.entry(host_id).reconnect_requires_action.load(Ordering::SeqCst)
+    }
+
+    /// Read the current transport without opening a new connection.
+    pub(crate) fn has_live_transport(&self, host_id: &str) -> bool {
+        self.entry(host_id).handle.try_lock().is_ok_and(|handle| handle.as_ref().is_some_and(|handle| !handle.is_closed()))
     }
 
     pub fn info(&self, host_id: &str) -> SessionInfo {

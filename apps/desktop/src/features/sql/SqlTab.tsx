@@ -39,6 +39,7 @@ interface OpenedTable {
 interface Props {
   visible?: boolean;
   requestsActive?: boolean;
+  disconnected?: boolean;
   /** Registry / draft key: `host:<id>` for a server view, the tab id for a database tab. */
   tabKey: string;
   sessionId: string;
@@ -50,13 +51,13 @@ interface Props {
 }
 
 const EMPTY: SqlResultSet[] = [];
-function ConnectionMode({ sessionId, label, env }: { sessionId: string; label: string; env?: string }) {
+function ConnectionMode({ sessionId, label, env, disabled }: { sessionId: string; label: string; env?: string; disabled: boolean }) {
   const meta = useSql((s) => s.sessions[sessionId]);
   const [busy, setBusy] = useState(false);
   if (!meta) return null;
 
   const changeMode = async (enabled: boolean) => {
-    if (busy || enabled === !meta.readOnly) return;
+    if (disabled || busy || enabled === !meta.readOnly) return;
     setBusy(true);
     try {
       if (enabled && env === "prod") {
@@ -79,7 +80,7 @@ function ConnectionMode({ sessionId, label, env }: { sessionId: string; label: s
   return (
     <label className={clsx("flex items-center gap-1.5 text-xs", meta.readOnly ? "text-muted" : "text-warn")}>
       {meta.readOnly ? <Lock size={12} /> : <Unlock size={12} />}
-      <Select aria-label="SQL connection mode" className="h-7 text-xs" value={meta.readOnly ? "read-only" : "edit"} disabled={busy} onChange={(e) => void changeMode(e.target.value === "edit")}>
+      <Select aria-label="SQL connection mode" className="h-7 text-xs" value={meta.readOnly ? "read-only" : "edit"} disabled={disabled || busy} onChange={(e) => void changeMode(e.target.value === "edit")}>
         <option value="read-only">Read-only</option>
         <option value="edit">Edit mode</option>
       </Select>
@@ -88,7 +89,7 @@ function ConnectionMode({ sessionId, label, env }: { sessionId: string; label: s
 }
 
 /** Database tab / server Database view: schema tree, editor, results (docs/07 §2.2). */
-export function SqlTab({ tabKey, sessionId, extra, label, env, visible = true, requestsActive = visible }: Props) {
+export function SqlTab({ tabKey, sessionId, extra, label, env, visible = true, requestsActive = visible, disconnected = false }: Props) {
   const meta = useSql((s) => s.sessions[sessionId]);
   const toolbar = useRef<HTMLDivElement>(null);
   const [compactToolbar, setCompactToolbar] = useState(true);
@@ -167,9 +168,11 @@ export function SqlTab({ tabKey, sessionId, extra, label, env, visible = true, r
   }, [tree, dialect]);
 
   // ---------------------------------------------------------------- run
+  const offline = useRef(disconnected);
+  offline.current = disconnected;
   const exec = useCallback(
     async (mode: "current" | "all", opts: { text?: string; rowLimit?: number } = {}) => {
-      if (!meta || running) return;
+      if (!meta || running || offline.current) return;
       const v = editor.current?.view();
       let text = opts.text;
       let offset = -1;
@@ -221,6 +224,7 @@ export function SqlTab({ tabKey, sessionId, extra, label, env, visible = true, r
         });
         if (!ok) return;
       }
+      if (offline.current) return;
       setNotice(null);
       editor.current?.markError(null);
       try {
@@ -349,6 +353,7 @@ export function SqlTab({ tabKey, sessionId, extra, label, env, visible = true, r
   };
 
   const switchDb = async (db: string) => {
+    if (offline.current) return;
     if (!meta || db === meta.database) return;
     if (!(await allowDatabaseSessionClose([sessionId]))) return;
     if (meta.txOpen && !(await settleTransactions([meta], `switching to ${db}`))) return;
@@ -367,6 +372,7 @@ export function SqlTab({ tabKey, sessionId, extra, label, env, visible = true, r
   };
 
   const reconnect = async () => {
+    if (offline.current) return;
     if (!(await allowDatabaseSessionClose([sessionId]))) return;
     if (meta?.txOpen || running) {
       const confirmed = await askConfirm({ title: "Reconnect database?", body: "This interrupts the current operation and abandons the connection. Its outcome may be unknown; verify changes before retrying.", confirmLabel: "Reconnect" });
@@ -389,13 +395,13 @@ export function SqlTab({ tabKey, sessionId, extra, label, env, visible = true, r
         <IconButton label={showTree ? "Hide schema tree" : "Show schema tree"} onClick={() => setShowTree((x) => !x)}>
           <PanelLeft size={15} />
         </IconButton>
-        {!compactToolbar && <IconButton label="Reconnect database" disabled={reconnecting || meta.state === "reconnecting"} onClick={() => void reconnect()}><RefreshCw size={14} /></IconButton>}
+        {!compactToolbar && <IconButton label="Reconnect database" disabled={disconnected || reconnecting || meta.state === "reconnecting"} onClick={() => void reconnect()}><RefreshCw size={14} /></IconButton>}
         {queryActive && (
           <>
-            <Button variant="primary" className="h-7" disabled={running} onClick={() => void exec("current")} title="Run the statement at the cursor, or the selection (Ctrl+Enter)">
+            <Button variant="primary" className="h-7" disabled={disconnected || running} onClick={() => void exec("current")} title="Run the statement at the cursor, or the selection (Ctrl+Enter)">
               <Play size={13} /> Run
             </Button>
-            {!compactToolbar && <Button className="h-7" disabled={running} onClick={() => void exec("all")} title="Run everything (Ctrl+Shift+Enter)">Run all</Button>}
+            {!compactToolbar && <Button className="h-7" disabled={disconnected || running} onClick={() => void exec("all")} title="Run everything (Ctrl+Shift+Enter)">Run all</Button>}
             <Button className="h-7" disabled={!running} onClick={cancel} title="Stop the query on the server (Ctrl+.)">
               <Square size={12} /> Cancel
             </Button>
@@ -403,7 +409,7 @@ export function SqlTab({ tabKey, sessionId, extra, label, env, visible = true, r
         )}
         <span className="mx-1 h-5 w-px bg-line" />
         <span className="hidden text-xs text-muted @[650px]:inline">DB</span>
-        <Select aria-label="Database" className="h-7 min-w-0 max-w-[200px] flex-1 text-xs" value={meta.database ?? ""} onChange={(e) => void switchDb(e.target.value)} disabled={!tree?.databases.length}>
+        <Select aria-label="Database" className="h-7 min-w-0 max-w-[200px] flex-1 text-xs" value={meta.database ?? ""} onChange={(e) => void switchDb(e.target.value)} disabled={disconnected || !tree?.databases.length}>
           {!meta.database && <option value="">(none)</option>}
           {(tree?.databases ?? (meta.database ? [meta.database] : [])).map((d) => (
             <option key={d} value={d}>
@@ -411,7 +417,7 @@ export function SqlTab({ tabKey, sessionId, extra, label, env, visible = true, r
             </option>
           ))}
         </Select>
-        <ConnectionMode sessionId={sessionId} label={label} env={env} />
+        <ConnectionMode sessionId={sessionId} label={label} env={env} disabled={disconnected} />
         <span className="hidden text-xs text-muted @[650px]:inline">Tx: {meta.txOpen ? <b className="text-warn">open</b> : "none"}</span>
         {running ? (
           <span className="hidden items-center gap-1 text-xs text-accent @[650px]:flex">
@@ -421,10 +427,10 @@ export function SqlTab({ tabKey, sessionId, extra, label, env, visible = true, r
           run && <span className="hidden text-xs text-muted @[650px]:inline">{totalMs} ms</span>
         )}
         <span className="ml-auto flex shrink-0 items-center gap-1.5">
-          <DatabaseFiles sessionId={sessionId} active={visible} requestsActive={requestsActive} enabled={meta.state === "connected" && !meta.txOpen} actions={[
+          <DatabaseFiles sessionId={sessionId} active={visible} requestsActive={requestsActive} enabled={!disconnected && meta.state === "connected" && !meta.txOpen} actions={[
             ...(compactToolbar ? [
-              { label: "Run all", icon: <Play size={12} />, disabled: running || !queryActive, onClick: () => void exec("all") },
-              { label: "Reconnect database", icon: <RefreshCw size={14} />, disabled: reconnecting || meta.state === "reconnecting", onClick: () => void reconnect() },
+              { label: "Run all", icon: <Play size={12} />, disabled: disconnected || running || !queryActive, onClick: () => void exec("all") },
+              { label: "Reconnect database", icon: <RefreshCw size={14} />, disabled: disconnected || reconnecting || meta.state === "reconnecting", onClick: () => void reconnect() },
             ] : []),
             { label: "Save as snippet", icon: <Bookmark size={12} />, onClick: () => void saveSqlSnippet(editorText()) },
             { label: "History", icon: <History size={12} />, checked: !!panel, onClick: () => setPanel((p) => p ? null : "history") },
@@ -440,19 +446,19 @@ export function SqlTab({ tabKey, sessionId, extra, label, env, visible = true, r
             Uncommitted changes{meta.txRows ? ` · ${meta.txRows} rows` : ""}
           </span>
           <Button className="ml-auto h-9 px-4" disabled={running} onClick={() => setReviewOpen(true)}>Review</Button>
-          <Button className="h-9 px-4" variant="primary" onClick={() => void api.sqlTx(sessionId, "commit").catch((e) => setNotice(asCoreError(e).message))}>
+          <Button className="h-9 px-4" variant="primary" disabled={disconnected} onClick={() => void api.sqlTx(sessionId, "commit").catch((e) => setNotice(asCoreError(e).message))}>
             Commit
           </Button>
-          <Button className="h-9 px-4" onClick={() => void api.sqlTx(sessionId, "rollback").catch((e) => setNotice(asCoreError(e).message))}>
+          <Button className="h-9 px-4" disabled={disconnected} onClick={() => void api.sqlTx(sessionId, "rollback").catch((e) => setNotice(asCoreError(e).message))}>
             Rollback
           </Button>
         </div>
       )}
-      {reviewOpen && meta.txOpen && <TransactionReviewDialog sessionId={sessionId} label={label} fontFamily={fontFamily} onClose={() => setReviewOpen(false)} />}
+      {reviewOpen && !disconnected && meta.txOpen && <TransactionReviewDialog sessionId={sessionId} label={label} fontFamily={fontFamily} onClose={() => setReviewOpen(false)} />}
       {(meta.state === "lost" || meta.state === "reconnecting") && meta.message && (
         <div className="flex items-center gap-2 border-b border-[#5A2D33] bg-[#33232A] px-4 py-1.5 text-[13px] text-prod-fg">
           <AlertTriangle size={14} /><span className="flex-1">{meta.message}</span>
-          <Button disabled={reconnecting || meta.state === "reconnecting"} onClick={() => void reconnect()}>{reconnecting || meta.state === "reconnecting" ? "Reconnecting…" : "Reconnect"}</Button>
+          <Button disabled={disconnected || reconnecting || meta.state === "reconnecting"} onClick={() => void reconnect()}>{reconnecting || meta.state === "reconnecting" ? "Reconnecting…" : "Reconnect"}</Button>
         </div>
       )}
       {notice && (
@@ -514,7 +520,7 @@ export function SqlTab({ tabKey, sessionId, extra, label, env, visible = true, r
               dialect={dialect}
               system={system}
               onSystem={setSystem}
-              onRefresh={() => void loadTree()}
+              onRefresh={() => { if (!offline.current) void loadTree(); }}
               onSql={fromTree}
               onCopy={(t) => void api.clipboardWrite(t)}
               onOpen={openTable}

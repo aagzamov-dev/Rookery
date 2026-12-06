@@ -3,7 +3,8 @@ import { ArrowUpCircle, PartyPopper, X } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { askConfirm } from "../stores/dialogs";
 import { anyImageImportRunning, useImageImports } from "../stores/docker";
-import { openWork, RELEASES_URL, useUpdate } from "../stores/update";
+import { hasActiveUpload, openWork, RELEASES_URL, useUpdate } from "../stores/update";
+import { useFiles } from "../stores/files";
 import { Button } from "../ui/primitives";
 
 /** "Update available" strip under the title bar, and "Updated to x" once after an update. */
@@ -11,6 +12,7 @@ export function UpdateBanner() {
   const u = useUpdate();
   const [notes, setNotes] = useState(false);
   const importing = useImageImports((s) => anyImageImportRunning(s.jobs));
+  const uploading = useFiles((s) => hasActiveUpload(s.transfers));
 
   if (u.justUpdated) {
     return (
@@ -68,8 +70,8 @@ export function UpdateBanner() {
             <Button
               variant="primary"
               className="h-7"
-              disabled={importing}
-              title={importing ? "An image import is running. Update when it has finished: restarting now would cut it off." : undefined}
+              disabled={importing || uploading}
+              title={importing || uploading ? "Finish or cancel active uploads before updating." : undefined}
               onClick={() => void start()}
             >
               {u.phase === "error" ? "Try again" : "Update"}

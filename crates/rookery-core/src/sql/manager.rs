@@ -1965,6 +1965,9 @@ mod tests {
         assert!(!o2.read_only);
 
         crate::sftp::exercise_staged_uploads(&core, &host.id).await;
+        if let Ok(path) = std::env::var("ROOKERY_TEST_DOCKER_ARCHIVE") {
+            crate::imageimport::exercise_interrupted_import(&core, &host.id, &path).await;
+        }
 
         // closing every session releases the leases
         core.sql.close(&opened.session_id).await;

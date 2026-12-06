@@ -266,7 +266,7 @@ export function GitView({ hostId, visible }: { hostId: string; visible: boolean 
     catch (cause) { setNotice(asCoreError(cause).message); }
   };
 
-  const disabled = busy || !!cached?.loading;
+  const disabled = !visible || busy || !!cached?.loading;
   const staged = status?.files.filter(stagedFile) ?? [];
   const changed = status?.files.filter(changedFile) ?? [];
   const conflicts = status?.files.filter((file) => file.conflicted) ?? [];
@@ -287,7 +287,7 @@ export function GitView({ hostId, visible }: { hostId: string; visible: boolean 
         <Select aria-label="Repository" className="min-w-0 max-w-[560px] flex-1 font-mono text-xs" value={folder ?? ""} disabled={busy || initializing || !config?.folders.length} onChange={(event) => selectFolder(event.target.value)}>
           {!folder && <option value="">{initializing ? "Finding repositories…" : "Select a repository"}</option>}{config?.folders.map((path) => <option key={path} value={path}>{path}</option>)}
         </Select>
-        <IconButton label="Add repository" className="h-9 w-9 shrink-0 border border-line bg-panel2 text-text" disabled={busy || initializing} onClick={() => setAdding(true)}><Plus size={22} strokeWidth={2.3} className="shrink-0" /></IconButton>
+        <IconButton label="Add repository" className="h-9 w-9 shrink-0 border border-line bg-panel2 text-text" disabled={!visible || busy || initializing} onClick={() => setAdding(true)}><Plus size={22} strokeWidth={2.3} className="shrink-0" /></IconButton>
         <span className="ml-auto text-xs text-muted">{cached?.loading ? "Updating…" : cached?.at ? `${cached.error || (cached.revision ?? 0) !== (cached.loadedRevision ?? 0) ? "Stale · cached" : "Cached"} ${new Date(cached.at).toLocaleTimeString()}` : "Not loaded"}</span>
         <Button disabled={disabled || !folder} onClick={() => void refresh()}>{cached?.loading ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />} Reload</Button>
       </div>
@@ -308,7 +308,7 @@ export function GitView({ hostId, visible }: { hostId: string; visible: boolean 
           </ResizablePanel>
           <div className="flex min-w-0 flex-1 flex-col gap-2 p-3">
             {selected ? <>
-              <div className="flex flex-wrap items-center gap-2"><span className="min-w-0 flex-1 break-all font-mono text-xs">{selected.path}{doc?.dirty ? " · unsaved" : ""}</span>{editable && <><Button disabled={disabled || !doc?.dirty} onClick={() => void save(false)}>Save</Button><Button variant="primary" disabled={disabled} onClick={() => void save(true)}>Save & stage</Button></>}<Button disabled={busy} onClick={() => void edit()}>Open in editor</Button>{selected.index !== "?" && status && <><Button onClick={() => useGitHistory.getState().show({ hostId, root: status.root, path: selected.path, tab: "history" })}>History</Button><Button onClick={() => useGitHistory.getState().show({ hostId, root: status.root, path: selected.path, tab: "blame" })}>Blame</Button></>}</div>
+              <div className="flex flex-wrap items-center gap-2"><span className="min-w-0 flex-1 break-all font-mono text-xs">{selected.path}{doc?.dirty ? " · unsaved" : ""}</span>{editable && <><Button disabled={disabled || !doc?.dirty} onClick={() => void save(false)}>Save</Button><Button variant="primary" disabled={disabled} onClick={() => void save(true)}>Save & stage</Button></>}<Button disabled={!visible || busy} onClick={() => void edit()}>Open in editor</Button>{selected.index !== "?" && status && <><Button disabled={!visible} onClick={() => useGitHistory.getState().show({ hostId, root: status.root, path: selected.path, tab: "history" })}>History</Button><Button disabled={!visible} onClick={() => useGitHistory.getState().show({ hostId, root: status.root, path: selected.path, tab: "blame" })}>Blame</Button></>}</div>
 
               {doc?.readOnlyReason && <p className="m-0 text-xs text-warn">{doc.readOnlyReason}</p>}{doc?.mixedEol && <p className="m-0 text-xs text-warn">Mixed line endings. Saving uses {doc.eol.toUpperCase()}.</p>}
               {selected.conflicted && <p className="m-0 text-xs text-warn">Resolve conflict markers in Editor, save, return and reload, then Resolve to stage the saved file.</p>}

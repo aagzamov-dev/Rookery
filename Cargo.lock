@@ -4550,6 +4550,7 @@ dependencies = [
  "percent-encoding",
  "portable-pty",
  "rand 0.8.8",
+ "ring",
  "rusqlite",
  "rusqlite_migration",
  "russh",

@@ -12,6 +12,8 @@ import { isProblem, useDocker } from "../../stores/docker";
 import { useFiles } from "../../stores/files";
 import { useEditor } from "../../stores/editor";
 import { FileBrowser } from "../files/FileBrowser";
+import { ImageImportStatus } from "../docker/DockerTools";
+import { TransfersStrip } from "../files/TransfersStrip";
 import { DockerView } from "../docker/DockerView";
 import { ServicesView } from "../services/ServicesView";
 import { LogsView } from "../logs/LogsView";
@@ -83,7 +85,8 @@ export function ServerTab({ hostId, active, onEditHost }: Props) {
   const windowActive = useUi((s) => s.windowActive);
   const unlocked = useVault((s) => !!s.status?.unlocked);
   const deferred = useTabs((s) => !!s.deferred[hostId]);
-  const resourceActive = active && windowActive && unlocked && (local ? enabled && !deferred : info?.state === "connected");
+  const disconnected = !local && info?.state !== "connected";
+  const resourceActive = active && windowActive && unlocked && (local ? enabled && !deferred : !disconnected);
 
   useEffect(() => {
     if (resourceActive && views) setVisited((current) => current.includes(views.active) ? current : [...current, views.active]);
@@ -105,13 +108,15 @@ export function ServerTab({ hostId, active, onEditHost }: Props) {
 
   return (
     <div className="absolute inset-0 flex-col" style={{ display: active ? "flex" : "none" }}>
-      <ViewBar hostId={hostId} current={views.active} onSelect={(v) => (v === "settings" && host ? onEditHost(host) : setView(hostId, v))} />
-      {!local && <ConnectionBanner hostId={hostId} host={host} onEditHost={onEditHost} />}
+      <ViewBar hostId={hostId} current={views.active} disconnected={disconnected} onSelect={(v) => (v === "settings" && host ? onEditHost(host) : setView(hostId, v))} />
+      {!local && <ConnectionBanner hostId={hostId} host={host} cached={everConnected} onEditHost={onEditHost} />}
+      {views.active !== "docker" && <ImageImportStatus hostId={hostId} disconnected={disconnected} activeOnly />}
+      {!local && views.active !== "files" && <TransfersStrip hostId={hostId} activeUploadsOnly />}
       {local && deferred && enabled && <div className="flex items-center gap-3 border-b border-line bg-panel px-4 py-2 text-muted">This computer is paused after restoring tabs.<Button onClick={() => useTabs.getState().setDeferred(COMPUTER_ID, false)}>Open This computer</Button></div>}
       {local && !enabled && <div className="border-b border-line bg-panel px-4 py-2 text-muted">This computer is disabled in Settings. Local requests are paused; drafts and running terminals are retained.</div>}
-      {!local && views.active === "terminal" && <SnippetBar hostId={hostId} />}
+      {!local && views.active === "terminal" && <SnippetBar hostId={hostId} disconnected={disconnected} />}
       <div ref={(element) => { if (element && local) element.inert = !resourceActive; }} className="relative min-h-0 flex-1 bg-term">
-        {mounted("terminal") && everConnected && <TerminalView hostId={hostId} visible={show("terminal")} active={visible("terminal")} />}
+        {mounted("terminal") && everConnected && <TerminalView hostId={hostId} visible={show("terminal")} active={visible("terminal")} disconnected={disconnected} />}
         {views.opened.includes("terminal") && !everConnected && show("terminal") && <Waiting hostId={hostId} />}
         {views.opened.includes("overview") && show("overview") && <OverviewView hostId={hostId} />}
         {(["files", "editor", "search", "git", "docker", "database", "services", "processes", "logs"] as const).map(
@@ -122,12 +127,12 @@ export function ServerTab({ hostId, active, onEditHost }: Props) {
         )}
         {everConnected && mounted("files") && (
           <Keep show={show("files")}>
-            <FileBrowser hostId={hostId} visible={visible("files")} variant="full" />
+            <FileBrowser hostId={hostId} visible={visible("files")} disconnected={disconnected} variant="full" />
           </Keep>
         )}
         {everConnected && mounted("editor") && (
           <Keep show={show("editor")}>
-            <Suspense fallback={<div role="status" className="p-4 text-muted">Loading file editor…</div>}><EditorWorkspace hostId={hostId} visible={visible("editor")} /></Suspense>
+            <Suspense fallback={<div role="status" className="p-4 text-muted">Loading file editor…</div>}><EditorWorkspace hostId={hostId} visible={visible("editor")} disconnected={disconnected} /></Suspense>
           </Keep>
         )}
         {everConnected && mounted("search") && (
@@ -142,12 +147,12 @@ export function ServerTab({ hostId, active, onEditHost }: Props) {
         )}
         {everConnected && mounted("docker") && (
           <Keep show={show("docker")}>
-            <DockerView hostId={hostId} visible={visible("docker")} />
+            <DockerView hostId={hostId} visible={visible("docker")} disconnected={disconnected} />
           </Keep>
         )}
         {everConnected && mounted("database") && (
           <Keep show={show("database")}>
-            {local ? <ComputerDatabases visible={show("database")} requestsActive={visible("database")} /> : <ServerDbView hostId={hostId} visible={show("database")} requestsActive={visible("database")} />}
+            {local ? <ComputerDatabases visible={show("database")} requestsActive={visible("database")} /> : <ServerDbView hostId={hostId} visible={show("database")} requestsActive={visible("database")} disconnected={disconnected} />}
           </Keep>
         )}
         {everConnected && mounted("services") && (
@@ -174,7 +179,7 @@ export function ServerTab({ hostId, active, onEditHost }: Props) {
 const TAB_GAP = 2;
 const MORE_WIDTH = 36;
 
-function ViewBar({ hostId, current, onSelect }: { hostId: string; current: View; onSelect: (v: View) => void }) {
+function ViewBar({ hostId, current, disconnected, onSelect }: { hostId: string; current: View; disconnected: boolean; onSelect: (v: View) => void }) {
   const views = useTabs((s) => s.views[hostId]);
   const panelOpen = useFiles((s) => s.byHost[hostId]?.panelOpen ?? false);
   const patchFiles = useFiles((s) => s.patch);
@@ -289,13 +294,14 @@ function ViewBar({ hostId, current, onSelect }: { hostId: string; current: View;
               </button>
             </span>
           ))}
-          <button aria-label="New terminal on this server" title="New terminal" onClick={() => addTerminal(hostId)} className="grid h-6 w-6 flex-none place-items-center rounded-[5px] text-muted hover:text-text">
+          <button aria-label="New terminal on this server" title={disconnected ? "Reconnect to open a terminal" : "New terminal"} disabled={disconnected} onClick={() => addTerminal(hostId)} className="grid h-6 w-6 flex-none place-items-center rounded-[5px] text-muted hover:text-text">
             <Plus size={12} />
           </button>
         </div>
       )}
       {hostId !== COMPUTER_ID && current === "terminal" && (
         <button
+          disabled={disconnected}
           onClick={() => setBroadcast(broadcast.mode === "off" ? "tab" : broadcast.mode === "tab" ? "all" : "off", hostId)}
           aria-pressed={broadcast.mode !== "off"}
           aria-label="Broadcast"
@@ -329,7 +335,7 @@ function ViewBar({ hostId, current, onSelect }: { hostId: string; current: View;
   );
 }
 
-function TerminalView({ hostId, visible, active }: { hostId: string; visible: boolean; active: boolean }) {
+function TerminalView({ hostId, visible, active, disconnected }: { hostId: string; visible: boolean; active: boolean; disconnected: boolean }) {
   const views = useTabs((s) => s.views[hostId]);
   const panelOpen = useFiles((s) => s.byHost[hostId]?.panelOpen ?? false);
   const broadcast = useTermUi((s) => s.broadcast);
@@ -349,20 +355,20 @@ function TerminalView({ hostId, visible, active }: { hostId: string; visible: bo
           </div>
         )}
         {views.terminals.map((t) => (
-          hostId === COMPUTER_ID ? <ComputerTerminal key={t.key} termKey={t.key} visible={visible && views.activeTerminal === t.key} active={active && views.activeTerminal === t.key} cwd={t.cwd} container={t.container} /> : <TerminalPane key={t.key} termKey={t.key} hostId={hostId} visible={visible && views.activeTerminal === t.key} active={active && views.activeTerminal === t.key} opts={{ cwd: t.cwd, container: t.container }} />
+          hostId === COMPUTER_ID ? <ComputerTerminal key={t.key} termKey={t.key} visible={visible && views.activeTerminal === t.key} active={active && views.activeTerminal === t.key} cwd={t.cwd} container={t.container} /> : <TerminalPane key={t.key} termKey={t.key} hostId={hostId} visible={visible && views.activeTerminal === t.key} active={active && views.activeTerminal === t.key} disconnected={disconnected} opts={{ cwd: t.cwd, container: t.container }} />
         ))}
         {views.terminals.length === 0 && <div className="grid h-full place-items-center text-muted">No terminals. Use + to open one.</div>}
       </div>
       {panelOpen && (
         <div className="w-[340px] flex-none border-l border-line">
-          <FileBrowser hostId={hostId} visible={active} variant="panel" />
+          <FileBrowser hostId={hostId} visible={active} disconnected={disconnected} variant="panel" />
         </div>
       )}
     </div>
   );
 }
 
-function ConnectionBanner({ hostId, host, onEditHost }: { hostId: string; host?: Host; onEditHost: (h: Host) => void }) {
+function ConnectionBanner({ hostId, host, cached, onEditHost }: { hostId: string; host?: Host; cached: boolean; onEditHost: (h: Host) => void }) {
   const info = useSessions((s) => s.byHost[hostId]);
   const err = useSessions((s) => s.errors[hostId]);
   const attaching = useSessions((s) => s.attaching[hostId]);
@@ -414,18 +420,6 @@ function ConnectionBanner({ hostId, host, onEditHost }: { hostId: string; host?:
     );
   }
 
-  if (err) {
-    return (
-      <Banner tone="bad" icon={<AlertTriangle size={16} />}>
-        <span className="flex-1">{err.message}</span>
-        {host && (err.kind === "secret_required" || err.kind === "auth_failed") && (
-          <Button onClick={() => onEditHost(host)}>Edit login</Button>
-        )}
-        <Button onClick={retry}>Retry</Button>
-      </Banner>
-    );
-  }
-
   if (attaching || info?.state === "connecting") {
     return (
       <Banner tone="info" icon={<Loader2 size={16} className="animate-spin" />}>
@@ -436,15 +430,31 @@ function ConnectionBanner({ hostId, host, onEditHost }: { hostId: string; host?:
   if (info?.state === "reconnecting") {
     return (
       <Banner tone="warn" icon={<Loader2 size={16} className="animate-spin" />}>
-        <span>Connection lost — reconnecting… {info.error ? `(${info.error})` : ""}</span>
+        <div className="min-w-0 flex-1">
+          <div className="font-medium">Reconnecting…</div>
+          <div className="text-xs text-muted">Remote actions are paused. Showing last known data.</div>
+        </div>
+        {info.error && <span className="text-xs text-muted">{info.error}</span>}
       </Banner>
     );
   }
-  if (info?.state === "error") {
+  if (err || info?.state === "error" || (cached && info?.state !== "connected")) {
+    const reason = err?.message ?? info?.error;
+    const unreachable = reason && /timed out|timeout|unreachable|connection refused|could not resolve|no route/i.test(reason);
+    const authFailed = err?.kind === "secret_required" || err?.kind === "auth_failed" || reason === "authentication failed" || reason?.startsWith("secret required:");
     return (
       <Banner tone="bad" icon={<AlertTriangle size={16} />}>
-        <span className="flex-1">{info.error ?? "Disconnected"}</span>
-        <Button onClick={retry}>Reconnect</Button>
+        <div className="min-w-0 flex-1">
+          <div className="font-medium">{unreachable ? "Server unreachable" : "Disconnected"}</div>
+          {(trustErr || reason) && <div className="break-words text-xs text-muted">{trustErr || reason}</div>}
+          {cached && <div className="text-xs text-muted">Remote actions are paused. Showing last known data.</div>}
+        </div>
+        {host && authFailed && <Button onClick={() => onEditHost(host)}>Edit login</Button>}
+        <Button disabled={busy} onClick={() => {
+          setBusy(true);
+          setTrustErr(null);
+          void retry().catch((e: unknown) => setTrustErr(asCoreError(e).message)).finally(() => setBusy(false));
+        }}>Reconnect</Button>
       </Banner>
     );
   }
@@ -454,6 +464,7 @@ function ConnectionBanner({ hostId, host, onEditHost }: { hostId: string; host?:
 function Banner({ tone, icon, children }: { tone: "info" | "warn" | "bad"; icon: ReactNode; children: ReactNode }) {
   return (
     <div
+      role="status"
       className={clsx(
         "flex items-center gap-3 border-b px-4 py-2.5",
         tone === "info" && "border-accent-line bg-[#22304A]",

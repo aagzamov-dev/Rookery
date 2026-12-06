@@ -3,6 +3,7 @@ import { PermissionsHost } from "../features/files/Permissions";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import clsx from "clsx";
 import {
+  AlertTriangle,
   ArrowLeftRight,
   ChevronDown,
   ChevronRight,
@@ -127,6 +128,7 @@ export function Shell() {
   return (
     <div className="flex h-full flex-col" data-density={density}>
       <TitleBar onQuickConnect={(d) => setHostEditor(d)} />
+      <NetworkBanner />
       <UpdateBanner />
       <div className="flex min-h-0 flex-1">
         <IconRail />
@@ -169,14 +171,40 @@ export function Shell() {
   );
 }
 
+function NetworkBanner() {
+  const [offline, setOffline] = useState(() => navigator.onLine === false);
+
+  useEffect(() => {
+    const onOffline = () => setOffline(true);
+    const onOnline = () => {
+      setOffline(false);
+      // The network signal never substitutes for the SSH session's own state.
+      void useSessions.getState().refreshAttached().catch(() => {});
+    };
+    window.addEventListener("offline", onOffline);
+    window.addEventListener("online", onOnline);
+    return () => {
+      window.removeEventListener("offline", onOffline);
+      window.removeEventListener("online", onOnline);
+    };
+  }, []);
+
+  if (!offline) return null;
+  return (
+    <div role="status" className="flex items-center gap-2 border-b border-line bg-panel px-4 py-2 text-xs text-warn">
+      <AlertTriangle size={14} aria-hidden="true" /> This computer reports no network
+    </div>
+  );
+}
+
 /** Upload shortcut: pick files, send them into the folder the Files view is showing. */
 async function uploadToCurrentFolder(hostId: string) {
-  if (hostId === COMPUTER_ID) return;
+  if (hostId === COMPUTER_ID || useSessions.getState().byHost[hostId]?.state !== "connected") return;
   const dir = useFiles.getState().byHost[hostId]?.path;
   if (!dir) return;
   const picked = await openDialog({ multiple: true, title: `Upload to ${dir}` });
   const list = Array.isArray(picked) ? picked : picked ? [picked] : [];
-  if (list.length) await api.sftpUpload(hostId, list, dir).catch(() => {});
+  if (list.length && useSessions.getState().byHost[hostId]?.state === "connected") await api.sftpUpload(hostId, list, dir).catch(() => {});
 }
 
 // --------------------------------------------------------------------------- title bar
@@ -541,6 +569,7 @@ function TabBar() {
   const activate = useTabs((s) => s.activate);
   const hosts = useHosts((s) => s.hosts);
   const sessions = useSessions((s) => s.byHost);
+  const sessionErrors = useSessions((s) => s.errors);
   const conns = useSql((s) => s.conns);
   if (tabs.length === 0)
     return (
@@ -553,6 +582,7 @@ function TabBar() {
       {tabs.map((t) => {
         const active = t.id === activeTabId;
         const host = t.kind === "server" ? hosts.find((h) => h.id === t.hostId) : undefined;
+        const state = t.kind === "server" ? (sessionErrors[t.hostId] ? "error" : sessions[t.hostId]?.state) : undefined;
         const conn = t.kind === "db" && t.target.kind === "saved" ? conns.find((c) => c.id === (t.target as { id: string }).id) : undefined;
         const prod = (host ?? conn)?.env_label === "prod";
         return (
@@ -572,8 +602,10 @@ function TabBar() {
           >
             {t.kind === "server" ? (
               <>
-                <StatusDot state={sessions[t.hostId]?.state} />
+                <StatusDot state={state} />
                 {host?.name ?? "deleted host"}
+                {state === "reconnecting" && <span className="text-xs text-warn">Reconnecting</span>}
+                {state === "error" && <span className="text-xs text-bad">Disconnected</span>}
                 {host && <EnvTag env={host.env_label} />}
               </>
             ) : t.kind === "computer" ? (

@@ -60,7 +60,7 @@ export function HistoryLogViewer({ hostId, source, target, visible, ...viewer }:
 
   return <div className="flex h-full min-h-0 flex-col bg-term">
     <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-3 py-1.5 text-xs">
-      <select aria-label="Log period" className="rounded border border-line bg-bg px-2 py-1" value={range} onChange={(event) => {
+      <select aria-label="Log period" disabled={!visible} className="rounded border border-line bg-bg px-2 py-1" value={range} onChange={(event) => {
         const next = event.target.value as typeof range;
         if (next === "live") { latest(); return; }
         generation.current++;
@@ -78,9 +78,9 @@ export function HistoryLogViewer({ hostId, source, target, visible, ...viewer }:
         <option value="live">Latest · live</option><option value="yesterday">Yesterday</option><option value="custom">Choose time…</option>
       </select>
       {range === "custom" && <>
-        <input aria-label="Logs from" type="datetime-local" value={since} onChange={(e) => changeDate(e.target.value, "since")} className="rounded border border-line bg-bg px-1 py-1" />
+        <input aria-label="Logs from" type="datetime-local" disabled={!visible} value={since} onChange={(e) => changeDate(e.target.value, "since")} className="rounded border border-line bg-bg px-1 py-1" />
         <span>to</span>
-        <input aria-label="Logs until" type="datetime-local" value={until} onChange={(e) => changeDate(e.target.value, "until")} className="rounded border border-line bg-bg px-1 py-1" />
+        <input aria-label="Logs until" type="datetime-local" disabled={!visible} value={until} onChange={(e) => changeDate(e.target.value, "until")} className="rounded border border-line bg-bg px-1 py-1" />
         <button disabled={busy || !visible} className="rounded border border-line px-2 py-1" onClick={() => void load(new Date(since), new Date(until))}>Load</button>
       </>}
       {range !== "live" && <button className="ml-auto text-accent" onClick={latest}>Latest / follow</button>}

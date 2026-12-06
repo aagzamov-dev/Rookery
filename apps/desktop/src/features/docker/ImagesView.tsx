@@ -8,11 +8,14 @@ import { api, asCoreError } from "../../ipc/api";
 import { askChoice, askConfirm } from "../../stores/dialogs";
 import { useDockerImages, useDockerSudo, useImageImports } from "../../stores/docker";
 import { useHosts } from "../../stores/hosts";
+import { useSessions } from "../../stores/sessions";
 import { COMPUTER_ID } from "../local/target";
+import { shellQuote } from "../files/quote";
 import { ImageExportStatus, ImageImportStatus, SudoButton, SudoDialog } from "./DockerTools";
 import {
   agoText,
   archivePath,
+  archivePreviewRows,
   exportFileName,
   filterImages,
   formatBytes,
@@ -22,14 +25,12 @@ import {
   inUse,
   isUnused,
   isUntagged,
-  overwriteWarning,
-  overwrittenTags,
-  unchangedTags,
   pinImported,
   shortId,
   sortNewest,
   totalSize,
   uniqueRefs,
+  type ImageUsage,
 } from "./images";
 
 export type DockerTab = "containers" | "images";
@@ -56,34 +57,53 @@ export function DockerTabs({ value, onChange }: { value: DockerTab; onChange: (t
 const COLS = "grid-cols-[20px_minmax(0,1.8fr)_104px_84px_116px_72px]";
 /** Most images in one download (the core enforces the same limit). */
 const DOWNLOAD_MAX = 100;
+const USAGE_FILTERS = [
+  { value: "all", label: "All" },
+  { value: "used", label: "Used" },
+  { value: "unused", label: "Unused" },
+] as const;
+const ARCHIVE_STATUS = { new: "New", present: "Already present", replaces: "Replaces existing tag" };
+type ImportPreview = { path: string; result: Awaited<ReturnType<typeof api.dockerImageArchiveInspect>> };
 
-export function ImagesView({ hostId, visible: active = true, onTab }: { hostId: string; visible?: boolean; onTab: (tab: DockerTab) => void }) {
+export function ImagesView({ hostId, visible: active = true, disconnected = false, onTab }: { hostId: string; visible?: boolean; disconnected?: boolean; onTab: (tab: DockerTab) => void }) {
   const d = useDockerImages((s) => s.byHost[hostId]);
   const host = useHosts((s) => s.hosts.find((h) => h.id === hostId));
   const [q, setQ] = useState("");
-  const [unusedOnly, setUnusedOnly] = useState(false);
+  const [usage, setUsage] = useState<ImageUsage>("all");
   const [sel, setSel] = useState<Set<string>>(() => new Set());
   const [busy, setBusy] = useState<"delete" | "prune" | "download" | "import" | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const [prepareStage, setPrepareStage] = useState<"reading" | "checking" | null>(null);
+  const [pendingPreview, setPendingPreview] = useState<ImportPreview | null>(null);
+  const [focusImported, setFocusImported] = useState(false);
+  const imageList = useRef<HTMLDivElement>(null);
+  const refreshOnReconnect = useRef(false);
   const [dialog, setDialog] = useState<"sudo" | null>(null);
   const remote = hostId !== COMPUTER_ID;
   const prod = host?.env_label === "prod";
   const where = remote ? (host?.name ?? "this server") : "this computer";
 
-  // First open, and again whenever the list was forgotten ("Reload images", or a sudo change after an error).
   useEffect(() => {
-    if (active && !d) void useDockerImages.getState().load(hostId);
-  }, [active, d, hostId]);
+    if (disconnected) refreshOnReconnect.current = true;
+    if (active && !disconnected && (!d || refreshOnReconnect.current)) {
+      refreshOnReconnect.current = false;
+      void useDockerImages.getState().load(hostId);
+    }
+  }, [active, disconnected, d, hostId]);
 
   // What the last import loaded stays at the top (its images are often older builds, so "newest first" would bury them).
   const recent = useImageImports((s) => s.recent[hostId]);
   const images = useMemo(() => pinImported(sortNewest(d?.images ?? []), recent ?? []), [d?.images, recent]);
   const importedKeys = useMemo(() => new Set(importedImages(images, recent ?? []).map(imageKey)), [images, recent]);
-  const unusedCount = images.filter(isUnused).length;
-  // The Unused toggle hides once nothing is unused, so the filter must switch off with it.
-  const onlyUnused = unusedOnly && unusedCount > 0;
-  const shown = useMemo(() => filterImages(images, q, onlyUnused), [images, q, onlyUnused]);
+  const shown = useMemo(() => filterImages(images, q, usage), [images, q, usage]);
+  useEffect(() => {
+    if (focusImported && imageList.current) {
+      imageList.current.scrollTop = 0;
+      imageList.current.focus();
+      setFocusImported(false);
+    }
+  }, [focusImported, shown]);
   // Only rows that are visible count as selected: what the actions act on is what the user sees.
   const picked = useMemo(() => shown.filter((i) => sel.has(imageKey(i))), [shown, sel]);
   const allShown = shown.length > 0 && picked.length === shown.length;
@@ -115,6 +135,14 @@ export function ImagesView({ hostId, visible: active = true, onTab }: { hostId: 
     void useDockerImages.getState().load(hostId);
   };
 
+  const canRunRemoteAction = () => !remote || useSessions.getState().byHost[hostId]?.state === "connected";
+  const viewImported = (refs: string[]) => {
+    useImageImports.getState().show(hostId, refs);
+    setQ("");
+    setUsage("all");
+    setFocusImported(true);
+  };
+
   const docker = () => (useDockerSudo.getState().byHost[hostId]?.enabled ? "sudo docker" : "docker");
 
   const remove = async () => {
@@ -141,7 +169,7 @@ export function ImagesView({ hostId, visible: active = true, onTab }: { hostId: 
       danger: true,
       typeToConfirm: prod ? host?.name : undefined,
     });
-    if (!ok) return;
+    if (!ok || !canRunRemoteAction()) return;
     setErr(null);
     setNote(null);
     setBusy("delete");
@@ -188,6 +216,7 @@ export function ImagesView({ hostId, visible: active = true, onTab }: { hostId: 
       });
       if (!ok) return;
     }
+    if (!canRunRemoteAction()) return;
     setErr(null);
     setNote(null);
     setBusy("prune");
@@ -245,6 +274,7 @@ export function ImagesView({ hostId, visible: active = true, onTab }: { hostId: 
         setErr(`${target.path} already exists. Choose a different name.`);
         return;
       }
+      if (!canRunRemoteAction()) return;
       await api.dockerImagesExport({ host_id: hostId, refs, expected_bytes: bytes, path: target.path });
       // Progress shows under the header.
     } catch (e) {
@@ -266,71 +296,95 @@ export function ImagesView({ hostId, visible: active = true, onTab }: { hostId: 
   }, []);
   const importing = useImageImports((s) => Object.values(s.jobs).some((j) => j.host_id === hostId && j.state === "running"));
 
-  const importFile = async () => {
-    const startedFor = hostId;
-    const stale = () => !alive.current || hostNow.current !== startedFor;
+  const importFile = async (retry?: ImportPreview, selectedPath?: string) => {
+    const stale = () => !alive.current || hostNow.current !== hostId;
     setErr(null);
     setNote(null);
     setBusy("import");
+    if (!retry) setPendingPreview(null);
     try {
-      const path = await openDialog({
-        multiple: false,
-        title: "Docker image file (made with docker save)",
-        filters: [{ name: "Docker image archive", extensions: ["tar", "gz", "tgz"] }],
-      });
-      if (typeof path !== "string" || stale()) return;
-      // Looked at on this computer first: nothing is sent before the user has seen what is in the file.
-      const info = await api.dockerImageArchiveInspect(path);
+      let preview = retry;
+      if (!preview) {
+        const path = selectedPath ?? await openDialog({
+          multiple: false,
+          title: "Docker image file (made with docker save)",
+          filters: [{ name: "Docker image archive", extensions: ["tar", "gz", "tgz"] }],
+        });
+        if (typeof path !== "string" || stale()) return;
+        setPrepareStage("reading");
+        preview = { path, result: await api.dockerImageArchiveInspect(hostId, path) };
+      }
       if (stale()) return;
-      // A fresh list, so "already exists" is about what is on the server now.
-      await useDockerImages.getState().load(hostId);
+      setPendingPreview(preview);
+      if (!canRunRemoteAction()) {
+        setErr("Server disconnected. Reconnect to check this archive.");
+        return;
+      }
+      setPrepareStage("checking");
+      const { path, result } = preview;
+      const { info } = result;
+      const { space, images: inventory } = await api.dockerImageImportCheck(hostId, result.id);
       if (stale()) return;
-      const fresh = useDockerImages.getState().byHost[hostId];
-      const space = remote ? await api.dockerImageImportCheck(hostId, info.file_bytes, info.tar_bytes) : null;
-      if (stale()) return;
-      if (space?.problem) {
+      setPrepareStage(null);
+      if (space.problem) {
         setErr(space.problem);
         return;
       }
       const name = path.split(/[\\/]/).pop() ?? path;
-      const clashes = overwrittenTags(info.tags, fresh?.images ?? [], info.tag_ids);
-      const same = unchangedTags(info.tags, fresh?.images ?? [], info.tag_ids);
-      const lines: string[] = [];
-      lines.push(`${name}: ${formatBytes(info.file_bytes)}${info.gzip ? `, about ${formatBytes(info.tar_bytes)} unpacked` : ""}.`);
-      lines.push(
-        info.tags.length > 0
-          ? `Images in this file: ${info.tags.join(", ")}.`
-          : "This file has no image names: its images are loaded without a name and show as untagged.",
-      );
-      if (info.unreadable_names > 0) {
-        lines.push(`${info.unreadable_names} ${info.unreadable_names === 1 ? "name" : "names"} in this file could not be read, so the images may get names that are not listed here.`);
-      }
-      for (const c of clashes) lines.push(overwriteWarning(c));
-      if (same.length > 0) lines.push(`Already on ${where} as this same image: ${same.join(", ")}.`);
-      if (remote) {
-        lines.push(`The file is uploaded over SSH to ${space?.upload_dir ?? "the server"}, loaded into Docker, and the uploaded copy is deleted afterwards. Large files take a while and load the server's disk and network.`);
-      } else {
-        lines.push("Free disk space on this computer is not checked.");
-      }
-      if (space?.warning) lines.push(space.warning);
-      if (fresh?.error) lines.push("The image list could not be refreshed, so names that already exist may be missing from the warnings above.");
-      const tmp = `${space?.upload_dir ?? "/var/tmp"}/rookery-import-<id>.tar${info.gzip ? ".gz" : ""}`;
+      const rows = archivePreviewRows(info.tags, inventory, info.tag_ids);
+      const replacesTags = rows.some((row) => row.status === "replaces");
+      const tmp = `${space.upload_dir ?? "/var/tmp"}/rookery-import-<id>.tar${info.gzip ? ".gz" : ""}`;
+      setPendingPreview(null);
       const ok = await askConfirm({
         title: prod ? `Import images into PRODUCTION server ${host?.name}?` : `Import images into ${where}?`,
-        body: lines.join(" "),
-        preview: remote ? `upload ${name} to ${tmp}\n${docker()} load -i ${tmp}` : `docker load -i ${/\s/.test(path) ? `'${path}'` : path}`,
+        content: (
+          <div className="flex min-w-0 flex-col gap-3 text-sm">
+            <div>
+              <p className="m-0 break-all font-medium text-text">{name}</p>
+              <p className="m-0 mt-1 text-xs text-muted">
+                {remote ? `${formatBytes(info.file_bytes)} to upload` : formatBytes(info.file_bytes)}
+                {info.gzip && ` · ${formatBytes(info.tar_bytes)} unpacked`}
+                {rows.length > 0 && ` · ${rows.length} image ${rows.length === 1 ? "tag" : "tags"}`}
+              </p>
+            </div>
+            {replacesTags && <p className="m-0 text-xs text-warn">Existing tags marked for replacement will point to the new images. Old images remain on the server.</p>}
+            {rows.length > 0 ? (
+              <ul aria-label="Image tags in the archive" tabIndex={0} className="m-0 max-h-52 list-none divide-y divide-line overflow-auto rounded-md border border-line p-0">
+                {rows.map(({ tag, status }) => (
+                  <li key={tag} className="flex items-start justify-between gap-3 px-3 py-2 text-xs">
+                    <span className="min-w-0 break-all font-mono text-text">{tag}</span>
+                    <span className={clsx("shrink-0", status === "replaces" ? "text-warn" : "text-muted")}>{ARCHIVE_STATUS[status]}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="m-0 text-xs text-muted">The archive contains no readable image tags. Images without tags appear as untagged.</p>
+            )}
+            {info.unreadable_names > 0 && <p className="m-0 text-xs text-warn">{info.unreadable_names} {info.unreadable_names === 1 ? "tag could" : "tags could"} not be read from the archive.</p>}
+            {space.warning && <p className="m-0 text-xs text-warn">{space.warning}</p>}
+            {!remote && <p className="m-0 text-xs text-muted">Free disk space on this computer is not checked.</p>}
+          </div>
+        ),
+        preview: remote ? `Upload ${name} to ${tmp}\n${docker()} load -i ${shellQuote(tmp)}` : `docker load -i ${shellQuote(path)}`,
+        collapsePreview: true,
         confirmLabel: "Import",
-        danger: clashes.length > 0,
+        danger: replacesTags,
         typeToConfirm: prod ? host?.name : undefined,
       });
       if (!ok || stale()) return;
-      // What was confirmed travels with the request: the core refuses if the file is different by then.
-      await api.dockerImagesImport({ host_id: hostId, path, file_bytes: info.file_bytes, tags: info.tags, tag_ids: info.tag_ids }, ok);
-      // Progress shows under the header; the list reloads when the job ends.
+      if (!canRunRemoteAction()) {
+        setPendingPreview(preview);
+        setErr("Server disconnected. Reconnect to check the archive again.");
+        return;
+      }
+      await api.dockerImagesImport({ host_id: hostId, preview_id: result.id }, ok);
     } catch (e) {
-      setErr(asCoreError(e).message);
+      if (!stale()) setErr(asCoreError(e).message);
     } finally {
-      if (alive.current) setBusy(null);
+      if (!stale()) {
+        setBusy(null);
+        setPrepareStage(null);
+      }
     }
   };
 
@@ -352,15 +406,13 @@ export function ImagesView({ hostId, visible: active = true, onTab }: { hostId: 
               {images.length} {images.length === 1 ? "image" : "images"} · {formatBytes(totalSize(images))}
             </span>
           )}
-          {unusedCount > 0 && (
-            <button
-              aria-pressed={onlyUnused}
-              onClick={() => setUnusedOnly(!onlyUnused)}
-              className={clsx("h-6 rounded-full px-2.5 text-xs", onlyUnused ? "bg-accent-bg text-text" : "border border-line text-muted hover:text-text")}
-            >
-              Unused {unusedCount}
-            </button>
-          )}
+          <div role="group" aria-label="Image usage" className="flex h-7 items-center rounded-md border border-line bg-bg p-0.5">
+            {USAGE_FILTERS.map(({ value, label }) => (
+              <button key={value} aria-pressed={usage === value} onClick={() => setUsage(value)} className={clsx("h-6 rounded px-2.5 text-xs", usage === value ? "bg-accent-bg text-text" : "text-muted hover:text-text")}>
+                {label}
+              </button>
+            ))}
+          </div>
           {d?.error && !failedFirst && (
             <span className="text-xs text-[#F7CB6A]">
               {d.error}
@@ -375,14 +427,14 @@ export function ImagesView({ hostId, visible: active = true, onTab }: { hostId: 
             aria-label="Refresh images"
             title="Refresh images"
             onClick={reload}
-            disabled={!d || d.loading || !!busy}
+            disabled={disconnected || !d || d.loading || !!busy}
             className="grid h-7 w-7 place-items-center rounded-md border border-line text-muted hover:text-text disabled:opacity-50"
           >
             {d?.loading ? <Loader2 size={12} className="animate-spin" /> : <RotateCw size={12} />}
           </button>
           <button
             onClick={() => void importFile()}
-            disabled={!d?.at || failedFirst || !!busy || importing}
+            disabled={disconnected || !!busy || importing}
             title={importing ? "An import to this server is still running" : "Load images from a .tar or .tar.gz file made with docker save"}
             className="flex h-7 items-center gap-1.5 rounded-md border border-line px-2 text-xs text-muted hover:text-text disabled:opacity-50"
           >
@@ -390,16 +442,34 @@ export function ImagesView({ hostId, visible: active = true, onTab }: { hostId: 
           </button>
           <button
             onClick={() => void cleanUp()}
-            disabled={!d?.at || failedFirst || !!busy}
+            disabled={disconnected || !d?.at || failedFirst || !!busy}
             title="Remove dangling or all unused images"
             className="flex h-7 items-center gap-1.5 rounded-md border border-line px-2 text-xs text-muted hover:text-text disabled:opacity-50"
           >
             {busy === "prune" ? <Loader2 size={12} className="animate-spin" /> : <Eraser size={12} />} Clean up…
           </button>
-          {remote && <SudoButton hostId={hostId} onOpen={() => setDialog("sudo")} />}
+          {remote && <SudoButton hostId={hostId} onOpen={() => setDialog("sudo")} disabled={disconnected} />}
         </div>
         <ImageExportStatus hostId={hostId} />
-        <ImageImportStatus hostId={hostId} />
+        <ImageImportStatus hostId={hostId} disconnected={disconnected} onViewImages={viewImported} onReviewImport={!busy && !importing ? (path) => void importFile(undefined, path) : undefined} />
+        {disconnected && <p className="m-0 border-b border-line px-3.5 py-2 text-xs text-warn">Server disconnected. Cached images may be out of date. Reconnect to use Docker actions.</p>}
+        {prepareStage && (
+          <div role="status" className="flex items-center gap-2 border-b border-line bg-panel2 px-3.5 py-2 text-xs text-muted">
+            <Loader2 size={12} className="animate-spin text-accent" />
+            {prepareStage === "reading" ? "Reading archive…" : "Checking destination images and space…"}
+          </div>
+        )}
+        {!busy && pendingPreview && (
+          <div className="flex items-center gap-3 border-b border-line bg-panel2 px-3.5 py-2 text-xs">
+            <span className="min-w-0 flex-1 truncate" title={pendingPreview.path}>
+              {pendingPreview.path.split(/[\\/]/).pop()} · {formatBytes(pendingPreview.result.info.file_bytes)} · {pendingPreview.result.info.tags.length} tags
+            </span>
+            <button className="shrink-0 text-accent disabled:opacity-50" disabled={disconnected} onClick={() => void importFile(pendingPreview)}>
+              {remote ? "Retry server check" : "Retry Docker check"}
+            </button>
+            <button aria-label="Dismiss archive preview" className="text-muted hover:text-text" onClick={() => setPendingPreview(null)}><X size={12} /></button>
+          </div>
+        )}
         {picked.length > 0 && (
           <div className="flex items-center gap-2 border-b border-line bg-panel2 px-3.5 py-1.5 text-xs">
             <span className="text-muted">
@@ -411,14 +481,14 @@ export function ImagesView({ hostId, visible: active = true, onTab }: { hostId: 
             <span className="ml-auto flex items-center gap-2">
               <button
                 onClick={() => void download()}
-                disabled={!!busy}
+                disabled={disconnected || !!busy}
                 className="flex h-7 items-center gap-1.5 rounded-md border border-line px-2 text-xs text-muted hover:text-text disabled:opacity-50"
               >
                 {busy === "download" ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />} Download ({picked.length})
               </button>
               <button
                 onClick={() => void remove()}
-                disabled={!!busy}
+                disabled={disconnected || !!busy}
                 className="flex h-7 items-center gap-1.5 rounded-md border border-[#5A2D33] px-2 text-xs text-[#FFA8A8] hover:bg-[#33232A] disabled:opacity-50"
               >
                 {busy === "delete" ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />} Delete ({picked.length})
@@ -441,7 +511,9 @@ export function ImagesView({ hostId, visible: active = true, onTab }: { hostId: 
           </div>
         )}
 
-        {loading ? (
+        {disconnected && !d?.at ? (
+          <div className="grid flex-1 place-items-center text-muted">Reconnect to load images</div>
+        ) : loading ? (
           <div className="grid flex-1 place-items-center text-muted">
             <span className="flex items-center gap-2">
               <Loader2 size={14} className="animate-spin" /> Loading images…
@@ -453,19 +525,19 @@ export function ImagesView({ hostId, visible: active = true, onTab }: { hostId: 
               <Box size={26} className="mx-auto mb-3 text-muted" />
               <p className="m-0 leading-relaxed text-muted">{d?.error}</p>
               <div className="mt-3 flex justify-center gap-2">
-                {remote && (
+                {remote && !disconnected && (
                   <button className="flex items-center gap-1.5 rounded-md border border-accent-line bg-accent-bg px-3 py-1.5" onClick={() => setDialog("sudo")}>
                     <ShieldCheck size={13} className="text-accent" /> Use sudo…
                   </button>
                 )}
-                <button className="rounded-md border border-line px-3 py-1.5" onClick={() => useDockerImages.getState().forget(hostId)}>
+                <button className="rounded-md border border-line px-3 py-1.5" disabled={disconnected} onClick={() => useDockerImages.getState().forget(hostId)}>
                   Reload images
                 </button>
               </div>
             </div>
           </div>
         ) : (
-          <div className="min-h-0 flex-1 overflow-auto">
+          <div ref={imageList} tabIndex={-1} aria-label="Docker images" className="min-h-0 flex-1 overflow-auto">
             <div className="min-w-[640px]">
               <div className={clsx("grid items-center gap-x-3 px-3.5 py-2 text-[11px] tracking-wider text-muted uppercase", COLS)}>
                 <input
@@ -522,13 +594,13 @@ export function ImagesView({ hostId, visible: active = true, onTab }: { hostId: 
               {images.length === 0 && <div className="px-4 py-6 text-center text-muted">No images.</div>}
               {images.length > 0 && shown.length === 0 && (
                 <div className="px-4 py-6 text-center text-muted">
-                  No images match{onlyUnused ? " the Unused filter" : ""}
+                  No images match{usage !== "all" ? ` the ${usage === "used" ? "Used" : "Unused"} filter` : ""}
                   {q.trim() ? ` “${q.trim()}”` : ""}.{" "}
                   <button
                     className="underline"
                     onClick={() => {
                       setQ("");
-                      setUnusedOnly(false);
+                      setUsage("all");
                     }}
                   >
                     Show all
@@ -539,7 +611,7 @@ export function ImagesView({ hostId, visible: active = true, onTab }: { hostId: 
           </div>
         )}
       </section>
-      {dialog === "sudo" && <SudoDialog hostId={hostId} onClose={() => setDialog(null)} />}
+      {!disconnected && dialog === "sudo" && <SudoDialog hostId={hostId} onClose={() => setDialog(null)} />}
     </div>
   );
 }

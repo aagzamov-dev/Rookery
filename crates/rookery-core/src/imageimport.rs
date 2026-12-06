@@ -1,22 +1,12 @@
 //! "Import images": a `.tar` / `.tar.gz` made by `docker save`, loaded with `docker load -i`.
 //!
-//! 1. [`inspect_archive`] reads the file on this computer first and only streams it (never loads
-//!    it into memory): is it a Docker image archive, which tags does it carry, how big is it
-//!    packed and unpacked. Nothing is sent anywhere before the user has seen the answer. The tar
-//!    is read by a small parser of our own (not the `tar` crate) so every header body has a hard
-//!    size limit and the names we report are the ones Docker's loader would see.
-//! 2. On a server the free space is checked before the upload ([`decide_space`]): the upload
-//!    folder must hold the file, Docker's data folder must hold the unpacked images (twice, that
-//!    is the peak while loading), and when both are on one disk the two add up.
-//! 3. The [`ImageImports`] job owns the pipeline: upload over SFTP to a unique private file in
-//!    `/var/tmp` (or `$HOME`), `docker load -i` through [`Sudo::exec_docker`], and then ALWAYS
-//!    deletes the temporary file (done, failed or cancelled), saying so in the result if it cannot.
-//!    This computer needs no upload: `docker load -i <path>` is run with the path as one argument.
-//!
-//! Cancel: during the upload the transfer stops and the temporary file goes. During `docker load`
-//! on a server the command is only abandoned, the server may finish loading; the job says so.
+//! Inspect and hash the archive locally, then show the destination's free space and tag conflicts.
+//! The confirmed job stages remote uploads privately, verifies the bytes and checks for new
+//! conflicts before calling `docker load`. If the load result is lost, inventory can show which
+//! images are present. Keep the staged file in that case because Docker may still be reading it.
+//! Local imports revalidate the source and pass its path to Docker as one argument.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -26,14 +16,15 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use ring::digest::{Context, SHA256};
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 use ts_rs::TS;
 
 use crate::collectors::valid_image_ref;
 use crate::db::Db;
-use crate::images::{clean_message, sh_quote};
-use crate::sftp::Sftp;
+use crate::images::{clean_message, sh_quote, DockerImage};
+use crate::sftp::{Sftp, UploadDestination, UploadProgress};
 use crate::ssh::{exec, ConnectionManager, SshHandle};
 use crate::sudo::Sudo;
 use crate::{new_id, CoreEvent, Error, Result};
@@ -58,6 +49,8 @@ const MIB: u64 = 1024 * 1024;
 const NOT_DOCKER: &str = "This is not a Docker image file (made with docker save).";
 const CHANGED: &str = "The file changed after you confirmed; import again.";
 const DEFAULT_UPLOAD_DIR: &str = "/var/tmp";
+const PREVIEW_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_PREVIEWS: usize = 16;
 
 // ------------------------------------------------------------------ inspect the file
 
@@ -115,19 +108,58 @@ pub fn inspect_archive(path: &Path) -> Result<ImageArchiveInfo> {
 
 /// [`inspect_archive`] that stops (with an error) when `cancel` is set.
 pub fn inspect_archive_with(path: &Path, cancel: Option<Arc<AtomicBool>>) -> Result<ImageArchiveInfo> {
-    let meta = std::fs::metadata(path).map_err(|e| Error::Other(format!("Cannot read {}: {e}", path.display())))?;
+    Ok(inspect_and_hash(path, cancel)?.info)
+}
+
+struct InspectedArchive {
+    info: ImageArchiveInfo,
+    hash: [u8; 32],
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hash: Context,
+    bytes: u64,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hash.update(&buf[..n]);
+        self.bytes += n as u64;
+        Ok(n)
+    }
+}
+
+fn inspect_and_hash(path: &Path, cancel: Option<Arc<AtomicBool>>) -> Result<InspectedArchive> {
+    let mut file = std::fs::File::open(path).map_err(|e| Error::Other(format!("Cannot read {}: {e}", path.display())))?;
+    let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(Error::Other("Choose a file, not a folder.".into()));
     }
-    let mut file = std::fs::File::open(path).map_err(|e| Error::Other(format!("Cannot read {}: {e}", path.display())))?;
     let mut magic = [0u8; 2];
     let got = read_up_to(&mut file, &mut magic)?;
     let gzip = got == 2 && magic == [0x1f, 0x8b];
     std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
-    let reader = std::io::BufReader::with_capacity(256 * 1024, file);
-    let (found, tar_bytes) = if gzip { scan_tar(flate2::read::MultiGzDecoder::new(reader), cancel)? } else { scan_tar(reader, cancel)? };
+    let mut reader = HashingReader { inner: file, hash: Context::new(&SHA256), bytes: 0 };
+    let (found, tar_bytes) = {
+        let buffered = std::io::BufReader::with_capacity(256 * 1024, &mut reader);
+        if gzip { scan_tar(flate2::bufread::MultiGzDecoder::new(buffered), cancel)? } else { scan_tar(buffered, cancel)? }
+    };
+    if reader.bytes != meta.len() || file_metadata_changed(&meta, &reader.inner.metadata()?) {
+        return Err(Error::Other("The archive changed while it was being read. Choose it again.".into()));
+    }
     let (tags, tag_ids, unreadable_names) = tags_of(&found)?;
-    Ok(ImageArchiveInfo { tags, tag_ids, unreadable_names, file_bytes: meta.len(), tar_bytes, gzip })
+    let mut hash = [0; 32];
+    hash.copy_from_slice(reader.hash.finish().as_ref());
+    Ok(InspectedArchive {
+        info: ImageArchiveInfo { tags, tag_ids, unreadable_names, file_bytes: reader.bytes, tar_bytes, gzip },
+        hash,
+    })
+}
+
+fn file_metadata_changed(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    before.len() != after.len() || before.modified().ok() != after.modified().ok()
 }
 
 fn read_up_to(r: &mut impl Read, buf: &mut [u8]) -> Result<usize> {
@@ -933,13 +965,38 @@ pub fn parse_loaded(out: &str) -> Vec<String> {
 #[ts(export, export_to = "../../../apps/desktop/src/ipc/bindings/")]
 pub struct ImageImportRequest {
     pub host_id: String,
-    /// Absolute path of the `.tar` / `.tar.gz` / `.tgz` chosen in the file dialog.
-    pub path: String,
-    /// What the user confirmed: the job reads the file again and refuses if it is different now.
-    #[ts(type = "number")]
-    pub file_bytes: u64,
-    pub tags: Vec<String>,
-    pub tag_ids: Vec<ImageTagIds>,
+    pub preview_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../apps/desktop/src/ipc/bindings/")]
+pub struct ImageImportPreview {
+    pub id: String,
+    pub info: ImageArchiveInfo,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../apps/desktop/src/ipc/bindings/")]
+pub struct ImageImportPreflight {
+    pub space: ImportSpaceReport,
+    pub images: Vec<DockerImage>,
+}
+
+type TagInventory = HashMap<String, BTreeSet<String>>;
+
+#[derive(Clone)]
+struct ImportDestination {
+    ssh: UploadDestination,
+    sudo: bool,
+}
+
+struct ImportPreviewReceipt {
+    host_id: String,
+    destination: Option<ImportDestination>,
+    path: String,
+    archive: InspectedArchive,
+    expires: Instant,
+    approved_inventory: Option<TagInventory>,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -948,9 +1005,9 @@ pub struct ImageImportJob {
     pub id: String,
     pub host_id: String,
     pub path: String,
-    /// running | done | failed | cancelled
+    /// running | done | failed | cancelled | unknown
     pub state: String,
-    /// While running: checking | uploading | loading
+    /// While running: checking | uploading | paused | verifying_upload | loading | verifying_images
     pub phase: String,
     /// Bytes uploaded so far (servers only).
     #[ts(type = "number")]
@@ -958,8 +1015,10 @@ pub struct ImageImportJob {
     /// File size.
     #[ts(type = "number")]
     pub total: u64,
-    /// What `docker load` reported: names, or `sha256:<id>` for untagged images.
+    /// What Docker reported loading, or tags verified present after a lost result.
     pub loaded: Vec<String>,
+    /// All previewed tags, with verified archive IDs where known.
+    pub expected: Vec<ImageTagIds>,
     pub error: Option<String>,
     /// Things the user should know that are not the error: space not measurable, the temporary
     /// file left on the server, a cancelled load that may still finish.
@@ -978,14 +1037,48 @@ impl ImageImportJob {
 enum Outcome {
     Done,
     Cancelled,
+    Unknown,
 }
 
-/// The file is what the user confirmed.
-fn check_unchanged(info: &ImageArchiveInfo, req: &ImageImportRequest) -> Result<()> {
-    if info.file_bytes != req.file_bytes || info.tags != req.tags || info.tag_ids != req.tag_ids {
-        return Err(Error::Other(CHANGED.into()));
+fn expected_tags(info: &ImageArchiveInfo) -> Vec<ImageTagIds> {
+    info.tags.iter().map(|tag| {
+        info.tag_ids.iter().find(|proof| &proof.tag == tag).cloned()
+            .unwrap_or_else(|| ImageTagIds { tag: tag.clone(), ids: Vec::new() })
+    }).collect()
+}
+
+fn image_tags(expected: &[ImageTagIds], rows: impl IntoIterator<Item = (String, String)>) -> TagInventory {
+    let names: BTreeSet<_> = expected.iter().map(|image| image.tag.as_str()).collect();
+    let mut inventory = TagInventory::new();
+    for (reference, id) in rows {
+        if let Some(tag) = normalize_ref(&reference) {
+            if names.contains(tag.as_str()) {
+                inventory.entry(tag).or_default().insert(id);
+            }
+        }
     }
-    Ok(())
+    inventory
+}
+
+fn changed_replacements(expected: &[ImageTagIds], approved: &TagInventory, current: &TagInventory) -> Vec<String> {
+    expected.iter().filter_map(|image| {
+        let current_ids = current.get(&image.tag)?;
+        let approved_ids = approved.get(&image.tag);
+        current_ids.iter()
+            .any(|id| !image.ids.contains(id) && !approved_ids.is_some_and(|ids| ids.contains(id)))
+            .then(|| image.tag.clone())
+    }).collect()
+}
+
+fn proven_present(expected: &[ImageTagIds], inventory: &TagInventory) -> Vec<String> {
+    expected.iter().filter_map(|image| {
+        let ids = inventory.get(&image.tag)?;
+        ids.iter().all(|id| image.ids.contains(id)).then(|| image.tag.clone())
+    }).collect()
+}
+
+fn expired_preview() -> Error {
+    Error::Other("The import preview expired. Choose the archive again.".into())
 }
 
 pub struct ImageImports {
@@ -994,16 +1087,19 @@ pub struct ImageImports {
     sudo: Arc<Sudo>,
     sftp: Arc<Sftp>,
     events: broadcast::Sender<CoreEvent>,
-    /// Running jobs: id → (cancel flag, host). An entry goes away only after the temporary file
-    /// is cleaned up (or the cleanup failed), so "nothing running" means "nothing left to clean".
+    /// Running jobs: id → (cancel flag, host). The slot stays occupied through staging cleanup.
     running: Mutex<HashMap<String, (Arc<AtomicBool>, String)>>,
+    previews: Mutex<HashMap<String, ImportPreviewReceipt>>,
     /// Set while the app locks: no job starts.
     stopping: AtomicBool,
 }
 
 impl ImageImports {
     pub fn new(db: Arc<Db>, conns: Arc<ConnectionManager>, sudo: Arc<Sudo>, sftp: Arc<Sftp>, events: broadcast::Sender<CoreEvent>) -> Self {
-        Self { db, conns, sudo, sftp, events, running: Default::default(), stopping: AtomicBool::new(false) }
+        Self {
+            db, conns, sudo, sftp, events,
+            running: Default::default(), previews: Default::default(), stopping: AtomicBool::new(false),
+        }
     }
 
     fn check_path(path: &str) -> Result<PathBuf> {
@@ -1014,16 +1110,76 @@ impl ImageImports {
         Ok(p)
     }
 
-    /// [`inspect_archive`] off the async workers.
-    pub async fn inspect(&self, path: &str) -> Result<ImageArchiveInfo> {
-        Self::inspect_with(path, None).await
+    pub async fn inspect(&self, host_id: &str, path: &str) -> Result<ImageImportPreview> {
+        let destination = if host_id == crate::computer::ID {
+            None
+        } else {
+            Some(ImportDestination {
+                ssh: UploadDestination::capture(&self.db, host_id)?,
+                sudo: self.sudo.state(host_id).enabled,
+            })
+        };
+        let archive = Self::inspect_with(path, None).await?;
+        let _running = self.running.lock();
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(Error::VaultLocked);
+        }
+        let mut previews = self.previews.lock();
+        let now = Instant::now();
+        previews.retain(|_, preview| preview.expires > now);
+        if previews.len() >= MAX_PREVIEWS {
+            if let Some(id) = previews.iter().min_by_key(|(_, preview)| preview.expires).map(|(id, _)| id.clone()) {
+                previews.remove(&id);
+            }
+        }
+        let id = new_id();
+        let preview = ImageImportPreview { id: id.clone(), info: archive.info.clone() };
+        previews.insert(id, ImportPreviewReceipt {
+            host_id: host_id.to_owned(), destination, path: path.to_owned(), archive,
+            expires: now + PREVIEW_TTL, approved_inventory: None,
+        });
+        Ok(preview)
     }
 
-    async fn inspect_with(path: &str, cancel: Option<Arc<AtomicBool>>) -> Result<ImageArchiveInfo> {
+    async fn inspect_with(path: &str, cancel: Option<Arc<AtomicBool>>) -> Result<InspectedArchive> {
         let p = Self::check_path(path)?;
-        tokio::task::spawn_blocking(move || inspect_archive_with(&p, cancel))
+        tokio::task::spawn_blocking(move || inspect_and_hash(&p, cancel))
             .await
             .map_err(|e| Error::Other(format!("reading the file failed: {e}")))?
+    }
+
+    pub async fn preflight(&self, host_id: &str, preview_id: &str) -> Result<ImageImportPreflight> {
+        let info = {
+            let previews = self.previews.lock();
+            let preview = previews.get(preview_id)
+                .filter(|preview| preview.host_id == host_id && preview.expires > Instant::now())
+                .ok_or_else(expired_preview)?;
+            self.validate_destination(&preview.host_id, preview.destination.as_ref())?;
+            preview.archive.info.clone()
+        };
+        let space = self.check_space(host_id, info.file_bytes, info.tar_bytes).await?;
+        // The inventory used to warn about replacements also forms the approval baseline.
+        let images = if space.problem.is_none() {
+            crate::images::list(&self.conns, &self.sudo, host_id).await?
+        } else {
+            Vec::new()
+        };
+        let mut previews = self.previews.lock();
+        let preview = previews.get_mut(preview_id)
+            .filter(|preview| preview.expires > Instant::now())
+            .ok_or_else(expired_preview)?;
+        self.validate_destination(&preview.host_id, preview.destination.as_ref())?;
+        preview.approved_inventory = space.problem.is_none().then(|| image_tags(
+            &expected_tags(&info), images.iter().map(|image| (image.reference.clone(), image.id.clone())),
+        ));
+        Ok(ImageImportPreflight { space, images })
+    }
+
+    fn validate_destination(&self, host_id: &str, approved: Option<&ImportDestination>) -> Result<()> {
+        if approved.is_some_and(|approved| !approved.ssh.matches(&self.db) || approved.sudo != self.sudo.state(host_id).enabled) {
+            return Err(Error::Other("The destination changed since the archive was selected. Open a new import preview.".into()));
+        }
+        Ok(())
     }
 
     /// Free space before the upload. This computer: nothing to check.
@@ -1078,17 +1234,9 @@ impl ImageImports {
 
     /// Check the request and start the import; progress comes as `CoreEvent::ImageImport`.
     pub fn start(self: &Arc<Self>, req: ImageImportRequest) -> Result<String> {
-        Self::check_path(&req.path)?;
-        let meta = std::fs::metadata(&req.path).map_err(|e| Error::Other(format!("Cannot read {}: {e}", req.path)))?;
-        if !meta.is_file() {
-            return Err(Error::Other("Choose a file, not a folder.".into()));
-        }
-        if req.host_id != crate::computer::ID {
-            self.db.get_host(&req.host_id)?;
-        }
         let id = new_id();
         let cancel = Arc::new(AtomicBool::new(false));
-        {
+        let receipt = {
             let mut running = self.running.lock();
             if self.stopping.load(Ordering::SeqCst) {
                 return Err(Error::Other("Rookery is locking; no import can start now.".into()));
@@ -1096,34 +1244,53 @@ impl ImageImports {
             if running.values().any(|(_, host)| *host == req.host_id) {
                 return Err(Error::Other("Another import to this server is still running. Wait for it to finish or cancel it.".into()));
             }
+            let mut previews = self.previews.lock();
+            let preview = previews.get(&req.preview_id)
+                .filter(|preview| preview.host_id == req.host_id && preview.expires > Instant::now())
+                .ok_or_else(expired_preview)?;
+            self.validate_destination(&preview.host_id, preview.destination.as_ref())?;
+            if preview.approved_inventory.is_none() {
+                return Err(Error::Other("Check the destination before starting the import.".into()));
+            }
+            let metadata = std::fs::metadata(&preview.path)
+                .map_err(|e| Error::Other(format!("Cannot read {}: {e}", preview.path)))?;
+            if !metadata.is_file() || metadata.len() != preview.archive.info.file_bytes {
+                return Err(Error::Other(CHANGED.into()));
+            }
+            let receipt = previews.remove(&req.preview_id).ok_or_else(expired_preview)?;
             running.insert(id.clone(), (cancel.clone(), req.host_id.clone()));
-        }
+            receipt
+        };
         let this = self.clone();
         let job_id = id.clone();
         tokio::spawn(async move {
             let initial = ImageImportJob {
                 id: job_id.clone(),
                 host_id: req.host_id.clone(),
-                path: req.path.clone(),
+                path: receipt.path.clone(),
                 state: "running".into(),
                 phase: "checking".into(),
                 bytes: 0,
-                total: meta.len(),
+                total: receipt.archive.info.file_bytes,
                 loaded: Vec::new(),
+                expected: expected_tags(&receipt.archive.info),
                 error: None,
                 note: None,
             };
             this.emit(&initial);
             // Shared with the worker so the cleanup still knows the file if the worker panics.
             let temp: Arc<Mutex<Option<String>>> = Default::default();
+            let destination = receipt.destination.clone();
             // One session for the whole job, cleanup included: it stays open even if every other user lets go.
             let hold = if req.host_id == crate::computer::ID { None } else { until_cancelled(this.conns.acquire(&req.host_id), &cancel).await.and_then(|r| r.ok()) };
             let worker = {
-                let (this, req, cancel, temp, mut job) = (this.clone(), req.clone(), cancel.clone(), temp.clone(), initial.clone());
+                let (this, cancel, temp, mut job) = (this.clone(), cancel.clone(), temp.clone(), initial.clone());
                 tokio::spawn(async move {
-                    match this.run(&req, &cancel, &mut job, &temp).await {
+                    match this.run(receipt, &cancel, &mut job, &temp).await {
                         Ok(Outcome::Done) => job.state = "done".into(),
                         Ok(Outcome::Cancelled) => job.state = "cancelled".into(),
+                        Ok(Outcome::Unknown) => job.state = "unknown".into(),
+                        Err(_) if cancel.load(Ordering::SeqCst) => job.state = "cancelled".into(),
                         Err(e) => {
                             job.state = "failed".into();
                             job.error = Some(e.to_string());
@@ -1141,10 +1308,14 @@ impl ImageImports {
                     j
                 }
             };
-            // The temporary file goes in every case.
+            // An unconfirmed remote load may still need the staged archive.
             let leftover = temp.lock().take();
             if let Some(path) = leftover {
-                if let Err(e) = this.sftp.remove_file_best_effort(&req.host_id, &path).await {
+                if job.state == "unknown" {
+                    job.add_note(&format!("The archive remains at {path}. Remove it once any server-side load finishes."));
+                } else if this.validate_destination(&req.host_id, destination.as_ref()).is_err() {
+                    job.add_note(&format!("The server settings changed. The temporary file {path} may still be on the original server."));
+                } else if let Err(e) = this.sftp.remove_file_best_effort(&req.host_id, &path).await {
                     let why = clean_message(&e.to_string());
                     job.add_note(&format!("The temporary file {path} could not be deleted from the server ({why}). Delete it by hand."));
                 }
@@ -1174,6 +1345,7 @@ impl ImageImports {
         // Under the same lock as `start`, so no job slips in between the flag and the cancel.
         let running = self.running.lock();
         self.stopping.store(true, Ordering::SeqCst);
+        self.previews.lock().clear();
         for (flag, _) in running.values() {
             flag.store(true, Ordering::SeqCst);
         }
@@ -1200,8 +1372,7 @@ impl ImageImports {
         let _ = self.events.send(CoreEvent::ImageImport { job: job.clone() });
     }
 
-    async fn run(&self, req: &ImageImportRequest, cancel: &Arc<AtomicBool>, job: &mut ImageImportJob, temp: &Mutex<Option<String>>) -> Result<Outcome> {
-        // Every wait below can be abandoned by Cancel (a stalled connection must not trap the job).
+    async fn run(&self, receipt: ImportPreviewReceipt, cancel: &Arc<AtomicBool>, job: &mut ImageImportJob, temp: &Mutex<Option<String>>) -> Result<Outcome> {
         macro_rules! stoppable {
             ($f:expr) => {
                 match until_cancelled($f, cancel).await {
@@ -1210,79 +1381,169 @@ impl ImageImports {
                 }
             };
         }
-        // Always read again: the file may have changed since the dialog.
-        let info = match stoppable!(Self::inspect_with(&req.path, Some(cancel.clone()))) {
-            Ok(i) => i,
-            Err(_) if cancel.load(Ordering::SeqCst) => return Ok(Outcome::Cancelled),
-            Err(e) => return Err(e),
-        };
-        check_unchanged(&info, req)?;
-        job.total = info.file_bytes;
-        if req.host_id == crate::computer::ID {
-            return self.load_local(&req.path, cancel, job).await;
+        let host_id = receipt.host_id.as_str();
+        let info = &receipt.archive.info;
+        self.validate_destination(host_id, receipt.destination.as_ref())?;
+        if host_id == crate::computer::ID {
+            let actual = stoppable!(Self::inspect_with(&receipt.path, Some(cancel.clone())))?;
+            if actual.hash != receipt.archive.hash {
+                return Err(Error::Other(CHANGED.into()));
+            }
+            return self.load_local(&receipt.path, cancel, job).await;
         }
 
-        let lease = stoppable!(self.conns.acquire(&req.host_id))?;
+        let lease = stoppable!(self.conns.acquire(host_id))?;
         let h = stoppable!(lease.handle())?;
-        let space = stoppable!(self.space_report(&h, &req.host_id, info.file_bytes, info.tar_bytes))?;
+        let space = stoppable!(self.space_report(&h, host_id, info.file_bytes, info.tar_bytes))?;
         if let Some(problem) = space.problem {
             return Err(Error::Other(problem));
         }
-        if let Some(w) = space.warning {
-            job.add_note(&w);
+        if let Some(warning) = space.warning {
+            job.add_note(&warning);
         }
-        let dir = space.upload_dir.unwrap_or_else(|| DEFAULT_UPLOAD_DIR.into());
-        // Leftovers of earlier imports that never got cleaned up (a crash): ours only, over a day old, no sudo.
-        let sweep = format!("find {} -maxdepth 1 -type f -name 'rookery-import-????????-????-????-????-????????????.tar*' -user \"$(id -u)\" -mmin +1440 -delete 2>/dev/null; true", sh_quote(&dir));
-        let _ = stoppable!(exec(&h, &sweep, Duration::from_secs(20)));
-
-        // Unique, private (mode 600, created exclusively); root (sudo) can read it.
+        self.validate_destination(host_id, receipt.destination.as_ref())?;
+        let dir = space.upload_dir.as_deref().unwrap_or(DEFAULT_UPLOAD_DIR);
         let remote = format!("{dir}/rookery-import-{}.tar{}", job.id, if info.gzip { ".gz" } else { "" });
-        *temp.lock() = Some(remote.clone());
         job.phase = "uploading".into();
         self.emit(job);
-        let events = self.events.clone();
-        let mut snapshot = job.clone();
-        let put = self.sftp.put_new_file(&req.host_id, Path::new(&req.path), &remote, cancel, move |bytes| {
-            snapshot.bytes = bytes;
-            let _ = events.send(CoreEvent::ImageImport { job: snapshot.clone() });
-        });
-        let sent = match until_cancelled_after(put, cancel, Duration::from_secs(3)).await {
-            Some(r) => r?,
-            None => {
-                // Still stuck in a write after the grace time: the session may be in an unknown state, so it is not reused.
-                self.sftp.forget_session(&req.host_id).await;
-                false
-            }
-        };
+        let sent = self.sftp.put_verified_file(
+            host_id, Path::new(&receipt.path), &remote, receipt.archive.hash, cancel,
+            |progress| {
+                match progress {
+                    UploadProgress::Sending(bytes) => {
+                        if bytes == 0 {
+                            let mut owned = temp.lock();
+                            if owned.is_none() {
+                                *owned = Some(remote.clone());
+                            }
+                        }
+                        job.phase = "uploading".into();
+                        job.bytes = bytes;
+                    }
+                    UploadProgress::Paused(bytes) => {
+                        job.phase = "paused".into();
+                        job.bytes = bytes;
+                    }
+                    UploadProgress::Verifying => {
+                        job.phase = "verifying_upload".into();
+                        job.bytes = job.total;
+                    }
+                }
+                self.emit(job);
+            },
+        ).await?;
         if !sent {
-            job.add_note("The upload was stopped and nothing was loaded.");
+            job.add_note("The upload was stopped before loading into Docker.");
             return Ok(Outcome::Cancelled);
         }
-        job.bytes = job.total;
+
+        let approved = receipt.approved_inventory.as_ref().ok_or_else(expired_preview)?;
+        loop {
+            self.validate_destination(host_id, receipt.destination.as_ref())?;
+            let check = stoppable!(self.check_before_load(&lease, job, approved, info.tar_bytes));
+            match check {
+                Ok(()) => break,
+                Err(e) if matches!(&e, Error::Ssh(_)) && lease.handle().await.is_err() => {
+                    job.phase = "paused".into();
+                    self.emit(job);
+                    if !self.sftp.wait_for_upload_connection(host_id, cancel).await? {
+                        return Ok(Outcome::Cancelled);
+                    }
+                    job.phase = "verifying_upload".into();
+                    self.emit(job);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let h = stoppable!(lease.handle())?;
+        self.validate_destination(host_id, receipt.destination.as_ref())?;
         job.phase = "loading".into();
         self.emit(job);
 
         let command = format!("load -i {}", sh_quote(&remote));
-        let began = Instant::now();
-        let load = self.sudo.exec_docker(&h, &req.host_id, &command, Duration::from_secs(LOAD_SECONDS));
+        let load = self.sudo.exec_docker(&h, host_id, &command, Duration::from_secs(LOAD_SECONDS));
         let Some(result) = until_cancelled(load, cancel).await else {
-            if began.elapsed() < Duration::from_secs(2) {
-                job.add_note("Cancelled just as docker load was starting. It is not known whether it started on the server: refresh the list to check.");
-            } else {
-                job.add_note("Cancelled while docker load was running. The command was abandoned here but it may still be running on the server: the images may appear anyway, so refresh the list.");
-            }
-            return Ok(Outcome::Cancelled);
+            job.add_note("Stopped waiting for Docker. The server may still be loading the images.");
+            return Ok(Outcome::Unknown);
         };
-        let out = result.map_err(|e| {
-            let m = e.to_string();
-            if m.contains("timed out") { Error::Other("docker load did not finish within 30 minutes. It may still be running on the server: refresh the list to see the result.".into()) } else { e }
-        })?;
+        match result {
+            Ok(out) if out.exit == Some(0) => {
+                job.loaded = parse_loaded(&out.stdout);
+                Ok(Outcome::Done)
+            }
+            Ok(out) if out.exit.is_some() => Err(Error::Other(clean_message(&out.stdout))),
+            Err(e) if !matches!(e, Error::Ssh(_)) => Err(e),
+            result => {
+                if let Err(error) = result {
+                    job.add_note(&format!("Lost the Docker load result ({error})."));
+                }
+                self.reconcile_load(job, info, receipt.destination.as_ref(), cancel).await;
+                Ok(Outcome::Unknown)
+            }
+        }
+    }
+
+    async fn check_before_load(&self, lease: &crate::ssh::Lease, job: &ImageImportJob, approved: &TagInventory, tar_bytes: u64) -> Result<()> {
+        let h = lease.handle().await?;
+        if let DockerProbe::Root(root, Some(fs)) = self.probe_docker_root(&h, &job.host_id).await? {
+            // The staged archive already occupies its disk space. Check the remaining Docker need.
+            let needed = tar_bytes.saturating_mul(2).saturating_add(margin(tar_bytes));
+            if fs.free < needed {
+                return Err(Error::Other(format!(
+                    "Not enough free space in {root} to load the archive. Docker needs up to {} and has {}.",
+                    human(needed), human(fs.free)
+                )));
+            }
+        }
+        let current = self.remote_inventory(&h, job).await?;
+        let changed = changed_replacements(&job.expected, approved, &current);
+        if let Some(first) = changed.first() {
+            return Err(Error::Other(format!(
+                "Docker tags changed since confirmation (including {first}). Open a new import preview to review the current replacements."
+            )));
+        }
+        Ok(())
+    }
+
+    async fn remote_inventory(&self, h: &SshHandle, job: &ImageImportJob) -> Result<TagInventory> {
+        let args = format!("image ls --no-trunc --format {}", sh_quote("{{json .}}"));
+        let out = self.sudo.exec_docker(h, &job.host_id, &args, Duration::from_secs(30)).await?;
+        if out.exit.is_none() {
+            return Err(Error::Ssh("connection lost while listing images".into()));
+        }
         if out.exit != Some(0) {
             return Err(Error::Other(clean_message(&out.stdout)));
         }
-        job.loaded = parse_loaded(&out.stdout);
-        Ok(Outcome::Done)
+        Ok(image_tags(&job.expected, crate::images::parse_image_ls(&out.stdout).into_iter()
+            .map(|row| (format!("{}:{}", row.repository, row.tag), row.id))))
+    }
+
+    async fn reconcile_load(&self, job: &mut ImageImportJob, info: &ImageArchiveInfo, destination: Option<&ImportDestination>, cancel: &AtomicBool) {
+        job.phase = "verifying_images".into();
+        self.emit(job);
+        let lookup = async {
+            if !self.sftp.wait_for_upload_connection(&job.host_id, cancel).await? {
+                return Ok(None);
+            }
+            self.validate_destination(&job.host_id, destination)?;
+            let lease = self.conns.acquire(&job.host_id).await?;
+            let h = lease.handle().await?;
+            self.remote_inventory(&h, job).await.map(Some)
+        };
+        match until_cancelled(lookup, cancel).await {
+            Some(Ok(Some(inventory))) => {
+                job.loaded = proven_present(&job.expected, &inventory);
+                if !job.loaded.is_empty() && job.loaded.len() == job.expected.len() && info.unreadable_names == 0 {
+                    if job.note.is_none() {
+                        job.add_note("The SSH channel closed before Docker reported the load result.");
+                    }
+                } else {
+                    job.add_note("Some archive images could not be verified. Check the image list before retrying.");
+                }
+            }
+            Some(Err(error)) => job.add_note(&format!("Could not verify the Docker inventory ({error}).")),
+            _ => job.add_note("Image verification was stopped."),
+        }
     }
 
     /// This computer: no upload, `docker load -i <path>` with the path as one argument (no shell).
@@ -1334,6 +1595,102 @@ async fn probe_upload_dir(h: &SshHandle) -> Result<(String, Option<Fs>)> {
     let script = format!("d={DEFAULT_UPLOAD_DIR}; if [ ! -d \"$d\" ] || [ ! -w \"$d\" ]; then d=\"$HOME\"; fi; printf '{DIR_MARK}%s\\n' \"$d\"; df -Pk \"$d\" 2>&1");
     let out = exec(h, &script, Duration::from_secs(20)).await?;
     parse_upload_probe(&out.stdout)
+}
+
+/// Optional SSH fixture exercise. The supplied archive should be large enough to interrupt and
+/// contain a named image. The Docker daemon on the disposable SSH host will retain that image.
+#[cfg(test)]
+pub(crate) async fn exercise_interrupted_import(core: &crate::Core, host_id: &str, archive: &str) {
+    let imports = &core.image_imports;
+    let started = Instant::now();
+    let interrupt = std::env::var_os("ROOKERY_TEST_DOCKER_TIMING").is_none();
+    let preview = imports.inspect(host_id, archive).await.unwrap();
+    assert!(!preview.info.tags.is_empty(), "supply a tagged Docker save archive");
+    let preflight = imports.preflight(host_id, &preview.id).await.unwrap();
+    assert!(preflight.space.problem.is_none(), "{:?}", preflight.space.problem);
+    assert!(
+        !preflight.images.iter().any(|image| preview.info.tags.contains(&image.reference)),
+        "use fresh test tags so the fixture cannot replace an existing image"
+    );
+
+    let preflight_elapsed = started.elapsed();
+    let mut events = core.subscribe_events();
+    let id = imports.start(ImageImportRequest { host_id: host_id.into(), preview_id: preview.id }).unwrap();
+    let mut interrupted = false;
+    let mut paused = false;
+    let mut resumed = false;
+    let finished = tokio::time::timeout(Duration::from_secs(300), async {
+        loop {
+            let CoreEvent::ImageImport { job } = events.recv().await.unwrap() else { continue };
+            if job.id != id {
+                continue;
+            }
+            if job.state != "running" {
+                break job;
+            }
+            if interrupt && !interrupted && job.phase == "uploading" && job.bytes > 0 && job.bytes < job.total {
+                interrupted = true;
+                core.connections.close(host_id).await;
+            } else if job.phase == "paused" {
+                paused = true;
+                core.connections.acquire(host_id).await.unwrap();
+            } else if paused && job.phase == "uploading" && job.bytes > 0 {
+                resumed = true;
+            }
+        }
+    }).await.expect("interrupted import did not finish");
+    if interrupt {
+        assert!(interrupted && paused && resumed, "expected to resume from partial progress");
+        eprintln!("Verified interrupted Docker import resumed and loaded");
+    } else {
+        eprintln!("Verified Docker import timing: preflight {preflight_elapsed:?}, total {:?}", started.elapsed());
+    }
+    assert_eq!(finished.state, "done", "{:?}", finished.error);
+    let inventory = crate::images::list(&core.connections, &core.sudo, host_id).await.unwrap();
+    assert!(preview.info.tags.iter().all(|tag| inventory.iter().any(|image| &image.reference == tag)));
+
+    if interrupt && std::env::var_os("ROOKERY_TEST_DOCKER_DELAYED_LOAD").is_some() {
+        let retry = imports.inspect(host_id, archive).await.unwrap();
+        let space = imports.preflight(host_id, &retry.id).await.unwrap().space;
+        let id = imports.start(ImageImportRequest { host_id: host_id.into(), preview_id: retry.id }).unwrap();
+        let finished = tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                let CoreEvent::ImageImport { job } = events.recv().await.unwrap() else { continue };
+                if job.id != id { continue; }
+                if job.state != "running" { break job; }
+                if job.phase == "loading" { imports.cancel(&job.id); }
+            }
+        }).await.expect("stop waiting should return an unconfirmed result");
+        assert_eq!(finished.state, "unknown", "{:?}", finished.error);
+        assert!(finished.note.unwrap().contains("The archive remains at"));
+        let dir = space.upload_dir.as_deref().unwrap_or(DEFAULT_UPLOAD_DIR);
+        let extension = if retry.info.gzip { ".gz" } else { "" };
+        let path = format!("{dir}/rookery-import-{id}.tar{extension}");
+        let conn = core.sftp.conn(host_id).await.unwrap();
+        assert!(conn.s.symlink_metadata(path).await.unwrap().is_regular());
+        drop(conn);
+
+        let preview = imports.inspect(host_id, archive).await.unwrap();
+        imports.preflight(host_id, &preview.id).await.unwrap();
+        let id = imports.start(ImageImportRequest { host_id: host_id.into(), preview_id: preview.id }).unwrap();
+        let mut lost_connection = false;
+        let finished = tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                let CoreEvent::ImageImport { job } = events.recv().await.unwrap() else { continue };
+                if job.id != id { continue; }
+                if job.state != "running" { break job; }
+                if job.phase == "loading" && !lost_connection {
+                    lost_connection = true;
+                    core.connections.close(host_id).await;
+                    core.connections.acquire(host_id).await.unwrap();
+                }
+            }
+        }).await.expect("an interrupted load should reconcile after reconnect");
+        assert!(lost_connection);
+        assert_eq!(finished.state, "unknown", "{:?}", finished.error);
+        assert!(finished.note.unwrap().contains("The archive remains at"));
+    }
+    core.sftp.close(host_id).await;
 }
 
 #[cfg(test)]
@@ -1695,45 +2052,110 @@ mod tests {
     async fn requests_are_checked_before_anything_starts() {
         let dir = tempfile::tempdir().unwrap();
         let core = crate::Core::init(dir.path()).unwrap();
-        let imports = Arc::new(ImageImports::new(core.db.clone(), core.connections.clone(), core.sudo.clone(), core.sftp.clone(), core.events.clone()));
-        let p = write_tmp(dir.path(), "a.tar", &docker_tar(&["a:1"]));
-        let req = |host: &str, path: &str| ImageImportRequest { host_id: host.into(), path: path.into(), file_bytes: 0, tags: vec![], tag_ids: vec![] };
-        assert!(imports.start(req("nope", "relative.tar")).is_err());
-        assert!(imports.start(req("nope", &dir.path().to_string_lossy())).is_err());
-        assert!(imports.start(req("nope", &p.to_string_lossy())).is_err(), "unknown server");
-        assert!(imports.start(req("nope", &dir.path().join("missing.tar").to_string_lossy())).is_err());
+        let imports = core.image_imports.clone();
+        let host_id = crate::computer::ID;
+        let path = write_tmp(dir.path(), "a.tar", &docker_tar(&["a:1"]));
+        let path = path.to_str().unwrap();
+        assert!(imports.inspect(host_id, "relative.tar").await.is_err());
+        assert!(imports.inspect(host_id, dir.path().to_str().unwrap()).await.is_err());
+        assert!(imports.inspect("nope", path).await.is_err(), "unknown server");
+        let preview = imports.inspect(host_id, path).await.unwrap();
+        let err = imports.start(ImageImportRequest { host_id: host_id.into(), preview_id: preview.id }).unwrap_err();
+        assert!(err.to_string().contains("Check the destination"));
         assert!(imports.running.lock().is_empty());
     }
 
     #[tokio::test]
-    async fn a_file_that_is_not_an_image_fails_the_job_before_any_connection() {
+    async fn a_preview_is_bound_to_its_server_environment_and_host_key() {
+        use crate::model::{AuthKind, EnvLabel, Host, Identity};
+
         let dir = tempfile::tempdir().unwrap();
         let core = crate::Core::init(dir.path()).unwrap();
-        let imports = Arc::new(ImageImports::new(core.db.clone(), core.connections.clone(), core.sudo.clone(), core.sftp.clone(), core.events.clone()));
-        let p = write_tmp(dir.path(), "notes.tar", b"just some notes");
-        let mut rx = core.subscribe_events();
-        imports.start(ImageImportRequest { host_id: crate::computer::ID.into(), path: p.to_string_lossy().into_owned(), file_bytes: 15, tags: vec![], tag_ids: vec![] }).unwrap();
-        let last = loop {
-            if let CoreEvent::ImageImport { job } = rx.recv().await.unwrap() {
-                if job.state != "running" {
-                    break job;
-                }
-            }
-        };
-        assert_eq!(last.state, "failed");
-        assert_eq!(last.error.as_deref(), Some(NOT_DOCKER));
-        assert!(imports.running.lock().is_empty(), "the slot is free again");
+        let imports = &core.image_imports;
+        let mut identity = core.db.save_identity(Identity {
+            id: String::new(), name: "Fixture".into(), username: "deployer".into(),
+            auth: AuthKind::Password, key_path: None, has_password: false, has_key: false,
+            has_passphrase: false, has_sudo: false, updated_at: 0,
+        }).unwrap();
+        let mut host = core.db.save_host(Host {
+            id: String::new(), group_id: None, name: "fixture".into(), address: "test.invalid".into(),
+            port: 22, env_label: EnvLabel::Dev, tags: Vec::new(), identity_id: Some(identity.id.clone()), jump_host_id: None,
+            theme: None, start_view: Default::default(), start_folder: None, auto_reconnect: false,
+            keepalive_s: 30, log_session: false, refresh: Default::default(), sort: 0, created_at: 0, updated_at: 0,
+        }).unwrap();
+        let path = write_tmp(dir.path(), "a.tar", &docker_tar(&["a:1"]));
+        let preview = imports.inspect(&host.id, path.to_str().unwrap()).await.unwrap();
+        assert!(imports.preflight(crate::computer::ID, &preview.id).await.is_err());
+        core.db.trust_host_key(&host.id, "ssh-ed25519", "replacement-key").unwrap();
+        let error = imports.preflight(&host.id, &preview.id).await.unwrap_err();
+        assert!(error.to_string().contains("destination changed"));
+        let preview = imports.inspect(&host.id, path.to_str().unwrap()).await.unwrap();
+        identity.username = "different-user".into();
+        core.db.save_identity(identity).unwrap();
+        let error = imports.preflight(&host.id, &preview.id).await.unwrap_err();
+        assert!(error.to_string().contains("destination changed"));
+        let preview = imports.inspect(&host.id, path.to_str().unwrap()).await.unwrap();
+        host.env_label = EnvLabel::Prod;
+        core.db.save_host(host.clone()).unwrap();
+        let error = imports.preflight(&host.id, &preview.id).await.unwrap_err();
+        assert!(error.to_string().contains("destination changed"));
+        assert!(core.connections.all_info().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_not_an_image_fails_before_preflight() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        let path = write_tmp(dir.path(), "notes.tar", b"just some notes");
+        let result = core.image_imports.inspect(crate::computer::ID, path.to_str().unwrap()).await;
+        assert_eq!(result.unwrap_err().to_string(), NOT_DOCKER);
+        assert!(core.image_imports.previews.lock().is_empty());
+    }
+
+    #[test]
+    fn raw_fingerprint_includes_the_entire_gzip_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let tar = docker_tar(&["a:1"]);
+        let mut bytes = gz(&tar[..512]);
+        bytes.extend(gz(&tar[512..]));
+        let p = write_tmp(dir.path(), "a.tar.gz", &bytes);
+        let archive = inspect_and_hash(&p, None).unwrap();
+        assert_eq!(archive.info.tags, ["a:1"]);
+        assert_eq!(archive.info.file_bytes, bytes.len() as u64);
+        assert_eq!(archive.info.tar_bytes, tar.len() as u64);
+        assert_eq!(archive.hash, <[u8; 32]>::from(Sha256::digest(&bytes)));
+    }
+
+    #[test]
+    fn replacement_checks_keep_preapproved_and_proven_equal_tags_only() {
+        let expected = vec![
+            ImageTagIds { tag: "old:1".into(), ids: Vec::new() },
+            ImageTagIds { tag: "new:1".into(), ids: vec!["expected".into()] },
+            ImageTagIds { tag: "conflict:1".into(), ids: vec!["expected".into()] },
+        ];
+        let approved = image_tags(&expected, [
+            ("old:1".into(), "previous".into()),
+            ("conflict:1".into(), "previous".into()),
+        ]);
+        let current = image_tags(&expected, [
+            ("old:1".into(), "previous".into()),
+            ("docker.io/library/new:1".into(), "expected".into()),
+            ("conflict:1".into(), "different".into()),
+        ]);
+        assert_eq!(changed_replacements(&expected, &approved, &current), ["conflict:1"]);
+        assert_eq!(proven_present(&expected, &current), ["new:1"]);
     }
 
     #[tokio::test]
     async fn one_import_per_server_at_a_time_and_cancel_flags_the_job() {
         let dir = tempfile::tempdir().unwrap();
         let core = crate::Core::init(dir.path()).unwrap();
-        let imports = Arc::new(ImageImports::new(core.db.clone(), core.connections.clone(), core.sudo.clone(), core.sftp.clone(), core.events.clone()));
+        let imports = core.image_imports.clone();
         let flag = Arc::new(AtomicBool::new(false));
         imports.running.lock().insert("j1".into(), (flag.clone(), crate::computer::ID.into()));
-        let p = write_tmp(dir.path(), "a.tar", &docker_tar(&["a:1"]));
-        let err = imports.start(ImageImportRequest { host_id: crate::computer::ID.into(), path: p.to_string_lossy().into_owned(), file_bytes: 0, tags: vec![], tag_ids: vec![] }).unwrap_err();
+        let err = imports.start(ImageImportRequest {
+            host_id: crate::computer::ID.into(), preview_id: "unused".into(),
+        }).unwrap_err();
         assert!(err.to_string().contains("still running"));
         imports.cancel("j1");
         assert!(flag.load(Ordering::SeqCst));
@@ -1749,7 +2171,7 @@ mod tests {
 
     #[test]
     fn job_notes_accumulate() {
-        let mut j = ImageImportJob { id: "j".into(), host_id: "h".into(), path: "p".into(), state: "running".into(), phase: String::new(), bytes: 0, total: 0, loaded: vec![], error: None, note: None };
+        let mut j = ImageImportJob { id: "j".into(), host_id: "h".into(), path: "p".into(), state: "running".into(), phase: String::new(), bytes: 0, total: 0, loaded: vec![], expected: vec![], error: None, note: None };
         j.add_note("One.");
         j.add_note("Two.");
         assert_eq!(j.note.as_deref(), Some("One. Two."));
@@ -1993,25 +2415,27 @@ mod tests {
     async fn a_file_that_changed_after_confirmation_is_not_imported() {
         let dir = tempfile::tempdir().unwrap();
         let core = crate::Core::init(dir.path()).unwrap();
-        let imports = Arc::new(ImageImports::new(core.db.clone(), core.connections.clone(), core.sudo.clone(), core.sftp.clone(), core.events.clone()));
-        let tar = docker_tar(&["a:1"]);
-        let p = write_tmp(dir.path(), "a.tar", &tar);
-        let path = p.to_string_lossy().into_owned();
-        for (bytes, tags) in [(tar.len() as u64 + 1, vec!["a:1".to_string()]), (tar.len() as u64, vec!["other:1".to_string()])] {
-            let mut rx = core.subscribe_events();
-            imports.start(ImageImportRequest { host_id: crate::computer::ID.into(), path: path.clone(), file_bytes: bytes, tags, tag_ids: vec![] }).unwrap();
-            let last = loop {
-                if let CoreEvent::ImageImport { job } = rx.recv().await.unwrap() {
-                    if job.state != "running" {
-                        break job;
-                    }
+        let imports = core.image_imports.clone();
+        let host_id = crate::computer::ID;
+        let original = docker_tar(&["a:1"]);
+        let changed = docker_tar(&["b:1"]);
+        assert_eq!(original.len(), changed.len());
+        let p = write_tmp(dir.path(), "a.tar", &original);
+        let preview = imports.inspect(host_id, p.to_str().unwrap()).await.unwrap();
+        imports.previews.lock().get_mut(&preview.id).unwrap().approved_inventory = Some(TagInventory::new());
+        std::fs::write(p, changed).unwrap();
+        let mut rx = core.subscribe_events();
+        imports.start(ImageImportRequest { host_id: host_id.into(), preview_id: preview.id.clone() }).unwrap();
+        let last = loop {
+            if let CoreEvent::ImageImport { job } = rx.recv().await.unwrap() {
+                if job.state != "running" {
+                    break job;
                 }
-            };
-            assert_eq!(last.state, "failed");
-            assert_eq!(last.error.as_deref(), Some(CHANGED));
-        }
-        let info = inspect_archive(&p).unwrap();
-        assert!(check_unchanged(&info, &ImageImportRequest { host_id: "h".into(), path: path.clone(), file_bytes: tar.len() as u64, tags: vec!["a:1".into()], tag_ids: vec![] }).is_ok());
+            }
+        };
+        assert_eq!(last.state, "failed");
+        assert_eq!(last.error.as_deref(), Some(CHANGED));
+        assert!(!imports.previews.lock().contains_key(&preview.id), "the approval can run only once");
     }
 
     #[tokio::test]

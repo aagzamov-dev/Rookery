@@ -8,7 +8,7 @@ import { runSnippet } from "./run";
 const MAX = 10;
 
 /** Snippets for this server above its terminal. Click = run, Shift+click = type only. */
-export function SnippetBar({ hostId }: { hostId: string }) {
+export function SnippetBar({ hostId, disconnected = false }: { hostId: string; disconnected?: boolean }) {
   const list = useSnippets((s) => s.list);
   const host = useHosts((s) => s.hosts.find((h) => h.id === hostId));
   const groups = useHosts((s) => s.groups);
@@ -23,7 +23,8 @@ export function SnippetBar({ hostId }: { hostId: string }) {
       {shown.map((s) => (
         <button
           key={s.id}
-          title={`${s.command}\nClick: run · Shift+click: type only`}
+          title={disconnected ? "Reconnect to run snippets" : `${s.command}\nClick: run · Shift+click: type only`}
+          disabled={disconnected}
           onMouseDown={(e) => e.preventDefault()} // keep focus in the terminal
           onClick={(e) => void runSnippet(s, hostId, e.shiftKey ? "paste" : undefined)}
           className="flex h-[26px] items-center gap-2 rounded-md border border-line bg-panel px-2.5 whitespace-nowrap hover:border-accent-line"

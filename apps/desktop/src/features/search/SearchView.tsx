@@ -203,6 +203,7 @@ export function SearchView({ hostId, visible }: { hostId: string; visible: boole
   }, [result]);
 
   const openHit = async (h: SearchHit) => {
+    if (!visible) return;
     setError(null);
     try {
       const d = await openFileOrSudo(hostId, h.path);
@@ -218,6 +219,7 @@ export function SearchView({ hostId, visible }: { hostId: string; visible: boole
   };
 
   const showFolder = (path: string) => {
+    if (!visible) return;
     void useFiles.getState().open(hostId, path);
     useTabs.getState().setView(hostId, "files");
   };
@@ -344,7 +346,7 @@ export function SearchView({ hostId, visible }: { hostId: string; visible: boole
         {result && result.data.hits.length === 0 && !busy && <div className="p-4 font-sans text-muted">Nothing found.</div>}
         {result?.request.mode === "names"
           ? result.data.hits.map((h) => (
-              <button key={h.path} role="listitem" onClick={() => (result.request.folders ? showFolder(h.path) : void openHit(h))} title={h.path} className="flex h-7 w-full items-center gap-2 px-3 text-left hover:bg-panel2">
+              <button key={h.path} role="listitem" disabled={!visible} onClick={() => (result.request.folders ? showFolder(h.path) : void openHit(h))} title={h.path} className="flex h-7 w-full items-center gap-2 px-3 text-left hover:bg-panel2">
                 {result.request.folders ? <Folder size={13} className="flex-none text-accent" /> : <FileIcon size={13} className="flex-none text-muted" />}
                 <span className="truncate">{rel(h.path)}</span>
               </button>
@@ -360,13 +362,13 @@ export function SearchView({ hostId, visible }: { hostId: string; visible: boole
                     </span>
                     <span className="flex-none rounded bg-panel2 px-1.5 font-sans text-[11px] text-muted">{hits.length}</span>
                   </button>
-                  <button aria-label={`Show ${path} in Files`} title="Show in Files" onClick={() => showFolder(path.slice(0, path.lastIndexOf("/")) || "/")} className="invisible flex-none text-muted group-hover/g:visible hover:text-text">
+                  <button aria-label={`Show ${path} in Files`} disabled={!visible} title={visible ? "Show in Files" : "Reconnect to open this folder"} onClick={() => showFolder(path.slice(0, path.lastIndexOf("/")) || "/")} className="invisible flex-none text-muted group-hover/g:visible hover:text-text">
                     <FolderOpen size={13} />
                   </button>
                 </div>
                 {!collapsed[path] &&
                   hits.map((h) => (
-                    <button key={`${h.line}`} onClick={() => void openHit(h)} className="flex w-full items-baseline gap-3 py-0.5 pr-3 pl-9 text-left hover:bg-panel2">
+                    <button key={`${h.line}`} disabled={!visible} onClick={() => void openHit(h)} className="flex w-full items-baseline gap-3 py-0.5 pr-3 pl-9 text-left hover:bg-panel2">
                       <span className="w-10 flex-none text-right text-muted">{h.line}</span>
                       <span className="min-w-0 flex-1 truncate whitespace-pre">
                         {highlight(h.text ?? "", result!.request).map((part, i) =>

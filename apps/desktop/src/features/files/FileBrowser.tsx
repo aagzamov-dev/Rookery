@@ -51,6 +51,7 @@ interface Props {
   hostId: string;
   /** Only the visible browser loads data and accepts dropped files. */
   visible: boolean;
+  disconnected?: boolean;
   variant: "panel" | "full";
 }
 
@@ -67,7 +68,7 @@ const fmtMode = (m: number | null) => {
   return [6, 3, 0].map((sh) => ((p >> sh) & 4 ? "r" : "-") + ((p >> sh) & 2 ? "w" : "-") + ((p >> sh) & 1 ? "x" : "-")).join("");
 };
 
-export function FileBrowser({ hostId, visible, variant }: Props) {
+export function FileBrowser({ hostId, visible, disconnected = false, variant }: Props) {
   const local = hostId === COMPUTER_ID;
   const st = useFiles((s) => s.byHost[hostId]);
   const openDir = useFiles((s) => s.open);
@@ -83,6 +84,8 @@ export function FileBrowser({ hostId, visible, variant }: Props) {
   const [selection, setSelection] = useState<{ directory: string; paths: string[]; anchor: string } | null>(null);
   const selectOne = (directory: string, p: string) => setSelection({ directory, paths: [p], anchor: p });
   const menu = useContextMenu();
+  const closeMenu = menu.close;
+  useEffect(() => { if (disconnected) closeMenu(); }, [closeMenu, disconnected]);
   const ctx: FileCtx = { hostId, note: setNote };
 
   /** Copies the plain path (no `cd`, no quotes) so you can type `cd ` and paste. */
@@ -136,7 +139,7 @@ export function FileBrowser({ hostId, visible, variant }: Props) {
         else if (p.type === "drop") {
           setDropping(false);
           const dir = useFiles.getState().byHost[hostId]?.path;
-          if (dir && inside(p.position) && p.paths.length) void api.sftpUpload(hostId, p.paths, dir).catch((x) => setNote(asCoreError(x).message));
+          if (active.current && dir && inside(p.position) && p.paths.length) void api.sftpUpload(hostId, p.paths, dir).catch((x) => setNote(asCoreError(x).message));
         }
       })
       .then((u) => { if (disposed) u(); else off = u; });
@@ -162,12 +165,15 @@ export function FileBrowser({ hostId, visible, variant }: Props) {
       setSelection({ directory: path, paths: entries.slice(Math.min(a, b), Math.max(a, b) + 1).map((x) => x.path), anchor: cur.anchor });
     } else selectOne(path, e.path);
   };
-  const multiMenu = () => selectionMenu(ctx, picked, () => setSelection(null));
+  const multiMenu = () => disconnected
+    ? [{ kind: "label" as const, label: "Reconnect to change files" }]
+    : selectionMenu(ctx, picked, () => setSelection(null));
 
   const go = (p: string) => active.current && void openDir(hostId, p);
   const refresh = () => active.current && path && void openDir(hostId, path, true);
 
   const activate = async (e: FileEntry) => {
+    if (!active.current) return;
     if (e.kind === "dir") return go(e.path);
     if (e.kind === "link") {
       // Try as a folder first; fall back to editing.
@@ -220,7 +226,7 @@ export function FileBrowser({ hostId, visible, variant }: Props) {
     if (!path) return;
     const picked = await openDialog({ multiple: true, directory, title: directory ? `Upload folder to ${path}` : `Upload to ${path}` });
     const list = picked == null ? [] : Array.isArray(picked) ? picked : [picked];
-    if (list.length) await api.sftpUpload(hostId, list, path).catch((x) => setNote(asCoreError(x).message));
+    if (list.length && active.current) await api.sftpUpload(hostId, list, path).catch((x) => setNote(asCoreError(x).message));
   };
 
   /** New file / folder from the toolbar or the list background: select it once created. */
@@ -233,7 +239,10 @@ export function FileBrowser({ hostId, visible, variant }: Props) {
 
   /** ⋮ and right-click on a row. */
   const itemsFor = (e: FileEntry): MenuItem[] =>
-    entryMenu(ctx, e, {
+    disconnected ? [
+      { kind: "label", label: "Reconnect for server actions" },
+      { label: "Copy path", icon: <Copy size={13} />, onClick: () => void copyPath(e.path) },
+    ] : entryMenu(ctx, e, {
       top: [
         ...(e.kind !== "dir" ? [{ label: "Edit in Rookery", icon: <FileCode2 size={13} />, onClick: () => void editInRookery(e) }] : []),
         ...(e.kind === "file" ? [{ label: local ? "Open with default app" : "Edit locally…", icon: <FileEdit size={13} />, onClick: () => void editLocally(e) }] : []),
@@ -276,43 +285,43 @@ export function FileBrowser({ hostId, visible, variant }: Props) {
   const panel = variant === "panel";
 
   return (
-    <div ref={rootRef} aria-disabled={!visible} style={{ pointerEvents: visible ? undefined : "none" }} className={clsx("relative flex h-full min-h-0 flex-col", panel ? "bg-panel" : "bg-bg")}>
+    <div ref={rootRef} aria-disabled={!visible && !disconnected} style={{ pointerEvents: visible || disconnected ? undefined : "none" }} className={clsx("relative flex h-full min-h-0 flex-col", panel ? "bg-panel" : "bg-bg")}>
       {/* toolbar */}
       <div className="flex flex-wrap items-center gap-1 border-b border-line px-2 py-1.5">
         {panel && <span className="mr-1 px-1 text-[13px] font-semibold">Files</span>}
-        <Tool label="Up one folder" onClick={() => path && go(parentPath(path))} disabled={!path || path === "/"}>
+        <Tool label="Up one folder" onClick={() => path && go(parentPath(path))} disabled={disconnected || !path || path === "/"}>
           <ArrowUp size={14} />
         </Tool>
-        <Tool label="Home folder" onClick={() => st?.home && go(st.home)} disabled={!st?.home}>
+        <Tool label="Home folder" onClick={() => st?.home && go(st.home)} disabled={disconnected || !st?.home}>
           <Home size={14} />
         </Tool>
         <Tool
           label="Recent folders"
-          disabled={!recentFolders?.length}
+          disabled={disconnected || !recentFolders?.length}
           onClick={menu.below(() => (recentFolders ?? []).filter((p) => p !== path).slice(0, 15).map((p) => ({ label: p, icon: <Folder size={13} />, onClick: () => go(p) })))}
         >
           <Clock size={14} />
         </Tool>
-        <Tool label="Refresh" onClick={refresh} disabled={!path}>
+        <Tool label="Refresh" onClick={refresh} disabled={disconnected || !path}>
           <RefreshCw size={13} className={st?.loading ? "animate-spin" : ""} />
         </Tool>
-        <Tool label="New file" onClick={() => void create("file")} disabled={!path}>
+        <Tool label="New file" onClick={() => void create("file")} disabled={disconnected || !path}>
           <FilePlus size={14} />
         </Tool>
-        <Tool label="New folder" onClick={() => void create("folder")} disabled={!path}>
+        <Tool label="New folder" onClick={() => void create("folder")} disabled={disconnected || !path}>
           <FolderPlus size={14} />
         </Tool>
-        {!local && <Tool label="Upload files" onClick={() => void upload()} disabled={!path}>
+        {!local && <Tool label="Upload files" onClick={() => void upload()} disabled={disconnected || !path}>
           <Upload size={14} />
         </Tool>}
-        {!local && <Tool label="Upload a folder" onClick={() => void upload(true)} disabled={!path}>
+        {!local && <Tool label="Upload a folder" onClick={() => void upload(true)} disabled={disconnected || !path}>
           <FolderUp size={14} />
         </Tool>}
         <Tool label={showHidden ? "Hide hidden files" : "Show hidden files"} onClick={() => patch(hostId, { showHidden: !showHidden })}>
           {showHidden ? <EyeOff size={14} /> : <Eye size={14} />}
         </Tool>
         {!local && selected?.kind === "file" && (
-          <Tool label={`Download ${selected.name}`} onClick={() => void download(selected)}>
+          <Tool label={`Download ${selected.name}`} disabled={disconnected} onClick={() => void download(selected)}>
             <Download size={14} />
           </Tool>
         )}
@@ -342,7 +351,7 @@ export function FileBrowser({ hostId, visible, variant }: Props) {
         {crumbs.map((c, i) => (
           <span key={c.path} className="flex items-center">
             {i > 1 && <span className="px-0.5">/</span>}
-            <button onClick={() => go(c.path)} className={clsx("rounded px-1 hover:bg-panel2 hover:text-text", i === crumbs.length - 1 && "text-text")}>
+            <button onClick={() => go(c.path)} disabled={disconnected} className={clsx("rounded px-1 hover:bg-panel2 hover:text-text", i === crumbs.length - 1 && "text-text")}>
               {c.name}
             </button>
           </span>
@@ -364,7 +373,8 @@ export function FileBrowser({ hostId, visible, variant }: Props) {
         )}
       </div>
 
-      {!local && panel && st?.follow && st.terminalCwd === null && (
+      {disconnected && <p className="m-0 border-b border-line px-3 py-1.5 text-xs text-warn">Cached files · reconnect to refresh or make changes</p>}
+      {!local && !disconnected && panel && st?.follow && st.terminalCwd === null && (
         <div className="flex items-center gap-2 border-b border-line bg-[#22304A] px-3 py-1.5 text-[11px] text-muted">
           <span className="flex-1">Files can follow your cd once shell integration is on.</span>
           <button onClick={() => void enableFollow()} className="text-accent">
@@ -374,10 +384,10 @@ export function FileBrowser({ hostId, visible, variant }: Props) {
       )}
 
       {/* list */}
-      {st?.error ? (
+      {st?.error && (!disconnected || !listing) ? (
         <div className="p-4 text-xs text-[#FFA8A8]">{st.error}</div>
       ) : (
-        <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto p-1" role="grid" aria-label="Files" aria-rowcount={entries.length} onContextMenu={path ? menu.open(() => folderMenu(ctx, path, { more: [{ label: "Refresh", icon: <RefreshCw size={13} />, onClick: refresh }] })) : undefined}>
+        <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto p-1" role="grid" aria-label="Files" aria-rowcount={entries.length} onContextMenu={path && !disconnected ? menu.open(() => folderMenu(ctx, path, { more: [{ label: "Refresh", icon: <RefreshCw size={13} />, onClick: refresh }] })) : undefined}>
           {!panel && (
             <div className="grid grid-cols-[minmax(0,1fr)_90px_110px_100px_120px] gap-x-3 px-2.5 py-1.5 text-[11px] tracking-wider text-muted uppercase">
               <span>Name</span>
@@ -425,7 +435,7 @@ export function FileBrowser({ hostId, visible, variant }: Props) {
               )}
             >
               <span className="flex min-w-0 flex-1 items-center gap-2">
-                {e.kind === "dir" ? (
+                {disconnected ? null : e.kind === "dir" ? (
                   <Folder size={14} className="flex-none text-accent" fill="#34507E" />
                 ) : e.kind === "link" ? (
                   <Link2 size={14} className="flex-none text-[#7FDBCA]" />

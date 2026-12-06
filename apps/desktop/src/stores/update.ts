@@ -99,8 +99,7 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
 
   install: async () => {
     if (!pending) return;
-    // Restarting would cut an image import off in the middle (the uploaded file would stay on the server).
-    if (anyImageImportRunning(useImageImports.getState().jobs)) return;
+    if (anyImageImportRunning(useImageImports.getState().jobs) || hasActiveUpload(useFiles.getState().transfers)) return;
     set({ phase: "downloading", progress: { done: 0, total: null }, error: null });
     try {
       await pending.downloadAndInstall((ev) => {
@@ -133,10 +132,14 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
   clearJustUpdated: () => set({ justUpdated: null }),
 }));
 
+export function hasActiveUpload(transfers: ReturnType<typeof useFiles.getState>["transfers"]): boolean {
+  return Object.values(transfers).some((job) => job.upload && (job.state === "running" || job.state === "paused" || job.state === "verifying"));
+}
+
 /** Work that an update would close: terminals and running transfers. */
 export function openWork(): { terminals: number; transfers: number } {
   const t = useTabs.getState();
   const terminals = t.tabs.reduce((n, x) => n + (x.kind === "server" ? (t.views[x.hostId]?.terminals.length ?? 0) : x.kind === "local" ? 1 : 0), 0);
-  const transfers = Object.values(useFiles.getState().transfers).filter((x) => x.state === "running").length;
+  const transfers = Object.values(useFiles.getState().transfers).filter((x) => x.state === "running" || x.state === "paused" || x.state === "verifying").length;
   return { terminals, transfers };
 }

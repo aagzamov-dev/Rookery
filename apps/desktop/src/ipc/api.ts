@@ -30,9 +30,9 @@ import type { LocalShell } from "./bindings/LocalShell";
 import type { Process } from "./bindings/Process";
 import type { DockerImage } from "./bindings/DockerImage";
 import type { ImageExportRequest } from "./bindings/ImageExportRequest";
-import type { ImageArchiveInfo } from "./bindings/ImageArchiveInfo";
+import type { ImageImportPreflight } from "./bindings/ImageImportPreflight";
+import type { ImageImportPreview } from "./bindings/ImageImportPreview";
 import type { ImageImportRequest } from "./bindings/ImageImportRequest";
-import type { ImportSpaceReport } from "./bindings/ImportSpaceReport";
 import type { ImagePruneResult } from "./bindings/ImagePruneResult";
 import type { ImageRemoveResult } from "./bindings/ImageRemoveResult";
 import type { Service } from "./bindings/Service";
@@ -223,6 +223,7 @@ export const api = {
   sessionInfo: (hostId: string) => invoke<SessionInfo>("session_info", { hostId }),
   transferStatus: () => invoke<Transfer[]>("transfer_status"),
   sessionsAll: () => invoke<SessionInfo[]>("sessions_all"),
+  sessionNetworkRestored: (hostIds: string[]) => invoke<void>("session_network_restored", { hostIds }),
 
   // terminals
   termOpen: (req: TermOpen) => invoke<string>("term_open", { req }),
@@ -292,9 +293,9 @@ export const api = {
   dockerImagesExport: (req: ImageExportRequest) => invoke<string>("docker_images_export", { req }),
   dockerImagesExportCancel: (jobId: string) => invoke<void>("docker_images_export_cancel", { jobId }),
   /** Read an image file on this computer (nothing is sent anywhere): names, size, size unpacked. Fails for files that are not `docker save` archives. */
-  dockerImageArchiveInspect: (path: string) => invoke<ImageArchiveInfo>("docker_image_archive_inspect", { path }),
-  /** Free space on the server for an import; `problem` set = it must not start. Nothing to check for this computer. */
-  dockerImageImportCheck: (hostId: string, archiveBytes: number, tarBytes: number) => invoke<ImportSpaceReport>("docker_image_import_check", { hostId, archiveBytes, tarBytes }),
+  dockerImageArchiveInspect: (hostId: string, path: string) => invoke<ImageImportPreview>("docker_image_archive_inspect", { hostId, path }),
+  /** Check space and get the image inventory that the confirmation will approve. */
+  dockerImageImportCheck: (hostId: string, previewId: string) => invoke<ImageImportPreflight>("docker_image_import_check", { hostId, previewId }),
   /** Upload (servers) and `docker load -i`; progress comes as `image_import` events. `confirmed` = the user accepted the import dialog (always required). Returns the job id. */
   dockerImagesImport: (req: ImageImportRequest, confirmed: boolean) => invoke<string>("docker_images_import", { req, confirmed }),
   dockerImagesImportCancel: (jobId: string) => invoke<void>("docker_images_import_cancel", { jobId }),

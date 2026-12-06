@@ -740,6 +740,8 @@ pub struct FileEntry {
 #[serde(rename_all = "snake_case")]
 pub enum TransferState {
     Running,
+    Paused,
+    Verifying,
     Done,
     Failed,
     Cancelled,
