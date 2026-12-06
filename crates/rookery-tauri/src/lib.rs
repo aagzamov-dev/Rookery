@@ -21,6 +21,12 @@ pub struct AppState {
 }
 
 pub fn run() {
+    let context = tauri::generate_context!();
+    // GTK uses the program name as the Wayland app ID. Tauri names the Linux
+    // desktop entry after the product, which can differ from the executable.
+    #[cfg(target_os = "linux")]
+    glib::set_prgname(Some(context.package_info().name.as_str()));
+
     let quitting = Arc::new(AtomicBool::new(false));
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -232,7 +238,7 @@ pub fn run() {
             commands::sql_history,
             commands::sql_history_clear,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building Rookery")
         .run(move |app, event| {
             // Give active uploads a bounded opportunity to remove their staging files before exit.

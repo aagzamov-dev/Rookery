@@ -4578,6 +4578,7 @@ dependencies = [
 name = "rookery-tauri"
 version = "1.3.0"
 dependencies = [
+ "glib",
  "mac-usernotifications",
  "parking_lot",
  "rookery-core",

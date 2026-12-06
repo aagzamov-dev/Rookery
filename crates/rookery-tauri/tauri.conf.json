@@ -38,6 +38,11 @@
     "shortDescription": "Local-first SSH, SFTP, Docker and server dashboard",
     "longDescription": "Rookery is a local-first server manager: terminal, SFTP, Docker and monitoring. Everything stays on this computer.",
     "copyright": "© 2026 Rookery",
+    "linux": {
+      "deb": {
+        "desktopTemplate": "linux/Rookery.desktop.hbs"
+      }
+    },
     "windows": {
       "nsis": {
         "installMode": "currentUser",
