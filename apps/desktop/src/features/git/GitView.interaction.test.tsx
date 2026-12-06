@@ -9,8 +9,8 @@ import type { GitFile } from "../../ipc/bindings/GitFile";
 import type { GitStatus } from "../../ipc/bindings/GitStatus";
 import type { EditorFile } from "../../ipc/bindings/EditorFile";
 
-const ipc = vi.hoisted(() => ({ status: vi.fn(), diff: vi.fn(), action: vi.fn(), open: vi.fn(), save: vi.fn(), settings: vi.fn(), discover: vi.fn() }));
-vi.mock("../../ipc/api", () => ({ api: { gitStatus: ipc.status, gitDiff: ipc.diff, gitAction: ipc.action, editorOpen: ipc.open, editorSave: ipc.save, settingGet: ipc.settings, settingSet: async () => {}, gitDiscover: ipc.discover }, asCoreError: (cause: unknown) => ({ message: cause instanceof Error ? cause.message : String(cause) }) }));
+const ipc = vi.hoisted(() => ({ status: vi.fn(), diff: vi.fn(), action: vi.fn(), open: vi.fn(), save: vi.fn(), settings: vi.fn(), discover: vi.fn(), copy: vi.fn() }));
+vi.mock("../../ipc/api", () => ({ api: { gitStatus: ipc.status, gitDiff: ipc.diff, gitAction: ipc.action, editorOpen: ipc.open, editorSave: ipc.save, settingGet: ipc.settings, settingSet: async () => {}, gitDiscover: ipc.discover, clipboardWrite: ipc.copy }, asCoreError: (cause: unknown) => ({ message: cause instanceof Error ? cause.message : String(cause) }) }));
 vi.mock("../editor/languages", () => ({ supportFor: async () => [] }));
 import { GitView } from "./GitView";
 import { DialogHost } from "../../ui/DialogHost";
@@ -22,7 +22,7 @@ import { forgetHost, noteChange, replaceText, textOf } from "../editor/actions";
 
 const host: Host = { id: "host", name: "Test server", address: "127.0.0.1", port: 22, env_label: "dev", group_id: null, tags: [], identity_id: null, jump_host_id: null, theme: null, start_view: "terminal", start_folder: "/repo", auto_reconnect: false, keepalive_s: 30, log_session: false, refresh: { mode: "inherit", interval_s: null, collect: null, desktop: null, mobile: null, wifi_only: null }, sort: 0, created_at: 0, updated_at: 0 };
 const file = (path: string, index = ".", worktree = "M", original: string | null = null): GitFile => ({ path, index, worktree, original_path: original, conflicted: false });
-const snapshot = (files: GitFile[]): GitStatus => ({ root: "/repo", branch: "main", upstream: "origin/main", ahead: 0, behind: 0, operation: null, files, branches: ["main"], remotes: ["origin"], stashes: [] });
+const snapshot = (files: GitFile[]): GitStatus => ({ root: "/repo", branch: "main", head: null, upstream: "origin/main", ahead: 0, behind: 0, operation: null, files, branches: ["main"], remotes: ["origin"], stashes: [] });
 let container: HTMLDivElement;
 let root: Root;
 let current: GitStatus;
@@ -147,7 +147,7 @@ it("does not loop on failed refreshes and consumes a newer in-flight invalidatio
   await click("Show flat list");
   await flush();
   expect(ipc.status).toHaveBeenCalledTimes(3);
-  expect(container.textContent).toContain("Stale · cached");
+  expect(container.textContent).toContain("Cached");
 });
 
 it("keeps dirty drafts, cursor and undo across hide/show, Editor roundtrip and diff resizing", async () => {
@@ -234,4 +234,19 @@ it("folder discard of many files needs the folder name typed", async () => {
   await click("Discard folder lib");
   expect(button("Discard 12 changes in lib", document.body).disabled).toBe(true);
   expect(ipc.action).not.toHaveBeenCalled();
+});
+
+it("shows the server commit separately from the cached check time and copies the full SHA", async () => {
+  ipc.copy.mockResolvedValue(undefined);
+  const oid = "a".repeat(40);
+  const head = { oid, tree: "b".repeat(40), subject: "Deploy Compose configuration", committed_at: 1_762_000_000 };
+  const cached = useGit.getState().cache[gitKey("host", "/repo")];
+  useGit.setState({ cache: { [gitKey("host", "/repo")]: { ...cached, error: "Disconnected", status: { ...current, head } } } });
+  await render(false);
+  expect(container.textContent).toContain("Deploy Compose configuration");
+  expect(container.textContent).toContain("Last checked");
+  expect(container.textContent).toContain("Cached");
+  expect(container.querySelectorAll("time")).toHaveLength(2);
+  await click("Copy full commit SHA");
+  expect(ipc.copy).toHaveBeenCalledExactlyOnceWith(oid);
 });

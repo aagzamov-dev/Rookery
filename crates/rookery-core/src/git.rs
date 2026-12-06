@@ -10,6 +10,11 @@ use crate::ssh::{ConnectionManager, SshHandle};
 use crate::terminal::shell_quote;
 use crate::{Error, Result};
 
+pub mod patch;
+pub mod review;
+#[cfg(test)]
+mod review_integration;
+
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 const ENV: &str = "export LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat GIT_OPTIONAL_LOCKS=0 GIT_ASKPASS=/bin/false SSH_ASKPASS=/bin/false SSH_ASKPASS_REQUIRE=force;";
 
@@ -30,11 +35,22 @@ pub struct GitStash {
     pub subject: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../apps/desktop/src/ipc/bindings/")]
+pub struct GitHead {
+    pub oid: String,
+    pub tree: String,
+    pub subject: String,
+    #[ts(type = "number")]
+    pub committed_at: i64,
+}
+
 #[derive(Debug, Default, Clone, Serialize, TS)]
 #[ts(export, export_to = "../../../apps/desktop/src/ipc/bindings/")]
 pub struct GitStatus {
     pub root: String,
     pub branch: String,
+    pub head: Option<GitHead>,
     pub upstream: Option<String>,
     pub ahead: u32,
     pub behind: u32,
@@ -77,6 +93,28 @@ pub enum GitAction {
     AbortMerge,
     AbortRebase,
     ContinueRebase,
+}
+
+/// Serialize app writes on a host so aliases of the same repository share the guard.
+pub async fn host_write_lock(host_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, OnceLock, Weak};
+    use tokio::sync::Mutex;
+
+    type HostLocks = parking_lot::Mutex<HashMap<String, Weak<Mutex<()>>>>;
+    static HOST_LOCKS: OnceLock<HostLocks> = OnceLock::new();
+    let host_lock = {
+        let mut locks = HOST_LOCKS.get_or_init(HostLocks::default).lock();
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(host_id).and_then(Weak::upgrade) {
+            lock
+        } else {
+            let lock = Arc::new(Mutex::new(()));
+            locks.insert(host_id.to_owned(), Arc::downgrade(&lock));
+            lock
+        }
+    };
+    host_lock.lock_owned().await
 }
 
 pub fn require_confirmation(db: &Db, host_id: &str, confirmed: bool) -> Result<()> {
@@ -206,6 +244,10 @@ async fn run(handle: &SshHandle, command: &str, seconds: u64) -> Result<String> 
 
 const STATUS: &str = r#"printf '# rook.root %s\0' "$root";
 git status --porcelain=v2 -z --branch --untracked-files=all &&
+{ if oid=$(git rev-parse --verify --quiet HEAD); then
+    printf '# rook.head\0'
+    git show --no-patch --format='%H%x00%T%x00%ct%x00%s%x00' "$oid" --
+  fi; } &&
 git for-each-ref --format='# rook.branch %(refname:short)%00' refs/heads &&
 git remote | while IFS= read -r remote; do printf '# rook.remote %s\0' "$remote"; done &&
 git stash list --format='# rook.stash %gd%x09%s%x00' &&
@@ -220,9 +262,14 @@ pub async fn status(conns: &ConnectionManager, host_id: &str, folder: &str) -> R
     parse_status(&run(&handle, &command, 30).await?)
 }
 
+fn is_oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn parse_status(output: &str) -> Result<GitStatus> {
     let mut result = GitStatus::default();
     let mut records = output.split('\0');
+    let mut status_oid = None;
     while let Some(record) = records.next() {
         let record = if record.starts_with('\n') {
             record.trim_start_matches('\n')
@@ -231,6 +278,18 @@ fn parse_status(output: &str) -> Result<GitStatus> {
         };
         if let Some(root) = record.strip_prefix("# rook.root ") {
             result.root = root.into();
+        } else if let Some(oid) = record.strip_prefix("# branch.oid ") {
+            status_oid = Some(oid);
+        } else if record == "# rook.head" {
+            let invalid = || Error::Other("Git returned an invalid HEAD summary.".into());
+            let oid = records.next().ok_or_else(invalid)?;
+            let tree = records.next().ok_or_else(invalid)?;
+            let committed_at = records.next().ok_or_else(invalid)?.parse().map_err(|_| invalid())?;
+            let subject = records.next().ok_or_else(invalid)?;
+            if !is_oid(oid) || !is_oid(tree) || oid.len() != tree.len() {
+                return Err(invalid());
+            }
+            result.head = Some(GitHead { oid: oid.into(), tree: tree.into(), subject: subject.into(), committed_at });
         } else if let Some(branch) = record.strip_prefix("# branch.head ") {
             result.branch = branch.into();
         } else if let Some(upstream) = record.strip_prefix("# branch.upstream ") {
@@ -312,6 +371,11 @@ fn parse_status(output: &str) -> Result<GitStatus> {
         return Err(Error::Other(
             "This folder is not a Git working tree.".into(),
         ));
+    }
+    if let Some(head) = &result.head {
+        if status_oid.is_some_and(|oid| oid != head.oid) {
+            return Err(Error::Other("The checked-out commit changed during refresh. Reload Git status.".into()));
+        }
     }
     Ok(result)
 }
@@ -1134,6 +1198,27 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn status_shows_head_tree_and_committer_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap();
+        local(dir.path(), "git init -q -b main");
+        assert!(native::status(folder).await.unwrap().head.is_none());
+        local(dir.path(), "git config user.name Test && git config user.email test@example.com && git commit -qm initial --allow-empty");
+        let status = native::status(folder).await.unwrap();
+        let head = status.head.unwrap();
+        assert_eq!(head.subject, "initial");
+        assert_eq!(head.oid, local(dir.path(), "git rev-parse HEAD").trim());
+        assert_eq!(head.tree, local(dir.path(), "git rev-parse 'HEAD^{tree}'").trim());
+        assert!(head.committed_at > 0);
+        let remote = parse_status(&local(dir.path(), &folder_command(folder, STATUS).unwrap())).unwrap();
+        assert_eq!(remote.head, Some(head));
+        local(dir.path(), "git checkout -q --detach");
+        let detached = native::status(folder).await.unwrap();
+        assert_eq!(detached.branch, "(detached)");
+        assert!(detached.head.is_some());
+    }
+
     #[test]
     fn discovery_caps_repositories_and_directory_probes() {
         let dir = tempfile::tempdir().unwrap();
@@ -1199,6 +1284,11 @@ mod native {
             )
             .await?,
         );
+        let oid = raw.split('\0').find_map(|record| record.strip_prefix("# branch.oid ").filter(|oid| is_oid(oid))).map(str::to_owned);
+        if let Some(oid) = oid {
+            raw.push_str("# rook.head\0");
+            raw.push_str(&git(&root, &["show", "--no-patch", "--format=%H%x00%T%x00%ct%x00%s%x00", &oid, "--"]).await?);
+        }
         for (command, prefix) in [
             (
                 vec!["for-each-ref", "--format=%(refname:short)", "refs/heads"],

@@ -142,7 +142,7 @@ export function ServerTab({ hostId, active, onEditHost }: Props) {
         )}
         {everConnected && mounted("git") && (
           <Keep show={show("git")}>
-            <Suspense fallback={<div role="status" className="p-4 text-muted">Loading Git…</div>}><GitView hostId={hostId} visible={visible("git")} /></Suspense>
+            <Suspense fallback={<div role="status" className="p-4 text-muted">Loading Git…</div>}><GitView hostId={hostId} visible={visible("git")} shown={show("git") && unlocked && !deferred && (!local || enabled)} disconnected={disconnected} /></Suspense>
           </Keep>
         )}
         {everConnected && mounted("docker") && (

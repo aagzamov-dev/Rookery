@@ -65,12 +65,14 @@ jobs:
       - run: cargo test -p rookery-core real_cell_edits -- --ignored
       - run: docker build -t rookery-ssh-test -f scripts/fixtures/ssh.Dockerfile scripts/fixtures
       - run: docker run -d --name rookery-ssh-test --network host rookery-ssh-test sh -c "ssh-keygen -A && exec /usr/sbin/sshd -D -e -o AllowTcpForwarding=yes -o PermitRootLogin=yes -o ListenAddress=127.0.0.1 -p 2222"
-      - name: SSH forwarding and staged SFTP uploads
+      - name: SSH forwarding, staged uploads, and offline Git review
         env:
           ROOKERY_TEST_SSH: root:rookery_test@127.0.0.1:2222
           ROOKERY_TEST_SSH_DB: postgres://rookery_test:rookery_test@127.0.0.1:5432/rookery_test
+          ROOKERY_TEST_GIT_APPLY_PROBE: "1"
         run: |
           for i in $(seq 1 30); do docker exec rookery-ssh-test sh -c 'test -s /var/run/sshd.pid' && break; sleep 1; done
           cargo test -p rookery-core through_a_server_end_to_end -- --ignored
+          cargo test -p rookery-core offline_git_review_over_ssh -- --ignored
       - if: always()
         run: docker rm -f rookery-ssh-test || true

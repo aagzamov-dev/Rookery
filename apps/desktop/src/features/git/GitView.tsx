@@ -1,7 +1,8 @@
 import { COMPUTER_ID } from "../local/target";
 import { useEffect, useRef, useState } from "react";
-import { ChevronRight, GitBranch, List, ListTree, Loader2, Plus, RefreshCw } from "lucide-react";
+import { ChevronRight, Copy, GitBranch, List, ListTree, Loader2, Plus, RefreshCw } from "lucide-react";
 import { api, asCoreError } from "../../ipc/api";
+import { copyText } from "../../ipc/clipboard";
 import type { GitAction } from "../../ipc/bindings/GitAction";
 import type { GitDiff } from "../../ipc/bindings/GitDiff";
 import type { GitFile } from "../../ipc/bindings/GitFile";
@@ -16,6 +17,7 @@ import { noteChange, openFile, openInEditor, replaceText, saveRaw, stateOf, text
 import { langOf } from "../editor/lang";
 import { AddRepositoryDialog } from "./AddRepositoryDialog";
 import { ChangeSection } from "./ChangeSection";
+import { GitPatchActions } from "./GitPatchActions";
 import { useGitHistory } from "./history";
 import { changeView, discardPlan, discardPreview, type ChangeView } from "./tree";
 
@@ -26,7 +28,7 @@ const changedFile = (file: GitFile) => !file.conflicted && file.worktree !== "."
 const filePaths = (files: GitFile[], unstage = false) => [...new Set(files.flatMap((file) => unstage && file.original_path ? [file.path, file.original_path] : [file.path]))];
 export const normalizeGitText = (text: string) => text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
 
-export function GitView({ hostId, visible }: { hostId: string; visible: boolean }) {
+export function GitView({ hostId, visible, shown = visible, disconnected = false }: { hostId: string; visible: boolean; shown?: boolean; disconnected?: boolean }) {
   const host = useHosts((s) => s.hosts.find((item) => item.id === hostId));
   const config = useGit((s) => s.byHost[hostId]);
   const folder = config?.selected ?? null;
@@ -267,6 +269,8 @@ export function GitView({ hostId, visible }: { hostId: string; visible: boolean 
   };
 
   const disabled = !visible || busy || !!cached?.loading;
+  const stale = disconnected || !!cached?.error || (cached?.revision ?? 0) !== (cached?.loadedRevision ?? 0);
+  const commit = status?.head;
   const staged = status?.files.filter(stagedFile) ?? [];
   const changed = status?.files.filter(changedFile) ?? [];
   const conflicts = status?.files.filter((file) => file.conflicted) ?? [];
@@ -288,7 +292,10 @@ export function GitView({ hostId, visible }: { hostId: string; visible: boolean 
           {!folder && <option value="">{initializing ? "Finding repositories…" : "Select a repository"}</option>}{config?.folders.map((path) => <option key={path} value={path}>{path}</option>)}
         </Select>
         <IconButton label="Add repository" className="h-9 w-9 shrink-0 border border-line bg-panel2 text-text" disabled={!visible || busy || initializing} onClick={() => setAdding(true)}><Plus size={22} strokeWidth={2.3} className="shrink-0" /></IconButton>
-        <span className="ml-auto text-xs text-muted">{cached?.loading ? "Updating…" : cached?.at ? `${cached.error || (cached.revision ?? 0) !== (cached.loadedRevision ?? 0) ? "Stale · cached" : "Cached"} ${new Date(cached.at).toLocaleTimeString()}` : "Not loaded"}</span>
+        <span className="ml-auto text-xs text-muted">
+          {stale && status && <span className="mr-2 text-warn">Cached</span>}
+          {cached?.at ? <>Last checked <time dateTime={new Date(cached.at).toISOString()}>{new Date(cached.at).toLocaleString()}</time></> : cached?.loading ? "Checking repository…" : "Not checked yet"}
+        </span>
         <Button disabled={disabled || !folder} onClick={() => void refresh()}>{cached?.loading ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />} Reload</Button>
       </div>
       {(configError || cached?.error || notice) && <div role="status" className="max-h-36 shrink-0 overflow-auto whitespace-pre-wrap break-words border-b border-line px-3 py-2 text-xs text-warn">{[configError, cached?.error, notice].filter(Boolean).join("\n")}{configError && !config && <Button onClick={() => void loadFolders()}>Retry</Button>}</div>}
@@ -297,6 +304,17 @@ export function GitView({ hostId, visible }: { hostId: string; visible: boolean 
           <GitBranch size={14} className="text-accent" /><Select aria-label="Switch branch" className="max-w-56" value={status.branch} disabled={disabled || !!status.operation} onChange={(event) => void mutate({ kind: "switch", branch: event.target.value }, `Switch to ${event.target.value}`)}><option value={status.branch}>{status.branch}</option>{status.branches.filter((branch) => branch !== status.branch).map((branch) => <option key={branch} value={branch}>{branch}</option>)}</Select>
           <Button disabled={disabled || !!status.operation} onClick={() => void createBranch()}>New branch</Button><span className="mr-auto text-xs text-muted">{status.upstream ?? "No upstream"} · ↑{status.ahead} ↓{status.behind}</span><Button disabled={disabled} onClick={() => void mutate({ kind: "fetch" }, "Fetch")}>Fetch</Button><Button disabled={disabled || !!status.operation} title="Fast-forward only" onClick={() => void mutate({ kind: "pull" }, "Pull (fast-forward only)")}>Pull</Button><Button disabled={disabled || status.branch === "(detached)"} onClick={() => void push()}>{status.upstream ? "Push" : "Publish branch"}</Button>
         </div>
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-line px-3 py-2 text-xs">
+          <span className="text-muted">Current commit</span>
+          {status.branch === "(detached)" && <span className="text-warn">Detached HEAD</span>}
+          {commit ? <>
+            <code title={commit.oid}>{commit.oid.slice(0, 12)}</code>
+            <IconButton label="Copy full commit SHA" className="h-6 w-6" onClick={() => void copyText(commit.oid).then(() => setNotice("Commit SHA copied.")).catch((cause: unknown) => setNotice(asCoreError(cause).message))}><Copy size={13} /></IconButton>
+            <time className="text-muted" dateTime={new Date(commit.committed_at * 1000).toISOString()}>{new Date(commit.committed_at * 1000).toLocaleString()}</time>
+            <span className="min-w-0 flex-1 break-words">{commit.subject}</span>
+          </> : <span>No commits yet</span>}
+        </div>
+        <GitPatchActions key={status.root} hostId={hostId} host={host?.name ?? hostId} status={status} shown={shown} disabled={disabled} disconnected={disconnected} onNotice={setNotice} />
         {status.operation && <div className="flex items-center gap-2 border-b border-line bg-prod-bg px-3 py-2 text-xs text-prod-fg"><span className="flex-1">{status.operation === "merge" ? "Merge" : "Rebase"} in progress. Resolve and save files in Editor, then stage them.</span>{status.operation === "rebase" && <Button disabled={disabled || conflicts.length > 0} onClick={() => void mutate({ kind: "continue_rebase" }, "Continue rebase")}>Continue rebase</Button>}<Button disabled={disabled} onClick={() => void mutate({ kind: status.operation === "merge" ? "abort_merge" : "abort_rebase" }, `Abort ${status.operation}`, true)}>Abort {status.operation}</Button></div>}
         <div className="flex min-h-0 flex-1">
           <ResizablePanel id="git-changes" label="Resize Git changes panel" initialWidth={300} minWidth={180} maxWidth={520} maxViewportRatio={0.5} minRemainingWidth={240}>

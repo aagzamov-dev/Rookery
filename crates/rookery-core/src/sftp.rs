@@ -332,6 +332,10 @@ impl Sftp {
             jobs.insert(job.to_string(), cancel.clone());
         }
         let _job = ArchiveJob(&self.archives, job.to_string());
+        let _guard = tokio::select! {
+            _ = cancel.notified() => return Err(Error::Other("Cancelled; nothing was created.".into())),
+            guard = crate::git::host_write_lock(host_id) => guard,
+        };
         let lease = self.conns.acquire(host_id).await?;
         let h = lease.handle().await?;
         let command = format!(
@@ -483,6 +487,7 @@ impl Sftp {
             let res: Result<()> = async {
                 let c = me.conn(&host).await?;
                 for d in &dirs {
+                    let _guard = crate::git::host_write_lock(&host).await;
                     let p = if d.is_empty() { root.clone() } else { format!("{root}/{d}") };
                     if c.s.metadata(&p).await.is_err() {
                         c.s.create_dir(&p).await.map_err(sftp_err)?;
@@ -509,6 +514,7 @@ impl Sftp {
                         }
                     }
                     dst.shutdown().await?;
+                    let _guard = crate::git::host_write_lock(&host).await;
                     finish_upload(&c, &staging, &remote, &original).await?;
                     recovery = None;
                 }
@@ -645,6 +651,7 @@ impl Sftp {
         let mut f = create_staging(&c, &staging).await?;
         f.write_all(bytes).await?;
         f.shutdown().await?;
+        let _guard = crate::git::host_write_lock(host_id).await;
         finish_upload(&c, &staging, remote, &original).await?;
         Ok(())
     }

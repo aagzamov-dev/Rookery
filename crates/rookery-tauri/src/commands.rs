@@ -1,3 +1,8 @@
+use rookery_core::git::{
+    patch::{self, PatchBase, PatchRange, PatchSource},
+    review::{GitReview, GitReviewFile, GitReviewInput},
+    GitDiff,
+};
 use rookery_core::model::*;
 use rookery_core::sql::detect::{EnvSource, LocalDb, SqlPrefill};
 use rookery_core::sql::{SchemaTree, SqlOpened, SqlRunOpts, SqlTarget, SqlTestResult, TxAction};
@@ -51,8 +56,60 @@ pub async fn git_diff(s: State<'_, AppState>, host_id: String, folder: String, f
 
 #[tauri::command]
 pub async fn git_action(s: State<'_, AppState>, host_id: String, folder: String, action: rookery_core::git::GitAction, confirmed: bool) -> Result<String> {
+    let _guard = s.core.git_reviews.lock_repository(&host_id).await?;
     require_remote_change(&s, &host_id, confirmed)?;
     rookery_core::git::mutate(&s.core.db, &s.core.connections, &host_id, &folder, &action, confirmed).await
+}
+
+#[tauri::command]
+pub async fn git_patch_source(s: State<'_, AppState>, folder: String) -> Result<PatchSource> {
+    require_remote_change(&s, rookery_core::computer::ID, false)?;
+    patch::source(&folder).await
+}
+
+#[tauri::command]
+pub async fn git_patch_range(s: State<'_, AppState>, folder: String, source_tip: String, base: PatchBase) -> Result<PatchRange> {
+    require_remote_change(&s, rookery_core::computer::ID, false)?;
+    patch::preview(&folder, &source_tip, &base).await
+}
+
+#[tauri::command]
+pub async fn git_patch_export(s: State<'_, AppState>, folder: String, source_tip: String, base: PatchBase, output: String) -> Result<PatchRange> {
+    require_remote_change(&s, rookery_core::computer::ID, false)?;
+    patch::export(&folder, &source_tip, &base, &output).await
+}
+
+#[tauri::command]
+pub fn git_review_start(s: State<'_, AppState>, host_id: String, folder: String, input: GitReviewInput) -> Result<String> {
+    s.core.git_reviews.start(host_id, folder, input)
+}
+
+#[tauri::command]
+pub fn git_review_status(s: State<'_, AppState>, id: String) -> Result<GitReview> {
+    if !s.core.vault.lock().is_unlocked() { return Err(Error::VaultLocked); }
+    s.core.git_reviews.status(&id)
+}
+
+#[tauri::command]
+pub async fn git_review_files(s: State<'_, AppState>, id: String, commit: Option<usize>) -> Result<Vec<GitReviewFile>> {
+    if !s.core.vault.lock().is_unlocked() { return Err(Error::VaultLocked); }
+    s.core.git_reviews.files(&id, commit).await
+}
+
+#[tauri::command]
+pub async fn git_review_diff(s: State<'_, AppState>, id: String, commit: Option<usize>, file: usize) -> Result<GitDiff> {
+    if !s.core.vault.lock().is_unlocked() { return Err(Error::VaultLocked); }
+    s.core.git_reviews.diff(&id, commit, file).await
+}
+
+#[tauri::command]
+pub fn git_review_apply(s: State<'_, AppState>, id: String, confirmation: Option<String>) -> Result<()> {
+    s.core.git_reviews.apply(&id, confirmation)
+}
+
+#[tauri::command]
+pub fn git_review_cancel(s: State<'_, AppState>, id: String) -> Result<()> {
+    s.core.git_reviews.cancel(&id)
 }
 
 #[tauri::command]
@@ -317,6 +374,7 @@ pub async fn sftp_list(s: State<'_, AppState>, host_id: String, path: String) ->
 
 #[tauri::command]
 pub async fn sftp_mkdir(s: State<'_, AppState>, host_id: String, path: String, confirmed: bool) -> Result<()> {
+    let _guard = rookery_core::git::host_write_lock(&host_id).await;
     require_remote_change(&s, &host_id, confirmed)?;
     if host_id == rookery_core::computer::ID { return blocking(move || rookery_core::computer::mkdir(&path)).await; }
     s.core.sftp.mkdir(&host_id, &path).await
@@ -324,6 +382,7 @@ pub async fn sftp_mkdir(s: State<'_, AppState>, host_id: String, path: String, c
 
 #[tauri::command]
 pub async fn sftp_rename(s: State<'_, AppState>, host_id: String, from: String, to: String, confirmed: bool) -> Result<()> {
+    let _guard = rookery_core::git::host_write_lock(&host_id).await;
     require_remote_change(&s, &host_id, confirmed)?;
     if host_id == rookery_core::computer::ID { return blocking(move || rookery_core::computer::rename(&from, &to)).await; }
     s.core.sftp.rename(&host_id, &from, &to).await
@@ -331,6 +390,7 @@ pub async fn sftp_rename(s: State<'_, AppState>, host_id: String, from: String, 
 
 #[tauri::command]
 pub async fn sftp_create_file(s: State<'_, AppState>, host_id: String, path: String, confirmed: bool) -> Result<()> {
+    let _guard = rookery_core::git::host_write_lock(&host_id).await;
     require_remote_change(&s, &host_id, confirmed)?;
     if host_id == rookery_core::computer::ID {
         if let Some(name) = std::path::Path::new(&path).file_name().and_then(|n| n.to_str()) { rookery_core::sftp::check_new_name(name)?; }
@@ -341,6 +401,7 @@ pub async fn sftp_create_file(s: State<'_, AppState>, host_id: String, path: Str
 
 #[tauri::command]
 pub async fn sftp_duplicate(s: State<'_, AppState>, host_id: String, from: String, to: String, confirmed: bool) -> Result<()> {
+    let _guard = rookery_core::git::host_write_lock(&host_id).await;
     require_remote_change(&s, &host_id, confirmed)?;
     if host_id == rookery_core::computer::ID {
         if let Some(name) = std::path::Path::new(&to).file_name().and_then(|n| n.to_str()) { rookery_core::sftp::check_new_name(name)?; }
@@ -351,6 +412,7 @@ pub async fn sftp_duplicate(s: State<'_, AppState>, host_id: String, from: Strin
 
 #[tauri::command]
 pub async fn sftp_chmod(s: State<'_, AppState>, host_id: String, path: String, mode: u32, confirmed: bool) -> Result<()> {
+    let _guard = rookery_core::git::host_write_lock(&host_id).await;
     require_remote_change(&s, &host_id, confirmed)?;
     if host_id == rookery_core::computer::ID { return blocking(move || rookery_core::computer::chmod(&path, mode)).await; }
     s.core.sftp.chmod(&host_id, &path, mode).await
@@ -382,6 +444,7 @@ pub async fn sftp_usage(s: State<'_, AppState>, host_id: String, path: String) -
 
 #[tauri::command]
 pub async fn sftp_delete(s: State<'_, AppState>, host_id: String, path: String, is_dir: bool, recursive: bool, confirmed: bool) -> Result<()> {
+    let _guard = rookery_core::git::host_write_lock(&host_id).await;
     require_remote_change(&s, &host_id, confirmed)?;
     if host_id == rookery_core::computer::ID { return blocking(move || rookery_core::computer::delete(&path, recursive, confirmed)).await; }
     s.core.sftp.delete(&host_id, &path, is_dir, recursive).await
@@ -1220,6 +1283,7 @@ pub async fn editor_save(
     mode: SaveMode,
     confirmed: bool,
 ) -> Result<SaveOutcome> {
+    let _guard = rookery_core::git::host_write_lock(&host_id).await;
     require_remote_change(&s, &host_id, confirmed)?;
     if host_id == rookery_core::computer::ID { let editor=s.core.editor.clone(); return blocking(move || editor.local_save(&path, &content, eol, bom, &base, mode, confirmed)).await; }
     s.core.editor.save(&host_id, &path, &content, eol, bom, &base, mode, confirmed).await

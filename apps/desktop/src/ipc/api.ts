@@ -21,6 +21,12 @@ import type { Host } from "./bindings/Host";
 import type { Identity } from "./bindings/Identity";
 import type { SearchRequest } from "./bindings/SearchRequest";
 import type { SearchResult } from "./bindings/SearchResult";
+import type { GitReview } from "./bindings/GitReview";
+import type { GitReviewFile } from "./bindings/GitReviewFile";
+import type { GitReviewInput } from "./bindings/GitReviewInput";
+import type { PatchBase } from "./bindings/PatchBase";
+import type { PatchRange } from "./bindings/PatchRange";
+import type { PatchSource } from "./bindings/PatchSource";
 import type { GitCommit } from "./bindings/GitCommit";
 import type { BlameLine } from "./bindings/BlameLine";
 import type { PathUsage } from "./bindings/PathUsage";
@@ -121,6 +127,15 @@ export const api = {
   gitDiscover: (hostId: string, folder: string) => invoke<string[]>("git_discover", { hostId, folder }),
   gitDiff: (hostId: string, folder: string, file: GitFile, staged: boolean) => invoke<GitDiff>("git_diff", { hostId, folder, file, staged }),
   gitAction: (hostId: string, folder: string, action: GitAction, confirmed: boolean) => invoke<string>("git_action", { hostId, folder, action, confirmed }),
+  gitPatchSource: (folder: string) => invoke<PatchSource>("git_patch_source", { folder }),
+  gitPatchRange: (folder: string, sourceTip: string, base: PatchBase) => invoke<PatchRange>("git_patch_range", { folder, sourceTip, base }),
+  gitPatchExport: (folder: string, sourceTip: string, base: PatchBase, output: string) => invoke<PatchRange>("git_patch_export", { folder, sourceTip, base, output }),
+  gitReviewStart: (hostId: string, folder: string, input: GitReviewInput) => invoke<string>("git_review_start", { hostId, folder, input }),
+  gitReviewStatus: (id: string) => invoke<GitReview>("git_review_status", { id }),
+  gitReviewFiles: (id: string, commit: number | null) => invoke<GitReviewFile[]>("git_review_files", { id, commit }),
+  gitReviewDiff: (id: string, commit: number | null, file: number) => invoke<GitDiff>("git_review_diff", { id, commit, file }),
+  gitReviewApply: (id: string, confirmation: string | null) => invoke<void>("git_review_apply", { id, confirmation }),
+  gitReviewCancel: (id: string) => invoke<void>("git_review_cancel", { id }),
   gitLocate: (hostId: string, file: string) => invoke<[string, string]>("git_locate", { hostId, file }),
   gitHistory: (hostId: string, folder: string, path: string) => invoke<GitCommit[]>("git_history", { hostId, folder, path }),
   gitFileAt: (hostId: string, folder: string, commit: string, path: string) => invoke<GitDiff>("git_file_at", { hostId, folder, commit, path }),

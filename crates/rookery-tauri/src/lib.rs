@@ -192,6 +192,15 @@ pub fn run() {
             commands::git_file_at,
             commands::git_blame,
             commands::git_action,
+            commands::git_patch_source,
+            commands::git_patch_range,
+            commands::git_patch_export,
+            commands::git_review_start,
+            commands::git_review_status,
+            commands::git_review_files,
+            commands::git_review_diff,
+            commands::git_review_apply,
+            commands::git_review_cancel,
             commands::services_list,
             commands::shell_integration_install,
             commands::debug_active_subscriptions,
@@ -243,7 +252,8 @@ pub fn run() {
                 }
                 let imports = app.state::<AppState>().core.image_imports.clone();
                 let sftp = app.state::<AppState>().core.sftp.clone();
-                if imports.has_running() || sftp.has_uploads() {
+                let git_reviews = app.state::<AppState>().core.git_reviews.clone();
+                if imports.has_running() || sftp.has_uploads() || git_reviews.has_running() {
                     quitting.store(true, Ordering::SeqCst);
                     api.prevent_exit();
                     imports.begin_shutdown();
@@ -251,7 +261,11 @@ pub fn run() {
                     let handle = app.clone();
                     tauri::async_runtime::spawn(async move {
                         let deadline = std::time::Duration::from_secs(30);
-                        tokio::join!(imports.wait_idle(deadline), sftp.wait_uploads(deadline));
+                        let _ = tokio::join!(
+                            imports.wait_idle(deadline),
+                            sftp.wait_uploads(deadline),
+                            tokio::time::timeout(deadline, git_reviews.shutdown()),
+                        );
                         handle.exit(0);
                     });
                 }

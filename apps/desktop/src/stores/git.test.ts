@@ -5,7 +5,7 @@ const { getSetting, setSetting, status, discover } = vi.hoisted(() => ({ getSett
 vi.mock("../ipc/api", () => ({ api: { settingGet: getSetting, settingSet: setSetting, gitStatus: status, gitDiscover: discover }, asCoreError: (error: Error) => error }));
 import { GIT_FRESH_MS, gitKey, gitNeedsRefresh, useGit } from "./git";
 
-const snapshot: GitStatus = { root: "/repo", branch: "main", upstream: null, ahead: 0, behind: 0, operation: null, files: [], branches: ["main"], remotes: [], stashes: [] };
+const snapshot: GitStatus = { root: "/repo", branch: "main", head: null, upstream: null, ahead: 0, behind: 0, operation: null, files: [], branches: ["main"], remotes: [], stashes: [] };
 beforeEach(() => {
   useGit.setState({ byHost: {}, cache: {} });
   getSetting.mockReset().mockResolvedValue(null);

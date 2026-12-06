@@ -375,7 +375,16 @@ impl Sftp {
                 "The SSH destination changed before publication.".into(),
             ));
         }
-        match finish_upload(&current, &staging, &t.remote, &original).await {
+        let guard = tokio::select! {
+            _ = wait_for_cancel(cancel) => return Err(Error::Other("Upload cancelled before publication".into())),
+            guard = crate::git::host_write_lock(host_id) => guard,
+        };
+        if stopped(cancel) || !destination.matches(&self.db) {
+            return Err(Error::Other("Upload stopped before publication.".into()));
+        }
+        let published = finish_upload(&current, &staging, &t.remote, &original).await;
+        drop(guard);
+        match published {
             Ok(()) => *recovery = None,
             Err(err) if current.handle.is_closed() || transport_failed(&err) => {
                 t.state = TransferState::Paused;

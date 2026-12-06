@@ -69,6 +69,7 @@ pub struct Core {
     pub log_exports: Arc<logexport::LogExports>,
     pub image_exports: Arc<imageexport::ImageExports>,
     pub image_imports: Arc<imageimport::ImageImports>,
+    pub git_reviews: Arc<git::review::GitPatchReviews>,
     pub search: Arc<search::Search>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub local: Arc<local::LocalTerminals>,
@@ -109,6 +110,7 @@ impl Core {
         let log_exports = Arc::new(logexport::LogExports::new(db.clone(), connections.clone(), sudo.clone(), events.clone()));
         let image_exports = Arc::new(imageexport::ImageExports::new(db.clone(), connections.clone(), sudo.clone(), events.clone()));
         let image_imports = Arc::new(imageimport::ImageImports::new(db.clone(), connections.clone(), sudo.clone(), sftp.clone(), events.clone()));
+        let git_reviews = Arc::new(git::review::GitPatchReviews::new(db.clone(), connections.clone(), sftp.clone(), vault.clone()));
         let search = Arc::new(search::Search::new(connections.clone()));
         let editor = Arc::new(editor::Editor::new(sftp.clone(), db.clone(), vault.clone(), data_dir.join("editor-backups")));
 
@@ -129,6 +131,7 @@ impl Core {
             log_exports,
             image_exports,
             image_imports,
+            git_reviews,
             search,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             local: Arc::new(local::LocalTerminals::new(events.clone())),
@@ -163,7 +166,12 @@ impl Core {
         // A cancelled import deletes the file it uploaded (SFTP / `rm`, no vault or sudo needed) over
         // its session, which is still open: wait for that before the connections close.
         let deadline = std::time::Duration::from_secs(30);
-        tokio::join!(self.image_imports.wait_idle(deadline), self.sftp.wait_uploads(deadline));
+        let _ = tokio::join!(
+            self.image_imports.wait_idle(deadline),
+            self.sftp.wait_uploads(deadline),
+            tokio::time::timeout(deadline, self.git_reviews.shutdown()),
+        );
+        self.git_reviews.allow_new();
         self.image_imports.allow_new();
         self.sftp.allow_uploads();
         self.sql.close_all().await;
