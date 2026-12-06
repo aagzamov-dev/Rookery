@@ -290,8 +290,8 @@ export function runAction(id: ActionId, termKey: string | null) {
   }
 }
 
-export function actionForChord(chord: string, bindings: Record<ActionId, string[]>): ActionId | null {
-  for (const a of ACTIONS) if (bindings[a.id].includes(chord)) return a.id;
+export function actionForChord(chord: string, bindings: Record<ActionId, string[]>, fallback?: ActionId): ActionId | null {
+  for (const a of ACTIONS) if (a.id !== fallback && bindings[a.id].includes(chord)) return a.id;
   return null;
 }
 
@@ -362,9 +362,13 @@ export function installKeyDispatcher(): () => void {
       return;
     }
 
-    const action = actionForChord(chord, keys.bindings);
+    // The new default must yield to shortcuts and snippet hotkeys saved before it was added.
+    const defaultSudo = keys.overrides["term.sudoFill"] === undefined && keys.bindings["term.sudoFill"].includes(chord);
+    const pendingSudo = termKey !== null && useTermUi.getState().sudoPrompt[termKey];
+    const action = actionForChord(chord, keys.bindings, defaultSudo ? "term.sudoFill" : undefined);
     if (action) {
       if (ACTION_BY_ID[action].terminalOnly && !termKey) return; // text fields keep native copy/paste
+      if (action === "term.sudoFill" && !pendingSudo) return;
       if (ACTION_BY_ID[action].sqlOnly && !sqlRegistry.activeKey()) return;
       if (ACTION_BY_ID[action].sqlGridOnly && !document.activeElement?.matches("[data-sql-grid]")) return;
       stop(e);
@@ -373,15 +377,22 @@ export function installKeyDispatcher(): () => void {
     }
 
     const hostId = activeServerHostId();
-    if (!hostId || hostId === COMPUTER_ID) return;
-    const host = useHosts.getState().hostById(hostId);
-    const groups = useHosts.getState().groups;
-    const snippet = useSnippets
-      .getState()
-      .list.find((s) => s.hotkey && normalizeChord(s.hotkey) === chord && appliesTo(s, host, groups));
-    if (snippet) {
+    if (hostId && hostId !== COMPUTER_ID) {
+      const host = useHosts.getState().hostById(hostId);
+      const groups = useHosts.getState().groups;
+      const snippet = useSnippets
+        .getState()
+        .list.find((s) => s.hotkey && normalizeChord(s.hotkey) === chord && appliesTo(s, host, groups));
+      if (snippet) {
+        stop(e);
+        void runSnippet(snippet, hostId);
+        return;
+      }
+    }
+
+    if (defaultSudo && pendingSudo) {
       stop(e);
-      void runSnippet(snippet, hostId);
+      runAction("term.sudoFill", termKey);
     }
   };
 

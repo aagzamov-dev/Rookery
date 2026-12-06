@@ -6,9 +6,7 @@ import { useSql } from "../../stores/sql";
 import { Button, Modal } from "../../ui/primitives";
 import { useConnDialog } from "./connDialog";
 import { openConn } from "./DbList";
-import { isLocalAddress } from "./shortcuts";
-
-const engineName = (d: LocalDb) => (d.product.startsWith("MariaDB") ? "MariaDB" : d.engine === "mysql" ? "MySQL" : "PostgreSQL");
+import { detectedConnection, isLocalAddress } from "./shortcuts";
 
 /** "Find databases on this PC" (docs/07 §2.4): a quick probe of 127.0.0.1 plus local Docker. */
 export function FindLocalDialog({ onClose }: { onClose: () => void }) {
@@ -36,19 +34,7 @@ export function FindLocalDialog({ onClose }: { onClose: () => void }) {
 
   const add = (d: LocalDb) => {
     onClose();
-    const container = d.container?.split(" (")[0];
-    useConnDialog.getState().open({
-      prefill: {
-        name: container ?? `${engineName(d)} localhost${d.port === (d.engine === "mysql" ? 3306 : 5432) ? "" : `:${d.port}`}`,
-        engine: d.engine,
-        via: "direct",
-        address: "127.0.0.1",
-        port: d.port,
-        username: d.user,
-        database: d.database,
-        ssl_mode: "disable",
-      },
-    });
+    useConnDialog.getState().open({ prefill: detectedConnection(d) });
   };
 
   return (

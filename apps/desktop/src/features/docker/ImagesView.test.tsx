@@ -6,7 +6,7 @@ import type { DockerImage } from "../../ipc/bindings/DockerImage";
 import type { Host } from "../../ipc/bindings/Host";
 import type { ImageImportJob } from "../../ipc/bindings/ImageImportJob";
 
-const ipc = vi.hoisted(() => ({ open: vi.fn(), inspect: vi.fn(), check: vi.fn(), start: vi.fn(), cancel: vi.fn(), images: vi.fn() }));
+const ipc = vi.hoisted(() => ({ open: vi.fn(), inspect: vi.fn(), check: vi.fn(), start: vi.fn(), cancel: vi.fn(), images: vi.fn(), sudoState: vi.fn(), sudoSet: vi.fn() }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: ipc.open, save: vi.fn() }));
 vi.mock("../../ipc/api", () => ({
   api: {
@@ -15,7 +15,8 @@ vi.mock("../../ipc/api", () => ({
     dockerImagesImport: ipc.start,
     dockerImagesImportCancel: ipc.cancel,
     dockerImages: ipc.images,
-    sudoState: () => Promise.resolve({ enabled: false, has_password: false, error: null }),
+    sudoState: ipc.sudoState,
+    sudoSet: ipc.sudoSet,
   },
   asCoreError: (error: unknown) => ({ message: error instanceof Error ? error.message : String(error) }),
 }));
@@ -74,11 +75,30 @@ beforeEach(() => {
   ipc.start.mockReset().mockResolvedValue("job");
   ipc.cancel.mockReset().mockResolvedValue(undefined);
   ipc.images.mockReset().mockResolvedValue([used, unused]);
+  ipc.sudoState.mockReset().mockResolvedValue({ enabled: false, has_password: false, error: null });
+  ipc.sudoSet.mockReset().mockResolvedValue({ enabled: true, has_password: true, error: null });
   useHosts.setState({ hosts: [host] });
   useSessions.setState({ byHost: { [host.id]: { host_id: host.id, state: "connected", latency_ms: 1, error: null, leases: 1 } } });
   useDialogs.setState({ current: null, queue: [] });
   useDockerImages.setState({ byHost: { [host.id]: { images: [used, unused], error: null, at: 1, loading: false } } });
   useImageImports.setState({ jobs: {}, recent: {} });
+});
+
+it("reuses the saved sudo login from Images without asking for a password", async () => {
+  ipc.sudoState.mockResolvedValue({ enabled: false, has_password: true, error: null });
+  await render();
+  await click("sudo");
+  expect(document.querySelector('[role="dialog"] input[type="password"]')).toBeNull();
+  await click("Use sudo");
+  expect(ipc.sudoSet).toHaveBeenCalledWith(host.id, true, undefined, false);
+});
+
+it("saves a newly entered sudo password by default from Images", async () => {
+  await render();
+  await click("sudo");
+  await act(async () => setInput('[role="dialog"] input[type="password"]', "test password"));
+  await click("Use sudo");
+  expect(ipc.sudoSet).toHaveBeenCalledWith(host.id, true, "test password", true);
 });
 
 afterEach(async () => {

@@ -157,7 +157,7 @@ export async function openFile(hostId: string, path: string, activate = true, su
 export const isDenied = (e: unknown) => /permission denied/i.test(asCoreError(e).message);
 
 /**
- * Open a file; when the login may not read it, offer "Open with sudo" (a button, never automatic).
+ * Open a file; when access is denied, use the available credential if auto sudo is on.
  * `null`: the user said no.
  */
 export async function openFileOrSudo(hostId: string, path: string, activate = true): Promise<EditorDoc | null> {
@@ -165,6 +165,9 @@ export async function openFileOrSudo(hostId: string, path: string, activate = tr
     return await openFile(hostId, path, activate);
   } catch (e) {
     if (hostId === COMPUTER_ID || !isDenied(e)) throw e;
+    const sudo = await api.sudoState(hostId).catch(() => null);
+    if (sudo?.enabled && sudo.error) throw new Error(sudo.error);
+    if (sudo?.enabled && sudo.has_password) return openFile(hostId, path, activate, true);
     const ok = await askConfirm({
       title: "Open with sudo?",
       body: "Your login cannot read this file. Rookery can open it with sudo, using the sudo password saved for this server's login (it is never shown). Saving it also uses sudo; the file keeps its owner and permissions.",

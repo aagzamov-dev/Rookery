@@ -153,7 +153,7 @@ export const ACTIONS: ActionDef[] = [
   { id: "term.clear", label: "Clear scrollback", group: "Terminal", defaults: ["Mod+Shift+K"], terminalOnly: true },
   { id: "term.reset", label: "Reset terminal (fix garbled screen)", group: "Terminal", defaults: [], terminalOnly: true },
   { id: "term.broadcast", label: "Broadcast on / off", group: "Terminal", defaults: [] },
-  { id: "term.sudoFill", label: "Fill sudo password", group: "Terminal", defaults: [], terminalOnly: true },
+  { id: "term.sudoFill", label: "Fill sudo password", group: "Terminal", defaults: ["Mod+Shift+Y"], terminalOnly: true },
   { id: "local.new", label: "New local terminal (first shell)", group: "Terminal", defaults: [] },
 
   // Copy & paste

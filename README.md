@@ -81,6 +81,8 @@ Work with **PostgreSQL, MySQL and MariaDB** through SSH or a direct connection. 
 
 Open a Docker database in SQL or import connection settings from a Laravel `.env` file. Saved connections and query history keep repeat work close by.
 
+**This computer → Database** finds running MySQL, MariaDB and PostgreSQL on standard local ports and ports published by local Docker. Save the login once to reuse it from the vault.
+
 **Production connections start read-only.** You can temporarily allow writes, with transaction controls and extra confirmation for destructive statements. Some statements, including MySQL DDL, commit immediately; these controls do not make every operation reversible.
 
 <picture><img src="docs/screenshots/sql-table.png" alt="Database table browser with sortable rows, foreign-key navigation and a row detail panel" width="100%" /></picture>

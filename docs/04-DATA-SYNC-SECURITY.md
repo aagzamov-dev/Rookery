@@ -177,6 +177,8 @@ plaintext = { format:"rookery-data", version:1, groups, hosts, identities (+ the
 
 ## 7.1 Native local workspace
 
+Database discovery probes IPv4 loopback and the published ports reported by Rookery's local Docker endpoint. Saving a detected connection uses the existing encrypted SQL credential storage. Scanning itself uses no database login.
+
 This computer is not saved/synced as an SSH host. `ui.computer.enabled`, `ui.computer.editor` and `ui.git.folders.__computer__` stay on this device alongside the existing local session/draft keys. Local file contents remain only in editor memory and existing private editor backups. Local saves are bounded and version checked; destructive file/Git/Docker actions require review. SQL retains the current environment/read-only/restore guards. Docker’s native adapter pins local endpoints instead of inheriting a remote Docker context. Disabling hides the sidebar entry and stops passive workspace requests; it does not discard drafts or terminate user-started work.
 
 ## 8. Privacy / telemetry

@@ -519,7 +519,7 @@ class TerminalRegistry {
 
   async sudoFill(key: string) {
     const e = this.byKey.get(key);
-    if (!e?.termId || e.local || e.term.options.disableStdin) return;
+    if (!e?.termId || e.local || e.term.options.disableStdin || !useTermUi.getState().sudoPrompt[key]) return;
     useTermUi.getState().setSudo(key, false);
     try {
       await api.termSudoFill(e.termId);

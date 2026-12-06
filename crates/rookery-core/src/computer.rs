@@ -308,7 +308,7 @@ pub const DOCKER_ENV: &[&str] = &[
     "DOCKER_CERT_PATH",
 ];
 
-fn pin_docker_command(command: &mut tokio::process::Command, endpoint: &str) {
+pub(crate) fn pin_docker_command(command: &mut tokio::process::Command, endpoint: &str) {
     for key in DOCKER_ENV {
         command.env_remove(key);
     }

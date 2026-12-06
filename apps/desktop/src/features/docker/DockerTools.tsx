@@ -23,19 +23,24 @@ export function SudoDialog({ hostId, onClose }: { hostId: string; onClose: () =>
   const host = useHosts((s) => s.hosts.find((h) => h.id === hostId));
   const state = useDockerSudo((s) => s.byHost[hostId]);
   const [password, setPassword] = useState("");
-  const [savePw, setSavePw] = useState(false);
+  const [savePw, setSavePw] = useState(true);
+  const [changePassword, setChangePassword] = useState(false);
+  const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
-    void useDockerSudo.getState().load(hostId);
+    let current = true;
+    void useDockerSudo.getState().load(hostId).then(() => { if (current) setReady(true); });
+    return () => { current = false; };
   }, [hostId]);
 
   const apply = async (enabled: boolean) => {
+    if (!ready || busy) return;
     setBusy(true);
     setErr(null);
     try {
-      await useDockerSudo.getState().set(hostId, enabled, enabled ? password : undefined, enabled && savePw && !!password);
+      await useDockerSudo.getState().set(hostId, enabled, enabled && password ? password : undefined, enabled && savePw && !!password);
       // A stopped Docker view (permission error) starts again; running collectors were restarted in the core.
       if (useDocker.getState().byHost[hostId]?.error) useDocker.getState().forget(hostId);
       if (useDockerImages.getState().byHost[hostId]?.error) useDockerImages.getState().forget(hostId);
@@ -50,6 +55,7 @@ export function SudoDialog({ hostId, onClose }: { hostId: string; onClose: () =>
   const on = !!state?.enabled;
   // Paused after a refused password: saving again needs a new one (no silent retry of the wrong one).
   const needsNew = on && !!state?.error && !password;
+  const showPassword = ready && (!state?.has_password || !!state.error || changePassword);
   return (
     <Modal
       title={`Use sudo on ${host?.name ?? "this server"}`}
@@ -58,14 +64,14 @@ export function SudoDialog({ hostId, onClose }: { hostId: string; onClose: () =>
       footer={
         <>
           {on && (
-            <Button variant="ghost" className="mr-auto" disabled={busy} onClick={() => void apply(false)}>
+            <Button variant="ghost" className="mr-auto" disabled={!ready || busy} onClick={() => void apply(false)}>
               Turn off
             </Button>
           )}
           <Button variant="ghost" onClick={onClose}>
             Cancel
           </Button>
-          <Button variant="primary" disabled={busy || needsNew} onClick={() => void apply(true)}>
+          <Button variant="primary" disabled={!ready || busy || needsNew} onClick={() => void apply(true)}>
             {busy && <Loader2 size={13} className="animate-spin" />}
             {on ? "Save" : "Use sudo"}
           </Button>
@@ -88,22 +94,26 @@ export function SudoDialog({ hostId, onClose }: { hostId: string; onClose: () =>
           is the long-term fix.
         </p>
         {state?.error && <p className="m-0 rounded-md border border-[#5A2D33] bg-[#33232A] px-3 py-2 text-xs text-[#FFA8A8]">{state.error}</p>}
-        <Field
-          label={state?.has_password ? "Password (optional: the login's saved password is used)" : "sudo password"}
-          hint={
-            needsNew || (on && state?.error)
-              ? "Type the correct password. To retry the same one, turn sudo off and on again."
-              : state?.has_password
-                ? "Type one only to use a different password."
-                : "Leave empty if sudo needs no password on this server (NOPASSWD)."
-          }
-        >
-          <TextInput type="password" autoFocus autoComplete="off" value={password} onChange={(e) => setPassword(e.target.value)} />
-        </Field>
-        <label className={clsx("flex items-center gap-2 text-xs", !password && "opacity-50")}>
-          <input type="checkbox" disabled={!password} checked={savePw} onChange={(e) => setSavePw(e.target.checked)} />
-          Save it as this login's sudo password (otherwise it is forgotten when Rookery locks or quits)
-        </label>
+        {showPassword && (
+          <>
+            <Field
+              label="Sudo password"
+              hint={state?.error ? "Enter the correct password to resume automatic sudo." : state?.has_password ? undefined : "Leave empty if sudo works without a password on this server."}
+            >
+              <TextInput type="password" autoFocus autoComplete="off" value={password} onChange={(e) => setPassword(e.target.value)} />
+            </Field>
+            <label className={clsx("flex items-center gap-2 text-xs", !password && "opacity-50")}>
+              <input type="checkbox" disabled={!password} checked={savePw} onChange={(e) => setSavePw(e.target.checked)} />
+              Save the password in the vault for this login
+            </label>
+          </>
+        )}
+        {ready && !showPassword && (
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
+            <span>Use the password already available for this login.</span>
+            <Button className="ml-auto" type="button" onClick={() => setChangePassword(true)}>Use a different password</Button>
+          </div>
+        )}
         {err && <p className="m-0 text-xs text-[#FFA8A8]">{err}</p>}
         <button type="submit" hidden />
       </form>
@@ -120,6 +130,7 @@ export function SudoButton({ hostId, onOpen, disabled }: { hostId: string; onOpe
   const on = !!state?.enabled;
   return (
     <button
+      type="button"
       onClick={onOpen}
       disabled={disabled}
       title={on ? (state?.error ?? "Docker runs with sudo on this server") : "Use sudo for Docker on this server"}

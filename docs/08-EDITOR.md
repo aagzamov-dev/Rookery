@@ -8,6 +8,7 @@ Goal: open any text file on a server, edit it comfortably, and save it **without
 
 ## 1. Where
 - **Server tab → Editor** (Ctrl+9), next to Files.
+  - If a file is protected and automatic sudo is enabled for the server, the editor retries with the available sudo credential. Otherwise it offers **Open with sudo** after a permission error.
   - **Left:** the server's folders (SFTP, loaded per folder as you open it). It starts at the folder you last showed on this server, else where the Files view is, else home.
     - Click a folder to expand it; **double-click** to show only that folder (go into it).
     - The **path on top** is clickable: any part goes back up to it (long paths fold the middle into "…").

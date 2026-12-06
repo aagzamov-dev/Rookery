@@ -1192,14 +1192,14 @@ pub async fn editor_open(s: State<'_, AppState>, host_id: String, path: String) 
     s.core.editor.open(&host_id, &path).await
 }
 
-/// The cheap "did it change on the server?" check (size and time only).
-/// Open a file the login cannot read, with sudo (after the user chose "Open with sudo").
+/// Open a file the login cannot read, using the available sudo credential.
 #[tauri::command]
 pub async fn editor_open_sudo(s: State<'_, AppState>, host_id: String, path: String) -> Result<EditorFile> {
     if host_id == rookery_core::computer::ID { return Err(Error::Other("Opening with sudo works on servers only.".into())); }
     s.core.editor.open_sudo(&host_id, &path).await
 }
 
+/// The cheap "did it change on the server?" check (size and time only).
 #[tauri::command]
 pub async fn editor_stat(s: State<'_, AppState>, host_id: String, path: String) -> Result<FileStamp> {
     if host_id == rookery_core::computer::ID { let editor=s.core.editor.clone(); return blocking(move || editor.local_stat(&path)).await; }

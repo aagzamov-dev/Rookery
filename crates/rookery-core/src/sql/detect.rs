@@ -363,8 +363,10 @@ async fn local_docker(args: &[&str]) -> Option<String> {
     } else {
         &["docker"]
     };
+    let endpoint = crate::computer::docker_endpoint();
     for exe in candidates {
         let mut cmd = tokio::process::Command::new(exe);
+        crate::computer::pin_docker_command(&mut cmd, &endpoint);
         cmd.args(args).kill_on_drop(true).stdin(std::process::Stdio::null());
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW

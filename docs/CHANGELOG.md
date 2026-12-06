@@ -2,6 +2,15 @@
 
 The release workflow copies the section for the version (e.g. `## 0.7.0`), plus any versions since the last published release, into the GitHub Release notes, which the in-app updater shows under "What's new".
 
+## 1.4.0
+
+- **This computer:** the Database view finds running MySQL, MariaDB and PostgreSQL on standard local ports and ports published by local Docker. Set up a detected database once and reuse its saved login.
+- **Sudo:** click anywhere on the Terminal button or press Ctrl+Shift+Y (⌘+Shift+Y on macOS) at a pending prompt. Existing hotkeys keep their priority. When automatic sudo is enabled, the Editor reuses the saved credential to open protected files. Docker and Images reuse the available credential and save newly entered passwords by default.
+- **SSH recovery:** reconnect after network interruptions and resume paused uploads from verified partial files. Cached remote views stay available while the connection is down.
+- **Docker image imports:** review the destination and tag replacements before loading an archive. If the SSH connection ends before Docker reports the result, Rookery checks which images are present and reports what it could verify.
+- **Ubuntu launcher:** match the running window to its launcher icon.
+- **Platform releases:** consolidate duplicate draft releases so signed builds from separate workflows appear under one release.
+
 ## 1.3.0
 
 - **Editor backups:** saves captured in the same millisecond stay newest first, including retention cleanup; repeated file contents remain deduplicated.

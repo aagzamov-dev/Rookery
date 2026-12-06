@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import clsx from "clsx";
 import { ChevronDown, ChevronUp, KeyRound, X } from "lucide-react";
 import { useTermUi } from "../../../stores/termui";
+import { useKeys } from "../../../stores/keys";
+import { formatChord } from "../../../keys/chord";
 import { terminalRegistry, type TermOptions } from "./registry";
 
 interface Props {
@@ -18,6 +20,7 @@ export function TerminalPane({ termKey, hostId, visible, active = visible, disco
   const ref = useRef<HTMLDivElement>(null);
   const attached = useRef(false);
   const sudo = useTermUi((s) => !!s.sudoPrompt[termKey]);
+  const sudoShortcut = useKeys((s) => s.bindings["term.sudoFill"][0]);
   const findOpen = useTermUi((s) => !!s.findOpen[termKey]);
 
   useEffect(() => {
@@ -49,17 +52,17 @@ export function TerminalPane({ termKey, hostId, visible, active = visible, disco
 
   return (
     <div className="absolute inset-0" style={{ display: visible ? "block" : "none" }}>
-      <div ref={ref} className="h-full w-full" />
+      <div ref={ref} className="relative z-0 h-full w-full" />
       {findOpen && <FindBar termKey={termKey} />}
       {sudo && (
         <button
+          type="button"
           disabled={disconnected}
-          title={disconnected ? "Reconnect to fill the sudo password" : undefined}
-          onMouseDown={(e) => e.preventDefault()}
+          title={disconnected ? "Reconnect to fill the sudo password" : sudoShortcut ? formatChord(sudoShortcut) : undefined}
           onClick={() => void terminalRegistry.sudoFill(termKey)}
-          className="absolute right-4 bottom-4 flex items-center gap-2 rounded-lg border border-accent-line bg-accent-bg px-3 py-2 text-xs text-text shadow-lg hover:brightness-110"
+          className="absolute right-4 bottom-4 z-10 flex items-center gap-2 rounded-lg border border-accent-line bg-accent-bg px-3 py-2 text-xs text-text shadow-lg hover:brightness-110"
         >
-          <KeyRound size={13} className="text-accent" /> Fill sudo password from vault
+          <KeyRound size={13} aria-hidden className="pointer-events-none text-accent" /> Fill sudo password from vault
         </button>
       )}
     </div>

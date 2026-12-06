@@ -25,11 +25,10 @@ use ts_rs::TS;
 use zeroize::Zeroizing;
 
 use crate::db::Db;
-use crate::model::AuthKind;
 use crate::sftp::{Conn, Sftp};
 use crate::ssh::{exec, exec_with_input};
+use crate::sudo::{self, Sudo};
 use crate::terminal::shell_quote;
-use crate::vault::Vault;
 use crate::{new_id, now_ms, Error, Result};
 
 /// Larger files open read-only (use Files → Edit locally).
@@ -305,15 +304,15 @@ fn parse_sudo_read(out: &str) -> Result<Option<SudoRead>> {
 pub struct Editor {
     sftp: Arc<Sftp>,
     db: Arc<Db>,
-    vault: Arc<Mutex<Vault>>,
+    sudo: Arc<Sudo>,
     store: Backups,
     /// The login's uid per host (`id -u`), to know whether we own a file.
     uids: Mutex<HashMap<String, u32>>,
 }
 
 impl Editor {
-    pub fn new(sftp: Arc<Sftp>, db: Arc<Db>, vault: Arc<Mutex<Vault>>, backups_dir: PathBuf) -> Self {
-        Self { sftp, db, vault, store: Backups::new(backups_dir), uids: Mutex::new(HashMap::new()) }
+    pub fn new(sftp: Arc<Sftp>, db: Arc<Db>, sudo: Arc<Sudo>, backups_dir: PathBuf) -> Self {
+        Self { sftp, db, sudo, store: Backups::new(backups_dir), uids: Mutex::new(HashMap::new()) }
     }
 
     async fn uid(&self, host_id: &str) -> Option<u32> {
@@ -604,6 +603,9 @@ impl Editor {
         );
         let out = exec_with_input(&h, &cmd, &input, CMD_TIMEOUT).await?;
         if out.exit != Some(0) {
+            if let Some((true, message)) = sudo::failure(&out.stderr) {
+                self.sudo.mark_refused(host_id, &message);
+            }
             return Err(Error::Other(sudo_error(&out.stderr, "read the file")));
         }
         parse_sudo_read(&out.stdout)
@@ -642,23 +644,9 @@ impl Editor {
     }
 
     fn sudo_password(&self, host_id: &str) -> Result<Zeroizing<String>> {
-        let host = self.db.get_host(host_id)?;
-        let ident_id = self
-            .db
-            .resolve_identity_id(&host)?
-            .ok_or_else(|| Error::SecretRequired("this server has no login identity".into()))?;
-        let ident = self.db.get_identity(&ident_id)?;
-        let v = self.vault.lock();
-        if !v.is_unlocked() {
-            return Err(Error::VaultLocked);
-        }
-        match v.get(&ident.secret_id("sudo"))? {
-            Some(p) => Ok(p),
-            None if ident.auth == AuthKind::Password => v
-                .get(&ident.secret_id("password"))?
-                .ok_or_else(|| Error::SecretRequired("no sudo password saved for this login — add it in the server's login".into())),
-            None => Err(Error::SecretRequired("no sudo password saved for this login — add it in the server's login".into())),
-        }
+        self.sudo.password(host_id)?.ok_or_else(|| {
+            Error::SecretRequired("no sudo password available for this login — add it in the server's login".into())
+        })
     }
 
     pub fn local_open(&self, value: &str) -> Result<EditorFile> {

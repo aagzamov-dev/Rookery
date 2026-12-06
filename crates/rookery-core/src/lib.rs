@@ -110,7 +110,7 @@ impl Core {
         let image_exports = Arc::new(imageexport::ImageExports::new(db.clone(), connections.clone(), sudo.clone(), events.clone()));
         let image_imports = Arc::new(imageimport::ImageImports::new(db.clone(), connections.clone(), sudo.clone(), sftp.clone(), events.clone()));
         let search = Arc::new(search::Search::new(connections.clone()));
-        let editor = Arc::new(editor::Editor::new(sftp.clone(), db.clone(), vault.clone(), data_dir.join("editor-backups")));
+        let editor = Arc::new(editor::Editor::new(sftp.clone(), db.clone(), sudo.clone(), data_dir.join("editor-backups")));
 
         Ok(Self {
             data_dir,

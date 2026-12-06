@@ -190,6 +190,8 @@ Git layout refinement: persistent panel/diff resizing, compact collapsible folde
 
 ## This computer — implemented (unreleased)
 
+The Database view discovers running MySQL, MariaDB and PostgreSQL instances on standard loopback and published local Docker ports. Detected connections use the existing SQL vault entry when saved.
+
 Native local workspace above the SSH host list: default-enabled Settings toggle, visible-Overview metrics, existing local terminals, bounded local Files/Editor, argv-native Git/Docker and saved loopback SQL connections with database export/import. No Services or Logs tabs and no localhost SSH requirement. Restore/disable preserve lazy collection and user work. See [desktop behavior and limits](03-DESKTOP-FEATURES.md#141-this-computer--native-local-workspace). macOS core/shell checks and fixture/UI tests pass; live system/Docker/database checks and Windows execution are not verified here.
 
 ## Explicitly out of scope (v1)
