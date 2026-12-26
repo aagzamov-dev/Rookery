@@ -46,9 +46,7 @@ import { ImportDialog } from "../features/hosts/ImportDialog";
 import { useAppPrefsEffects } from "./useAppPrefsEffects";
 import { useSubscriptionEngine } from "../subscriptions/useEngine";
 import { installKeyDispatcher, shellHooks } from "../keys/dispatcher";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { api } from "../ipc/api";
-import { useFiles } from "../stores/files";
+import { uploadToCurrentFolder } from "./uploadToCurrentFolder";
 import { useAutoLock } from "./useAutoLock";
 import { closeTab, lockApp, settleEditor } from "./tabActions";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -195,16 +193,6 @@ function NetworkBanner() {
       <AlertTriangle size={14} aria-hidden="true" /> This computer reports no network
     </div>
   );
-}
-
-/** Upload shortcut: pick files, send them into the folder the Files view is showing. */
-async function uploadToCurrentFolder(hostId: string) {
-  if (hostId === COMPUTER_ID || useSessions.getState().byHost[hostId]?.state !== "connected") return;
-  const dir = useFiles.getState().byHost[hostId]?.path;
-  if (!dir) return;
-  const picked = await openDialog({ multiple: true, title: `Upload to ${dir}` });
-  const list = Array.isArray(picked) ? picked : picked ? [picked] : [];
-  if (list.length && useSessions.getState().byHost[hostId]?.state === "connected") await api.sftpUpload(hostId, list, dir).catch(() => {});
 }
 
 // --------------------------------------------------------------------------- title bar

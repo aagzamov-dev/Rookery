@@ -7,14 +7,14 @@ import { Download, Loader2, ShieldCheck, Upload, X } from "lucide-react";
 import { api, asCoreError } from "../../ipc/api";
 import type { Container } from "../../ipc/bindings/Container";
 import type { ImageExportJob } from "../../ipc/bindings/ImageExportJob";
-import type { ImageImportJob } from "../../ipc/bindings/ImageImportJob";
 import type { LogExportJob } from "../../ipc/bindings/LogExportJob";
-import { useDocker, useDockerImages, useDockerSudo, useImageExports, useImageImports, useLogExports } from "../../stores/docker";
+import { useDocker, useDockerImages, useDockerSudo, useImageExports, useImageImports, useLogExports, type ImageImportProgress } from "../../stores/docker";
 import { matchedImportRefs, normalizeRef } from "./images";
 import { useHosts } from "../../stores/hosts";
 import { COMPUTER_ID } from "../local/target";
 import { Button, Field, Modal, Select, TextInput } from "../../ui/primitives";
 import { dateInputValue } from "../logs/history";
+import { UploadMetrics, uploadPercent, useUploadPauseLabel } from "../../ui/UploadMetrics";
 
 // ------------------------------------------------------------------ sudo
 
@@ -426,39 +426,47 @@ export function ImageImportStatus({ hostId, disconnected = false, activeOnly = f
 
 const baseName = (path: string) => path.split(/[\\/]/).pop() || path;
 
-function importPhase(job: ImageImportJob, name: string): string {
-  switch (job.phase) {
-    case "paused": return `Paused · waiting for server · ${size(job.bytes)} of ${size(job.total)}`;
-    case "uploading": return `Uploading ${name} · ${size(job.bytes)} of ${size(job.total)}`;
+function importPhase(phase: string, name: string, pauseLabel: string): string {
+  switch (phase) {
+    case "paused": return pauseLabel;
+    case "resuming": return `Resuming upload of ${name}…`;
+    case "uploading": return `Uploading ${name}`;
     case "verifying_upload": return "Verifying uploaded archive…";
     case "loading": return "Loading archive into Docker…";
-    case "verifying_images": return "Checking Docker for imported images…";
+    case "verifying_images": return pauseLabel;
     default: return `Checking ${name}…`;
   }
 }
 
-function ImageImportRow({ job, disconnected, onViewImages, onReviewImport }: { job: ImageImportJob; disconnected: boolean; onViewImages?: (refs: string[]) => void; onReviewImport?: (path: string) => void }) {
+function ImageImportRow({ job, disconnected, onViewImages, onReviewImport }: { job: ImageImportProgress; disconnected: boolean; onViewImages?: (refs: string[]) => void; onReviewImport?: (path: string) => void }) {
   const dismiss = useImageImports((s) => s.dismiss);
   const inventory = useDockerImages((s) => s.byHost[job.host_id]);
   const running = job.state === "running";
   const paused = running && job.phase === "paused";
   const uploading = running && job.phase === "uploading";
   const loading = running && job.phase === "loading";
-  const pct = job.total ? Math.min(100, Math.round((job.bytes / job.total) * 100)) : 0;
+  const pauseLabel = useUploadPauseLabel(job.host_id, job.retry_attempt, job.phase === "verifying_images");
+  const showUploadProgress = uploading || paused || (running && job.phase === "resuming");
+  const pct = uploadPercent(job.bytes, job.total);
   const name = baseName(job.path);
   const remote = job.host_id !== COMPUTER_ID;
   const stopsWaiting = remote && (loading || job.phase === "verifying_images");
   const done = job.state === "done";
   const uncertain = job.state === "unknown";
-  const expected = uncertain ? job.expected.filter((tag) => tag.ids.length > 0) : job.expected;
+  // A host's current image list may belong to a different Docker daemon after reconnect.
+  const verified = remote && uncertain ? new Set(job.loaded.map(normalizeRef)) : null;
+  const expected = uncertain
+    ? job.expected.filter(({ tag, ids }) => ids.length > 0 && (!verified || verified.has(normalizeRef(tag))))
+    : job.expected;
   const knownRefs = new Set([...job.loaded, ...expected.map(({ tag }) => tag)].map(normalizeRef));
-  const checking = (done || uncertain) && !!inventory?.loading;
-  const matches = (done || uncertain) && !disconnected && inventory && !inventory.error && !checking
+  const canCheck = done || (uncertain && knownRefs.size > 0);
+  const checking = canCheck && !!inventory?.loading;
+  const matches = canCheck && !disconnected && inventory && !inventory.error && !checking
     ? matchedImportRefs(inventory.images, job.loaded, expected)
     : [];
-  const allExpectedPresent = job.expected.length > 0 && job.expected.every(({ ids }) => ids.length > 0) && matches.length === knownRefs.size;
-  const needsCheck = (done || uncertain) && !checking && (!inventory || !!inventory.error || matches.length < knownRefs.size || (uncertain && !allExpectedPresent));
-  const message = running ? importPhase(job, name)
+  const allExpectedPresent = expected.length > 0 && expected.length === job.expected.length && matches.length === knownRefs.size;
+  const needsCheck = canCheck && !checking && (!inventory || !!inventory.error || matches.length < knownRefs.size);
+  const message = running ? importPhase(job.phase, name, pauseLabel)
     : job.state === "cancelled" ? "Image import cancelled"
     : job.state === "failed" ? `Image import failed · ${job.error ?? "Unknown error"}`
     : checking ? "Checking imported images…"
@@ -472,11 +480,12 @@ function ImageImportRow({ job, disconnected, onViewImages, onReviewImport }: { j
     <div className={clsx("flex flex-wrap items-start gap-2 px-3.5 py-1.5 text-xs", job.state === "failed" ? "bg-[#33232A] text-[#FFA8A8]" : "bg-panel2")}>
       <span className="mt-0.5 flex-none">{(running && !paused) || checking ? <Loader2 size={12} className="animate-spin text-accent" /> : <Upload size={12} className="text-muted" />}</span>
       <span className="min-w-0 flex-1 break-words">
-        <span className="block" aria-live={uploading ? "off" : "polite"}>{message}</span>
+        <span className="block" aria-live="polite">{message}</span>
+        {showUploadProgress && <UploadMetrics hostId={job.host_id} sent={job.bytes} total={job.total} sample={uploading && !disconnected ? job.uploadSample : undefined} />}
         {job.note && <span className={clsx("block", job.state === "failed" ? "" : "text-muted")}>{job.note}</span>}
         {(done || uncertain) && inventory?.error && <span className="block text-muted">{inventory.error}</span>}
       </span>
-      {(uploading || paused) && (
+      {showUploadProgress && (
         <span className="mt-1 h-1.5 w-24 flex-none overflow-hidden rounded-full bg-line" role="progressbar" aria-label="Archive upload" aria-valuenow={pct}>
           <span className={clsx("block h-full", paused ? "bg-warn" : "bg-accent")} style={{ width: `${pct}%` }} />
         </span>

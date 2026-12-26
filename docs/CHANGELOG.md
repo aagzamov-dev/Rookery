@@ -2,6 +2,13 @@
 
 The release workflow copies the section for the version (e.g. `## 0.7.0`), plus any versions since the last published release, into the GitHub Release notes, which the in-app updater shows under "What's new".
 
+## 1.4.1
+
+- **Files and Docker uploads** resume from verified partial data after an SSH interruption. Follow progress, speed and estimated time remaining. If cleanup cannot be confirmed, Rookery shows the temporary file path.
+- **File transfers** keep track of uploads that started even if a later file in the batch could not start. Replacements preserve the destination group and permissions. Rookery refuses to replace setuid or setgid files.
+- **Docker imports** check the daemon and image tags again before loading. If the load reply is lost, Rookery checks the approved daemon without repeating the load.
+- **SSH login** now defaults to a key file for new logins. For saved password logins, choose **Edit → Login → Set up passwordless login** to install and verify an SSH key. Missing keys and refused agent signatures now prompt you to check your login.
+
 ## 1.4.0
 
 - **This computer:** the Database view finds running MySQL, MariaDB and PostgreSQL on standard local ports and ports published by local Docker. Set up a detected database once and reuse its saved login.

@@ -15,3 +15,8 @@ it("copies the ssh command, with -p only for other ports", () => {
   expect(connectionCommand({ address: "example.com", port: 2222, username: "deploy" })).toBe("ssh -p 2222 deploy@example.com");
   expect(connectionCommand({ address: "h", port: 22, username: "a b" })).toBe("ssh 'a b@h'");
 });
+
+it("selects the same local key in terminal even for a custom filename", () => {
+  expect(connectionCommand({ address: "example.com", port: 2222, username: "deploy", keyPath: "~/.ssh/team key" }))
+    .toBe("ssh -i '~/.ssh/team key' -p 2222 deploy@example.com");
+});

@@ -57,6 +57,14 @@ Server tools target Linux hosts: the Docker view needs Docker, and Services need
 
 Want to inspect the interface before connecting anything? [Run the local demo](#explore-with-demo-data).
 
+### Use the same SSH key in Rookery and your terminal
+
+New logins default to **Key file on this computer**. For a saved password login, open the server once to verify its fingerprint, then choose **Edit → Login → Set up passwordless login**. Select a key in `~/.ssh` or generate an Ed25519 key. A passphrase protects the private file on disk. For an encrypted OpenSSH key already loaded in your SSH agent, leave the passphrase blank.
+
+Rookery tries the key first. If needed, it uses your server password to append the public key to `~/.ssh/authorized_keys`, then verifies a fresh connection before switching this server. The original login remains available. If verification fails, the generated files and any installed public key remain available for retry.
+
+Use **Copy connection** for the terminal command, including the key path and port. Rookery leaves your SSH config and terminal host trust settings alone, so the terminal may ask you to verify the server fingerprint or unlock the key.
+
 ## Take a look
 
 ### Investigate without losing your place

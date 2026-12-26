@@ -32,6 +32,8 @@ pub enum Error {
 
     #[error("ssh error: {0}")]
     Ssh(String),
+    #[error("ssh error: {0}")]
+    SshIo(std::io::Error),
     #[error("authentication failed")]
     AuthFailed,
     #[error("host key for {host} changed (expected {expected}, got {actual})")]
@@ -51,9 +53,18 @@ pub enum Error {
     Other(String),
 }
 
+impl Error {
+    pub(crate) fn is_ssh(&self) -> bool {
+        matches!(self, Self::Ssh(_) | Self::SshIo(_))
+    }
+}
+
 impl From<russh::Error> for Error {
     fn from(e: russh::Error) -> Self {
-        Error::Ssh(e.to_string())
+        match e {
+            russh::Error::IO(io) => Self::SshIo(io),
+            other => Self::Ssh(other.to_string()),
+        }
     }
 }
 
@@ -80,7 +91,7 @@ impl Serialize for Error {
             Error::PinCooldown { .. } => "pin_cooldown",
             Error::Keychain(_) => "keychain",
             Error::Crypto => "crypto",
-            Error::Ssh(_) => "ssh",
+            Error::Ssh(_) | Error::SshIo(_) => "ssh",
             Error::AuthFailed => "auth_failed",
             Error::HostKeyChanged { .. } => "host_key_changed",
             Error::UnknownHostKey { .. } => "unknown_host_key",

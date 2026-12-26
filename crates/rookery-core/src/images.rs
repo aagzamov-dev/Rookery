@@ -321,7 +321,7 @@ pub async fn remove(conns: &ConnectionManager, sudo: &Sudo, host_id: &str, refs:
             // Any other error belongs to this image; results so far are kept. A lost connection
             // would fail every remaining image the same way, so those are not attempted.
             Err(e) => {
-                if matches!(e, Error::Ssh(_) | Error::AuthFailed) {
+                if e.is_ssh() || matches!(e, Error::AuthFailed) {
                     lost = Some(e.to_string());
                 }
                 result.failed.push(ImageFailure { reference, message: clean_message(&e.to_string()) });

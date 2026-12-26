@@ -1,9 +1,9 @@
 //! "Import images": a `.tar` / `.tar.gz` made by `docker save`, loaded with `docker load -i`.
 //!
 //! Inspect and hash the archive locally, then show the destination's free space and tag conflicts.
-//! The confirmed job stages remote uploads privately, verifies the bytes and checks for new
-//! conflicts before calling `docker load`. If the load result is lost, inventory can show which
-//! images are present. Keep the staged file in that case because Docker may still be reading it.
+//! The confirmed job stages remote uploads privately and verifies the bytes, Docker daemon, and
+//! tag conflicts before calling `docker load`. If the load result is lost, inventory on that daemon
+//! can show which images are present. Keep the staged file because Docker may still be reading it.
 //! Local imports revalidate the source and pass its path to Docker as one argument.
 
 use std::collections::{BTreeSet, HashMap};
@@ -24,7 +24,7 @@ use ts_rs::TS;
 use crate::collectors::valid_image_ref;
 use crate::db::Db;
 use crate::images::{clean_message, sh_quote, DockerImage};
-use crate::sftp::{Sftp, UploadDestination, UploadProgress};
+use crate::sftp::{transport_failed, Sftp, UploadDestination, UploadProgress, UploadStaging};
 use crate::ssh::{exec, ConnectionManager, SshHandle};
 use crate::sudo::Sudo;
 use crate::{new_id, CoreEvent, Error, Result};
@@ -990,13 +990,18 @@ struct ImportDestination {
     sudo: bool,
 }
 
+struct ImportApproval {
+    inventory: TagInventory,
+    daemon_id: Option<String>,
+}
+
 struct ImportPreviewReceipt {
     host_id: String,
     destination: Option<ImportDestination>,
     path: String,
     archive: InspectedArchive,
     expires: Instant,
-    approved_inventory: Option<TagInventory>,
+    approval: Option<ImportApproval>,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -1007,8 +1012,10 @@ pub struct ImageImportJob {
     pub path: String,
     /// running | done | failed | cancelled | unknown
     pub state: String,
-    /// While running: checking | uploading | paused | verifying_upload | loading | verifying_images
+    /// While running: checking | uploading | paused | resuming | verifying_upload | loading | verifying_images
     pub phase: String,
+    #[ts(optional = nullable)]
+    pub retry_attempt: Option<u32>,
     /// Bytes uploaded so far (servers only).
     #[ts(type = "number")]
     pub bytes: u64,
@@ -1089,6 +1096,7 @@ pub struct ImageImports {
     events: broadcast::Sender<CoreEvent>,
     /// Running jobs: id → (cancel flag, host). The slot stays occupied through staging cleanup.
     running: Mutex<HashMap<String, (Arc<AtomicBool>, String)>>,
+    status: Mutex<Vec<ImageImportJob>>,
     previews: Mutex<HashMap<String, ImportPreviewReceipt>>,
     /// Set while the app locks: no job starts.
     stopping: AtomicBool,
@@ -1098,7 +1106,7 @@ impl ImageImports {
     pub fn new(db: Arc<Db>, conns: Arc<ConnectionManager>, sudo: Arc<Sudo>, sftp: Arc<Sftp>, events: broadcast::Sender<CoreEvent>) -> Self {
         Self {
             db, conns, sudo, sftp, events,
-            running: Default::default(), previews: Default::default(), stopping: AtomicBool::new(false),
+            running: Default::default(), status: Default::default(), previews: Default::default(), stopping: AtomicBool::new(false),
         }
     }
 
@@ -1136,7 +1144,7 @@ impl ImageImports {
         let preview = ImageImportPreview { id: id.clone(), info: archive.info.clone() };
         previews.insert(id, ImportPreviewReceipt {
             host_id: host_id.to_owned(), destination, path: path.to_owned(), archive,
-            expires: now + PREVIEW_TTL, approved_inventory: None,
+            expires: now + PREVIEW_TTL, approval: None,
         });
         Ok(preview)
     }
@@ -1157,27 +1165,67 @@ impl ImageImports {
             self.validate_destination(&preview.host_id, preview.destination.as_ref())?;
             preview.archive.info.clone()
         };
-        let space = self.check_space(host_id, info.file_bytes, info.tar_bytes).await?;
+        let lease = if host_id == crate::computer::ID { None } else { Some(self.conns.acquire(host_id).await?) };
+        let h = match &lease {
+            Some(lease) => Some(lease.handle().await?),
+            None => None,
+        };
+        let space = match &h {
+            Some(h) => self.space_report(h, host_id, info.file_bytes, info.tar_bytes).await?,
+            None => ImportSpaceReport::unchecked(),
+        };
         // The inventory used to warn about replacements also forms the approval baseline.
-        let images = if space.problem.is_none() {
-            crate::images::list(&self.conns, &self.sudo, host_id).await?
+        let (images, approval) = if space.problem.is_none() {
+            let daemon_id = match &h {
+                Some(h) => Some(self.docker_daemon_id(h, host_id).await?),
+                None => None,
+            };
+            let images = crate::images::list(&self.conns, &self.sudo, host_id).await?;
+            if let (Some(h), Some(daemon_id)) = (&h, &daemon_id) {
+                self.verify_docker_daemon(h, host_id, daemon_id).await?;
+            }
+            let inventory = image_tags(
+                &expected_tags(&info), images.iter().map(|image| (image.reference.clone(), image.id.clone())),
+            );
+            (images, Some(ImportApproval { inventory, daemon_id }))
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         let mut previews = self.previews.lock();
         let preview = previews.get_mut(preview_id)
             .filter(|preview| preview.expires > Instant::now())
             .ok_or_else(expired_preview)?;
         self.validate_destination(&preview.host_id, preview.destination.as_ref())?;
-        preview.approved_inventory = space.problem.is_none().then(|| image_tags(
-            &expected_tags(&info), images.iter().map(|image| (image.reference.clone(), image.id.clone())),
-        ));
+        preview.approval = approval;
         Ok(ImageImportPreflight { space, images })
     }
 
     fn validate_destination(&self, host_id: &str, approved: Option<&ImportDestination>) -> Result<()> {
         if approved.is_some_and(|approved| !approved.ssh.matches(&self.db) || approved.sudo != self.sudo.state(host_id).enabled) {
             return Err(Error::Other("The destination changed since the archive was selected. Open a new import preview.".into()));
+        }
+        Ok(())
+    }
+
+    async fn docker_daemon_id(&self, h: &SshHandle, host_id: &str) -> Result<String> {
+        const MARKER: &str = "ROOKERY-DOCKER-ID:";
+        let format = sh_quote(&format!("{MARKER}{{{{json .ID}}}}"));
+        let out = self.sudo.exec_docker(h, host_id, &format!("info --format {format}"), Duration::from_secs(30)).await?;
+        if out.exit.is_none() {
+            return Err(Error::Ssh("connection lost while identifying the Docker daemon".into()));
+        }
+        let mut values = out.stdout.lines().filter_map(|line| line.trim().strip_prefix(MARKER));
+        let id = match (out.exit, values.next(), values.next()) {
+            (Some(0), Some(value), None) => serde_json::from_str::<String>(value).ok(),
+            _ => None,
+        };
+        id.filter(|id| !id.is_empty() && !id.chars().any(|c| c.is_whitespace() || c.is_control()))
+            .ok_or_else(|| Error::Other("Could not verify the Docker daemon identity. Open a new import preview.".into()))
+    }
+
+    async fn verify_docker_daemon(&self, h: &SshHandle, host_id: &str, approved: &str) -> Result<()> {
+        if self.docker_daemon_id(h, host_id).await? != approved {
+            return Err(Error::Other("The Docker daemon changed since preflight. Open a new import preview.".into()));
         }
         Ok(())
     }
@@ -1214,21 +1262,30 @@ impl ImageImports {
 
     /// Docker's data folder and its filesystem; `Unknown` when `docker info` does not answer.
     async fn probe_docker_root(&self, h: &SshHandle, host_id: &str) -> Result<DockerProbe> {
-        let ctx = exec(h, "c=$(docker context show 2>/dev/null); printf 'ROOKERY-CTX:%s\\nROOKERY-HOST:%s\\n' \"$c\" \"${DOCKER_HOST:-}\"", Duration::from_secs(20)).await;
-        if let Some(what) = ctx.ok().and_then(|o| parse_context_probe(&o.stdout)) {
+        let ctx = exec(h, "c=$(docker context show 2>/dev/null); printf 'ROOKERY-CTX:%s\\nROOKERY-HOST:%s\\n' \"$c\" \"${DOCKER_HOST:-}\"", Duration::from_secs(30)).await?;
+        if ctx.exit.is_none() {
+            return Err(Error::Ssh("connection lost while checking the Docker context".into()));
+        }
+        if let Some(what) = parse_context_probe(&ctx.stdout) {
             return Ok(DockerProbe::Elsewhere(what));
         }
         let out = match self.sudo.exec_docker(h, host_id, &format!("info --format {}", sh_quote("{{.DockerRootDir}}")), Duration::from_secs(30)).await {
             Ok(o) if o.exit == Some(0) => o,
+            Ok(o) if o.exit.is_none() => return Err(Error::Ssh("connection lost while checking Docker storage".into())),
             Ok(_) => return Ok(DockerProbe::Unknown),
             // A refused sudo password must be seen, not skipped.
             Err(e) if self.sudo.state(host_id).error.is_some() => return Err(e),
+            Err(e) if transport_failed(&e) => return Err(e),
             Err(_) => return Ok(DockerProbe::Unknown),
         };
         let Some(root) = out.stdout.lines().map(str::trim).rev().find(|l| l.starts_with('/') && !l.chars().any(char::is_control)) else {
             return Ok(DockerProbe::Unknown);
         };
-        let fs = exec(h, &format!("df -Pk {} 2>&1", sh_quote(root)), Duration::from_secs(20)).await.ok().and_then(|o| if o.exit == Some(0) { parse_df(&o.stdout) } else { None });
+        let disk = exec(h, &format!("df -Pk {} 2>&1", sh_quote(root)), Duration::from_secs(30)).await?;
+        if disk.exit.is_none() {
+            return Err(Error::Ssh("connection lost while checking Docker free space".into()));
+        }
+        let fs = (disk.exit == Some(0)).then(|| parse_df(&disk.stdout)).flatten();
         Ok(DockerProbe::Root(root.to_string(), fs))
     }
 
@@ -1249,7 +1306,7 @@ impl ImageImports {
                 .filter(|preview| preview.host_id == req.host_id && preview.expires > Instant::now())
                 .ok_or_else(expired_preview)?;
             self.validate_destination(&preview.host_id, preview.destination.as_ref())?;
-            if preview.approved_inventory.is_none() {
+            if preview.approval.is_none() {
                 return Err(Error::Other("Check the destination before starting the import.".into()));
             }
             let metadata = std::fs::metadata(&preview.path)
@@ -1270,6 +1327,7 @@ impl ImageImports {
                 path: receipt.path.clone(),
                 state: "running".into(),
                 phase: "checking".into(),
+                retry_attempt: None,
                 bytes: 0,
                 total: receipt.archive.info.file_bytes,
                 loaded: Vec::new(),
@@ -1279,10 +1337,8 @@ impl ImageImports {
             };
             this.emit(&initial);
             // Shared with the worker so the cleanup still knows the file if the worker panics.
-            let temp: Arc<Mutex<Option<String>>> = Default::default();
+            let temp: Arc<Mutex<Option<UploadStaging>>> = Default::default();
             let destination = receipt.destination.clone();
-            // One session for the whole job, cleanup included: it stays open even if every other user lets go.
-            let hold = if req.host_id == crate::computer::ID { None } else { until_cancelled(this.conns.acquire(&req.host_id), &cancel).await.and_then(|r| r.ok()) };
             let worker = {
                 let (this, cancel, temp, mut job) = (this.clone(), cancel.clone(), temp.clone(), initial.clone());
                 tokio::spawn(async move {
@@ -1310,18 +1366,23 @@ impl ImageImports {
             };
             // An unconfirmed remote load may still need the staged archive.
             let leftover = temp.lock().take();
-            if let Some(path) = leftover {
+            if let Some(UploadStaging::Possible(path)) = &leftover {
+                job.add_note(&format!("A temporary archive may remain at {path}."));
+            }
+            if let Some(UploadStaging::Confirmed(path)) = leftover {
                 if job.state == "unknown" {
                     job.add_note(&format!("The archive remains at {path}. Remove it once any server-side load finishes."));
                 } else if this.validate_destination(&req.host_id, destination.as_ref()).is_err() {
                     job.add_note(&format!("The server settings changed. The temporary file {path} may still be on the original server."));
+                } else if !this.conns.has_live_transport(&req.host_id) {
+                    job.add_note(&format!("The connection is closed. The temporary file {path} may still be on the server."));
                 } else if let Err(e) = this.sftp.remove_file_best_effort(&req.host_id, &path).await {
                     let why = clean_message(&e.to_string());
                     job.add_note(&format!("The temporary file {path} could not be deleted from the server ({why}). Delete it by hand."));
                 }
             }
-            drop(hold);
             job.phase = String::new();
+            job.retry_attempt = None;
             this.running.lock().remove(&job_id);
             this.emit(&job);
         });
@@ -1368,11 +1429,28 @@ impl ImageImports {
         }
     }
 
+    /// Recover live imports and missed results without returning unrelated import history.
+    pub fn status(&self, ids: &[String]) -> Vec<ImageImportJob> {
+        self.status.lock().iter()
+            .filter(|job| job.state == "running" || ids.contains(&job.id))
+            .cloned().collect()
+    }
+
     fn emit(&self, job: &ImageImportJob) {
+        let mut status = self.status.lock();
+        status.retain(|previous| previous.id != job.id);
+        status.push(job.clone());
+        // Keep recent completions in order without evicting an active upload.
+        if status.len() > 100 {
+            if let Some(oldest) = status.iter().position(|item| item.state != "running") {
+                status.remove(oldest);
+            }
+        }
+        drop(status);
         let _ = self.events.send(CoreEvent::ImageImport { job: job.clone() });
     }
 
-    async fn run(&self, receipt: ImportPreviewReceipt, cancel: &Arc<AtomicBool>, job: &mut ImageImportJob, temp: &Mutex<Option<String>>) -> Result<Outcome> {
+    async fn run(&self, receipt: ImportPreviewReceipt, cancel: &Arc<AtomicBool>, job: &mut ImageImportJob, temp: &Mutex<Option<UploadStaging>>) -> Result<Outcome> {
         macro_rules! stoppable {
             ($f:expr) => {
                 match until_cancelled($f, cancel).await {
@@ -1392,9 +1470,40 @@ impl ImageImports {
             return self.load_local(&receipt.path, cancel, job).await;
         }
 
-        let lease = stoppable!(self.conns.acquire(host_id))?;
-        let h = stoppable!(lease.handle())?;
-        let space = stoppable!(self.space_report(&h, host_id, info.file_bytes, info.tar_bytes))?;
+        let destination = receipt.destination.as_ref().ok_or_else(expired_preview)?;
+        let approval = receipt.approval.as_ref().ok_or_else(expired_preview)?;
+        let daemon_id = approval.daemon_id.as_deref().ok_or_else(expired_preview)?;
+        let lease = self.sftp.acquire_upload_lease(&destination.ssh, cancel, |attempt| {
+            job.retry_attempt = attempt;
+            job.phase = "paused".into();
+            self.emit(job);
+        }).await?;
+        job.phase = "checking".into();
+        job.retry_attempt = None;
+        self.emit(job);
+        let mut attempt = 0;
+        let space = loop {
+            self.validate_destination(host_id, Some(destination))?;
+            let result = stoppable!(async {
+                let h = lease.handle().await?;
+                self.verify_docker_daemon(&h, host_id, daemon_id).await?;
+                self.space_report(&h, host_id, info.file_bytes, info.tar_bytes).await
+            });
+            match result {
+                Ok(space) => break space,
+                Err(error) if transport_failed(&error) => {
+                    stoppable!(self.sftp.retry_upload_step(&destination.ssh, cancel, &mut attempt, error, |n| {
+                        job.phase = "paused".into();
+                        job.retry_attempt = Some(n);
+                        self.emit(job);
+                    }))?;
+                    job.retry_attempt = None;
+                    job.phase = "checking".into();
+                    self.emit(job);
+                }
+                Err(error) => return Err(error),
+            }
+        };
         if let Some(problem) = space.problem {
             return Err(Error::Other(problem));
         }
@@ -1407,20 +1516,29 @@ impl ImageImports {
         job.phase = "uploading".into();
         self.emit(job);
         let sent = self.sftp.put_verified_file(
-            host_id, Path::new(&receipt.path), &remote, receipt.archive.hash, cancel,
+            &destination.ssh, &lease, Path::new(&receipt.path), &remote, receipt.archive.hash, cancel,
             |progress| {
+                job.retry_attempt = None;
                 match progress {
-                    UploadProgress::Sending(bytes) => {
-                        if bytes == 0 {
-                            let mut owned = temp.lock();
-                            if owned.is_none() {
-                                *owned = Some(remote.clone());
-                            }
-                        }
+                    UploadProgress::CreatingStage => {
+                        *temp.lock() = Some(UploadStaging::Possible(remote.clone()));
+                        return;
+                    }
+                    UploadProgress::StageNotCreated => {
+                        *temp.lock() = None;
+                        return;
+                    }
+                    UploadProgress::Staged => {
+                        *temp.lock() = Some(UploadStaging::Confirmed(remote.clone()));
+                        return;
+                    }
+                    UploadProgress::Resuming => job.phase = "resuming".into(),
+                    UploadProgress::Sending(bytes) | UploadProgress::Checkpoint(bytes) => {
                         job.phase = "uploading".into();
                         job.bytes = bytes;
                     }
-                    UploadProgress::Paused(bytes) => {
+                    UploadProgress::Paused(bytes, attempt) => {
+                        job.retry_attempt = Some(attempt);
                         job.phase = "paused".into();
                         job.bytes = bytes;
                     }
@@ -1432,31 +1550,42 @@ impl ImageImports {
                 self.emit(job);
             },
         ).await?;
-        if !sent {
+        let Some(uploaded) = sent else {
             job.add_note("The upload was stopped before loading into Docker.");
             return Ok(Outcome::Cancelled);
-        }
+        };
 
-        let approved = receipt.approved_inventory.as_ref().ok_or_else(expired_preview)?;
-        loop {
-            self.validate_destination(host_id, receipt.destination.as_ref())?;
-            let check = stoppable!(self.check_before_load(&lease, job, approved, info.tar_bytes));
+        let mut attempt = 0;
+        let h = loop {
+            self.validate_destination(host_id, Some(destination))?;
+            let check = stoppable!(async {
+                let conn = self.sftp.check_verified_upload(&destination.ssh, &lease, &remote, &uploaded).await?;
+                let h = conn.handle.clone();
+                self.check_before_load(&h, job, &approval.inventory, daemon_id, info.tar_bytes).await?;
+                if h.is_closed() {
+                    return Err(Error::Ssh("connection lost before loading the archive".into()));
+                }
+                Ok(h)
+            });
             match check {
-                Ok(()) => break,
-                Err(e) if matches!(&e, Error::Ssh(_)) && lease.handle().await.is_err() => {
-                    job.phase = "paused".into();
-                    self.emit(job);
-                    if !self.sftp.wait_for_upload_connection(host_id, cancel).await? {
-                        return Ok(Outcome::Cancelled);
-                    }
+                Ok(h) => break h,
+                Err(error) if transport_failed(&error) => {
+                    stoppable!(self.sftp.retry_upload_step(&destination.ssh, cancel, &mut attempt, error, |n| {
+                        job.phase = "paused".into();
+                        job.retry_attempt = Some(n);
+                        self.emit(job);
+                    }))?;
+                    job.retry_attempt = None;
                     job.phase = "verifying_upload".into();
                     self.emit(job);
                 }
-                Err(e) => return Err(e),
+                Err(error) => return Err(error),
             }
+        };
+        self.validate_destination(host_id, Some(destination))?;
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(Outcome::Cancelled);
         }
-        let h = stoppable!(lease.handle())?;
-        self.validate_destination(host_id, receipt.destination.as_ref())?;
         job.phase = "loading".into();
         self.emit(job);
 
@@ -1472,20 +1601,20 @@ impl ImageImports {
                 Ok(Outcome::Done)
             }
             Ok(out) if out.exit.is_some() => Err(Error::Other(clean_message(&out.stdout))),
-            Err(e) if !matches!(e, Error::Ssh(_)) => Err(e),
+            Err(e) if !e.is_ssh() => Err(e),
             result => {
                 if let Err(error) = result {
                     job.add_note(&format!("Lost the Docker load result ({error})."));
                 }
-                self.reconcile_load(job, info, receipt.destination.as_ref(), cancel).await;
+                self.reconcile_load(job, info, destination, daemon_id, &lease, cancel).await;
                 Ok(Outcome::Unknown)
             }
         }
     }
 
-    async fn check_before_load(&self, lease: &crate::ssh::Lease, job: &ImageImportJob, approved: &TagInventory, tar_bytes: u64) -> Result<()> {
-        let h = lease.handle().await?;
-        if let DockerProbe::Root(root, Some(fs)) = self.probe_docker_root(&h, &job.host_id).await? {
+    async fn check_before_load(&self, h: &SshHandle, job: &ImageImportJob, approved: &TagInventory, daemon_id: &str, tar_bytes: u64) -> Result<()> {
+        self.verify_docker_daemon(h, &job.host_id, daemon_id).await?;
+        if let DockerProbe::Root(root, Some(fs)) = self.probe_docker_root(h, &job.host_id).await? {
             // The staged archive already occupies its disk space. Check the remaining Docker need.
             let needed = tar_bytes.saturating_mul(2).saturating_add(margin(tar_bytes));
             if fs.free < needed {
@@ -1495,14 +1624,14 @@ impl ImageImports {
                 )));
             }
         }
-        let current = self.remote_inventory(&h, job).await?;
+        let current = self.remote_inventory(h, job).await?;
         let changed = changed_replacements(&job.expected, approved, &current);
         if let Some(first) = changed.first() {
             return Err(Error::Other(format!(
                 "Docker tags changed since confirmation (including {first}). Open a new import preview to review the current replacements."
             )));
         }
-        Ok(())
+        self.verify_docker_daemon(h, &job.host_id, daemon_id).await
     }
 
     async fn remote_inventory(&self, h: &SshHandle, job: &ImageImportJob) -> Result<TagInventory> {
@@ -1518,17 +1647,31 @@ impl ImageImports {
             .map(|row| (format!("{}:{}", row.repository, row.tag), row.id))))
     }
 
-    async fn reconcile_load(&self, job: &mut ImageImportJob, info: &ImageArchiveInfo, destination: Option<&ImportDestination>, cancel: &AtomicBool) {
+    async fn reconcile_load(&self, job: &mut ImageImportJob, info: &ImageArchiveInfo, destination: &ImportDestination, daemon_id: &str, lease: &crate::ssh::Lease, cancel: &AtomicBool) {
         job.phase = "verifying_images".into();
         self.emit(job);
         let lookup = async {
-            if !self.sftp.wait_for_upload_connection(&job.host_id, cancel).await? {
-                return Ok(None);
+            let mut attempt = 0;
+            loop {
+                if !self.sftp.wait_for_upload_connection(&destination.ssh, cancel).await? {
+                    return Ok::<Option<TagInventory>, Error>(None);
+                }
+                self.validate_destination(&job.host_id, Some(destination))?;
+                let result = async {
+                    let h = lease.handle().await?;
+                    self.verify_docker_daemon(&h, &job.host_id, daemon_id).await?;
+                    let inventory = self.remote_inventory(&h, job).await?;
+                    self.verify_docker_daemon(&h, &job.host_id, daemon_id).await?;
+                    Ok(inventory)
+                }.await;
+                match result {
+                    Ok(inventory) => return Ok(Some(inventory)),
+                    Err(error) => self.sftp.retry_upload_step(&destination.ssh, cancel, &mut attempt, error, |n| {
+                        job.retry_attempt = Some(n);
+                        self.emit(job);
+                    }).await?,
+                }
             }
-            self.validate_destination(&job.host_id, destination)?;
-            let lease = self.conns.acquire(&job.host_id).await?;
-            let h = lease.handle().await?;
-            self.remote_inventory(&h, job).await.map(Some)
         };
         match until_cancelled(lookup, cancel).await {
             Some(Ok(Some(inventory))) => {
@@ -1594,6 +1737,9 @@ async fn until_cancelled_after<F: Future>(fut: F, cancel: &AtomicBool, grace: Du
 async fn probe_upload_dir(h: &SshHandle) -> Result<(String, Option<Fs>)> {
     let script = format!("d={DEFAULT_UPLOAD_DIR}; if [ ! -d \"$d\" ] || [ ! -w \"$d\" ]; then d=\"$HOME\"; fi; printf '{DIR_MARK}%s\\n' \"$d\"; df -Pk \"$d\" 2>&1");
     let out = exec(h, &script, Duration::from_secs(20)).await?;
+    if out.exit.is_none() {
+        return Err(Error::Ssh("connection lost while checking upload space".into()));
+    }
     parse_upload_probe(&out.stdout)
 }
 
@@ -1695,6 +1841,7 @@ pub(crate) async fn exercise_interrupted_import(core: &crate::Core, host_id: &st
 
 #[cfg(test)]
 mod tests {
+    mod recovery;
     use super::*;
     use std::io::Write;
 
@@ -2170,8 +2317,43 @@ mod tests {
     }
 
     #[test]
+    fn import_status_recovers_active_jobs_and_requested_results_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        let imports = &core.image_imports;
+        let mut job = ImageImportJob {
+            id: "live".into(), host_id: "h".into(), path: "p".into(), state: "running".into(),
+            phase: "uploading".into(), retry_attempt: None, bytes: 0, total: 10,
+            loaded: vec![], expected: vec![], error: None, note: None,
+        };
+        imports.emit(&job);
+        job.phase = "paused".into();
+        job.bytes = 5;
+        imports.emit(&job);
+        let active = imports.status(&[]);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].phase, "paused");
+        assert_eq!(active[0].bytes, 5);
+        job.state = "done".into();
+        for n in 0..105 {
+            job.id = format!("old-{n}");
+            imports.emit(&job);
+        }
+        assert_eq!(imports.status(&["old-0".into()]).len(), 1);
+        job.id = "live".into();
+        job.state = "unknown".into();
+        job.note = Some("Archive remains at /tmp/file.tar".into());
+        imports.emit(&job);
+        assert!(imports.status(&[]).is_empty());
+        let result = imports.status(&[job.id.clone()]);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].state, "unknown");
+        assert_eq!(result[0].note, job.note);
+    }
+
+    #[test]
     fn job_notes_accumulate() {
-        let mut j = ImageImportJob { id: "j".into(), host_id: "h".into(), path: "p".into(), state: "running".into(), phase: String::new(), bytes: 0, total: 0, loaded: vec![], expected: vec![], error: None, note: None };
+        let mut j = ImageImportJob { id: "j".into(), host_id: "h".into(), path: "p".into(), state: "running".into(), phase: String::new(), retry_attempt: None, bytes: 0, total: 0, loaded: vec![], expected: vec![], error: None, note: None };
         j.add_note("One.");
         j.add_note("Two.");
         assert_eq!(j.note.as_deref(), Some("One. Two."));
@@ -2422,7 +2604,9 @@ mod tests {
         assert_eq!(original.len(), changed.len());
         let p = write_tmp(dir.path(), "a.tar", &original);
         let preview = imports.inspect(host_id, p.to_str().unwrap()).await.unwrap();
-        imports.previews.lock().get_mut(&preview.id).unwrap().approved_inventory = Some(TagInventory::new());
+        imports.previews.lock().get_mut(&preview.id).unwrap().approval = Some(ImportApproval {
+            inventory: TagInventory::new(), daemon_id: None,
+        });
         std::fs::write(p, changed).unwrap();
         let mut rx = core.subscribe_events();
         imports.start(ImageImportRequest { host_id: host_id.into(), preview_id: preview.id.clone() }).unwrap();

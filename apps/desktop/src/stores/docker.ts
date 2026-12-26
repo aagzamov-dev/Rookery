@@ -9,6 +9,7 @@ import type { SudoState } from "../ipc/bindings/SudoState";
 import { api, asCoreError } from "../ipc/api";
 import { matchedImportRefs } from "../features/docker/images";
 import { useSessions } from "./sessions";
+import { sampleUpload, type UploadSample } from "./uploadProgress";
 
 export interface HostDocker {
   containers: Container[];
@@ -181,8 +182,10 @@ export const useImageExports = create<ImageExportsState>((set) => ({
     }),
 }));
 
+export type ImageImportProgress = ImageImportJob & { uploadSample?: UploadSample };
+
 interface ImageImportsState {
-  jobs: Record<string, ImageImportJob>;
+  jobs: Record<string, ImageImportProgress>;
   /** Per server: what the last finished import loaded, so the list shows it first. */
   recent: Record<string, string[]>;
   received: (job: ImageImportJob) => void;
@@ -199,8 +202,11 @@ export const useImageImports = create<ImageImportsState>((set, get) => ({
   recent: {},
   show: (hostId, refs) => set((s) => ({ recent: { ...s.recent, [hostId]: refs } })),
   received: (job) => {
-    const first = get().jobs[job.id]?.state !== job.state && job.state !== "running";
-    set((s) => ({ jobs: { ...s.jobs, [job.id]: job } }));
+    const previous = get().jobs[job.id];
+    const first = previous?.state !== job.state && job.state !== "running";
+    const uploading = job.state === "running" && job.phase === "uploading";
+    const progress = uploading ? { ...job, uploadSample: sampleUpload(job.bytes, previous?.uploadSample) } : job;
+    set((s) => ({ jobs: { ...s.jobs, [job.id]: progress } }));
     // The images list is read again once, when the job ends: imported images show up (a cancelled
     // or failed load may also have added some). A list that was never opened loads on first open.
     const session = useSessions.getState().byHost[job.host_id];

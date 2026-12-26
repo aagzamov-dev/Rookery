@@ -3,14 +3,14 @@ import clsx from "clsx";
 import { AlertTriangle, Check, Download, Upload, X } from "lucide-react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { api, asCoreError } from "../../ipc/api";
-import { editKey, useFiles } from "../../stores/files";
+import { editKey, useFiles, type FileTransfer } from "../../stores/files";
+import { UploadMetrics, uploadPercent, useUploadPauseLabel } from "../../ui/UploadMetrics";
 import { bytes } from "../../ui/format";
 
 /** Uploads/downloads in progress plus "edit locally" sync results for one server. */
 export function TransfersStrip({ hostId, activeUploadsOnly = false }: { hostId: string; activeUploadsOnly?: boolean }) {
   const transfers = useFiles((s) => s.transfers);
   const edits = useFiles((s) => s.edits);
-  const dismissTransfer = useFiles((s) => s.dismissTransfer);
   const dismissEdit = useFiles((s) => s.dismissEdit);
   const setEdit = useFiles((s) => s.setEdit);
 
@@ -62,41 +62,59 @@ export function TransfersStrip({ hostId, activeUploadsOnly = false }: { hostId: 
           </div>
         );
       })}
-      {mine.map((t) => {
-        const active = t.state === "running" || t.state === "paused" || t.state === "verifying";
-        const pct = t.total ? Math.min(100, (100 * t.bytes) / t.total) : t.state === "done" ? 100 : 0;
-        return (
-          <div key={t.id} className="flex flex-col gap-1">
-            <div className="flex items-center gap-2 text-xs">
-              {t.upload ? <Upload size={12} className="text-muted" /> : <Download size={12} className="text-muted" />}
-              <span className="min-w-0 flex-1 truncate">{t.name}</span>
-              <span className={clsx(t.state === "failed" ? "text-[#FFA8A8]" : "text-muted")}>
-                {t.state === "running" && `${bytes(t.bytes)} / ${bytes(t.total)}`}
-                {t.state === "paused" && `Paused · waiting for server · ${bytes(t.bytes)} / ${bytes(t.total)}`}
-                {t.state === "verifying" && "Verifying upload…"}
-                {t.state === "done" && "Done"}
-                {t.state === "failed" && (t.error ?? "Failed")}
-                {t.state === "cancelled" && (t.error ?? "Cancelled")}
-              </span>
-              <button
-                aria-label={active ? "Cancel" : "Dismiss"}
-                onClick={() => {
-                  if (active) void api.transferCancel(t.id);
-                  else dismissTransfer(t.id);
-                }}
-                className="text-muted hover:text-text"
-              >
-                <X size={12} />
-              </button>
-            </div>
-            {active && (
-              <div className="h-1 rounded bg-line">
-                <div className="h-1 rounded bg-accent transition-[width]" style={{ width: `${pct}%` }} />
-              </div>
-            )}
+      {mine.map((transfer) => <FileTransferRow key={transfer.id} transfer={transfer} />)}
+    </div>
+  );
+}
+
+function FileTransferRow({ transfer }: { transfer: FileTransfer }) {
+  const { id, host_id: hostId, name, upload, state, upload_phase: phase, retry_attempt: retryAttempt, bytes: sent, total, error, uploadSample } = transfer;
+  const dismiss = useFiles((s) => s.dismissTransfer);
+  const pauseLabel = useUploadPauseLabel(hostId, retryAttempt);
+  const active = state === "running" || state === "paused" || state === "verifying";
+  const sending = state === "running" && (phase == null || phase === "uploading");
+  const showUploadProgress = upload && (sending || state === "paused" || (state === "running" && phase === "resuming"));
+  const percent = uploadPercent(sent, total);
+  const status = state === "paused" ? pauseLabel
+    : state === "verifying" ? "Verifying upload…"
+    : state === "done" ? "Done"
+    : state === "failed" ? (error ?? "Failed")
+    : state === "cancelled" ? (error ?? "Cancelled")
+    : !upload ? `${bytes(sent)} / ${bytes(total)}`
+    : phase === "preparing" ? "Preparing upload…"
+    : phase === "resuming" ? "Resuming upload…"
+    : phase === "publishing" ? "Publishing upload…"
+    : "Uploading";
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex items-start gap-2 text-xs">
+        {upload ? <Upload size={12} className="mt-0.5 shrink-0 text-muted" /> : <Download size={12} className="mt-0.5 shrink-0 text-muted" />}
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-baseline gap-x-2">
+            <span className="min-w-0 flex-1 basis-16 truncate" title={name}>{name}</span>
+            <span aria-live={upload ? "polite" : "off"} className={clsx("min-w-0 break-words", state === "failed" ? "text-[#FFA8A8]" : "text-muted")}>
+              {status}
+            </span>
           </div>
-        );
-      })}
+          {state === "done" && error && <div role="status" className="break-words text-warn">{error}</div>}
+          {showUploadProgress && <UploadMetrics hostId={hostId} sent={sent} total={total} sample={sending ? uploadSample : undefined} />}
+        </div>
+        <button
+          aria-label={active ? "Cancel" : "Dismiss"}
+          onClick={() => {
+            if (active) void api.transferCancel(id);
+            else dismiss(id);
+          }}
+          className="mt-0.5 shrink-0 text-muted hover:text-text"
+        >
+          <X size={12} />
+        </button>
+      </div>
+      {(showUploadProgress || (!upload && active)) && (
+        <div className="h-1 overflow-hidden rounded bg-line" role="progressbar" aria-label={upload ? `Upload ${name}` : `Download ${name}`} aria-valuenow={percent}>
+          <div className={clsx("h-full rounded", state === "paused" ? "bg-warn" : "bg-accent")} style={{ width: `${percent}%` }} />
+        </div>
+      )}
     </div>
   );
 }

@@ -173,6 +173,17 @@ it("keeps cached images browsable offline and refreshes them after reconnect", a
   expect(findButton("Import…")?.disabled).toBe(false);
 });
 
+it("does not attribute matching tags from another daemon to an unconfirmed load", async () => {
+  useImageImports.getState().received({
+    ...importJob, state: "unknown", phase: "", loaded: [], note: "The Docker daemon changed since preflight.",
+  });
+  await render();
+  expect(element.textContent).toContain("Import result unknown");
+  expect(element.textContent).not.toContain("Expected images are present");
+  expect(findButton("View imported images")).toBeUndefined();
+  expect(findButton("Review import again")).toBeDefined();
+});
+
 it("opens a fresh preview before retrying an unconfirmed Docker load", async () => {
   useImageImports.getState().received({ ...importJob, state: "unknown", phase: "", loaded: ["app:2"] });
   await render();

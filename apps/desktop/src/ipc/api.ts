@@ -3,6 +3,7 @@
 import { askConfirm } from "../stores/dialogs";
 import { COMPUTER_ID } from "../features/local/target";
 import { invoke } from "@tauri-apps/api/core";
+import { fileRecovery, imageRecovery } from "./uploadRecovery";
 import type { CoreEvent } from "./bindings/CoreEvent";
 import type { Transfer } from "./bindings/Transfer";
 import type { BackupInfo } from "./bindings/BackupInfo";
@@ -33,6 +34,7 @@ import type { ImageExportRequest } from "./bindings/ImageExportRequest";
 import type { ImageImportPreflight } from "./bindings/ImageImportPreflight";
 import type { ImageImportPreview } from "./bindings/ImageImportPreview";
 import type { ImageImportRequest } from "./bindings/ImageImportRequest";
+import type { ImageImportJob } from "./bindings/ImageImportJob";
 import type { ImagePruneResult } from "./bindings/ImagePruneResult";
 import type { ImageRemoveResult } from "./bindings/ImageRemoveResult";
 import type { Service } from "./bindings/Service";
@@ -140,6 +142,9 @@ export const api = {
   groupDelete: (id: string) => invoke<void>("group_delete", { id }),
   hostsList: () => invoke<Host[]>("hosts_list"),
   hostSave: (host: Host) => invoke<Host>("host_save", { host }),
+  systemKeys: () => invoke<string[]>("system_keys"),
+  setupPasswordless: (host: Host, identity: Identity, keyName: string | null, passphrase: string, password: string, confirmed: boolean) =>
+    invoke<string>("setup_passwordless", { hostId: host.id, updatedAt: host.updated_at, identityId: identity.id, username: identity.username, keyName, passphrase, password, confirmed }),
   hostDelete: (id: string) => invoke<void>("host_delete", { id }),
   hostTrustKey: (hostId: string, fingerprint: string) => invoke<void>("host_trust_key", { hostId, fingerprint }),
   identitiesList: () => invoke<Identity[]>("identities_list"),
@@ -269,7 +274,7 @@ export const api = {
   sftpDelete: (hostId: string, path: string, isDir: boolean, recursive: boolean, confirmed = false) =>
     remoteChange<void>("sftp_delete", { hostId, path, isDir, recursive }, `Delete ${path}`, confirmed),
   sftpUpload: (hostId: string, localPaths: string[], remoteDir: string) =>
-    remoteChange<string[]>("sftp_upload", { hostId, localPaths, remoteDir }, `Upload ${localPaths.join(", ")} → ${remoteDir}`),
+    fileRecovery.track(remoteChange<string[]>("sftp_upload", { hostId, localPaths, remoteDir }, `Upload ${localPaths.join(", ")} → ${remoteDir}`), localPaths.length),
   sftpDownload: (hostId: string, remote: string, local: string) => invoke<string>("sftp_download", { hostId, remote, local }),
   sftpClose: (hostId: string) => invoke<void>("sftp_close", { hostId }),
   transferCancel: (id: string) => invoke<void>("transfer_cancel", { id }),
@@ -297,8 +302,9 @@ export const api = {
   /** Check space and get the image inventory that the confirmation will approve. */
   dockerImageImportCheck: (hostId: string, previewId: string) => invoke<ImageImportPreflight>("docker_image_import_check", { hostId, previewId }),
   /** Upload (servers) and `docker load -i`; progress comes as `image_import` events. `confirmed` = the user accepted the import dialog (always required). Returns the job id. */
-  dockerImagesImport: (req: ImageImportRequest, confirmed: boolean) => invoke<string>("docker_images_import", { req, confirmed }),
+  dockerImagesImport: (req: ImageImportRequest, confirmed: boolean) => imageRecovery.track(invoke<string>("docker_images_import", { req, confirmed })),
   dockerImagesImportCancel: (jobId: string) => invoke<void>("docker_images_import_cancel", { jobId }),
+  dockerImagesImportStatus: (ids: string[]) => invoke<ImageImportJob[]>("docker_images_import_status", { ids }),
   servicesList: (hostId: string) => invoke<Service[]>("services_list", { hostId }),
   shellIntegrationInstall: (hostId: string, confirmed = false) => remoteChange<number>("shell_integration_install", { hostId }, "Update ~/.bashrc and ~/.zshrc", confirmed),
 

@@ -12,6 +12,7 @@ import { useTabs } from "../../stores/tabs";
 import { closeTab } from "../../app/tabActions";
 import { Button, Field, Modal, Select, TextInput } from "../../ui/primitives";
 import { useKeys } from "../../stores/keys";
+import { PasswordlessSetup } from "./PasswordlessSetup";
 import { RefreshFields } from "./RefreshFields";
 import { BUILTIN_THEMES } from "../server-tab/terminal/themes";
 
@@ -59,7 +60,7 @@ export function HostEditor({ draft, onClose }: { draft: HostDraft; onClose: () =
   // A new host starts with a new login; an existing one shows what it uses (its own or the group's).
   const [identSel, setIdentSel] = useState<string>(initial.identity_id ?? (draft.host ? INHERIT : NEW));
   const [newUser, setNewUser] = useState(draft.quick?.user ?? "");
-  const [auth, setAuth] = useState<AuthKind>("password");
+  const [auth, setAuth] = useState<AuthKind>("key_file");
   const [secret, setSecret] = useState("");
   const [keyPath, setKeyPath] = useState("~/.ssh/id_ed25519");
   const [passphrase, setPassphrase] = useState("");
@@ -67,6 +68,7 @@ export function HostEditor({ draft, onClose }: { draft: HostDraft; onClose: () =
   const customThemes = useKeys((s) => s.customThemes);
   const themeNames = [...Object.keys(BUILTIN_THEMES), ...Object.keys(customThemes)];
   const [err, setErr] = useState<string | null>(null);
+  const [setup, setSetup] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const selected = identities.find((i) => i.id === identSel);
@@ -81,8 +83,8 @@ export function HostEditor({ draft, onClose }: { draft: HostDraft; onClose: () =
     setTimeout(() => setCopied((c) => (c === what ? null : c)), 1500);
   };
 
-  /** `ssh user@host` (with -p when not 22); no password, so no master password needed. */
-  const connection = h.address.trim() && username ? connectionCommand({ address: h.address.trim(), port: h.port, username }) : "";
+  const localKey = identSel === NEW ? (auth === "key_file" ? keyPath.trim() : null) : (effective?.auth === "key_file" ? effective.key_path : null);
+  const connection = h.address.trim() && username ? connectionCommand({ address: h.address.trim(), port: h.port, username, keyPath: localKey }) : "";
   const copyConnection = async () => {
     if (!connection) return;
     try {
@@ -137,6 +139,7 @@ export function HostEditor({ draft, onClose }: { draft: HostDraft; onClose: () =
       let identityId: string | null = identSel === INHERIT ? null : identSel;
       if (identSel === NEW) {
         if (!newUser.trim()) throw new Error("Username is required.");
+        if (auth === "key_file" && !keyPath.trim()) throw new Error("Private key path is required.");
         const ident = emptyIdentity();
         ident.name = `${newUser.trim()}@${h.name.trim()}`;
         ident.username = newUser.trim();
@@ -179,6 +182,17 @@ export function HostEditor({ draft, onClose }: { draft: HostDraft; onClose: () =
     await deleteHost(draft.host.id);
     onClose();
   };
+
+  const hasChanges = h !== initial || tags !== initial.tags.join(", ") || identSel !== (initial.identity_id ?? INHERIT) || !!secret || !!sudo;
+  if (setup && effective) {
+    return <PasswordlessSetup host={initial} identity={effective} onClose={(saved) => saved ? onClose() : setSetup(false)}
+      onDone={(id) => {
+        setIdentSel(id);
+        setH(useHosts.getState().hostById(initial.id) ?? initial);
+        setSetup(false);
+        setNote("Key login verified and saved. Copy connection to use it in your terminal.");
+      }} />;
+  }
 
   return (
     <Modal
@@ -264,7 +278,7 @@ export function HostEditor({ draft, onClose }: { draft: HostDraft; onClose: () =
         </div>
         {note && <p className="m-0 text-xs text-muted">{note}</p>}
         <Field label="Identity">
-          <Select value={identSel} onChange={(e) => setIdentSel(e.target.value)}>
+          <Select value={identSel} onChange={(e) => { setIdentSel(e.target.value); setSecret(""); setSudo(""); }}>
             <option value={INHERIT}>{groupIdentity ? `Inherit from group (${groupIdentity.name})` : "Inherit from group (none set)"}</option>
             {identities.map((i) => (
               <option key={i.id} value={i.id}>
@@ -282,7 +296,7 @@ export function HostEditor({ draft, onClose }: { draft: HostDraft; onClose: () =
                 <TextInput mono value={newUser} onChange={(e) => setNewUser(e.target.value)} placeholder="deploy" />
               </Field>
               <Field label="Authentication">
-                <Select value={auth} onChange={(e) => setAuth(e.target.value as AuthKind)}>
+                <Select value={auth} onChange={(e) => { setAuth(e.target.value as AuthKind); setSecret(""); setPassphrase(""); }}>
                   <option value="password">Password</option>
                   <option value="key_file">Key file on this computer</option>
                   <option value="key_in_vault">Paste private key (stored in vault)</option>
@@ -318,6 +332,18 @@ export function HostEditor({ draft, onClose }: { draft: HostDraft; onClose: () =
           </>
         )}
 
+        {draft.host && effective?.auth === "password" && (
+          <div>
+            <Button disabled={busy || hasChanges}
+              onClick={() => setSetup(true)}>
+              <KeyRound size={14} /> Set up passwordless login
+            </Button>
+            {hasChanges && (
+              <p className="mt-2 text-xs text-muted">Save your changes and reopen this server before setup.</p>
+            )}
+          </div>
+        )}
+        {selected?.auth === "key_file" && <p className="m-0 break-all font-mono text-xs text-muted">{selected.key_path}</p>}
         {selected && (
           <Field
             label={selected.auth === "password" ? "Change password (optional)" : "Change key passphrase (optional)"}

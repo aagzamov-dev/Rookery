@@ -67,6 +67,7 @@ Migrations with `rusqlite_migration`; schema version stored in `settings`.
 
 ### 2.5 Known hosts
 - First connect: show fingerprint (SHA256), ask to trust. Changed fingerprint: block connect, big warning, "I replaced the server" path to accept.
+- Passwordless setup requires an already trusted host. It verifies key login on a fresh connection before switching the host to the new identity. The original password identity remains available. Generated keys and installed public keys remain available if verification fails.
 
 ---
 

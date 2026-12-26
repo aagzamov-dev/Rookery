@@ -143,6 +143,21 @@ pub fn host_save(s: State<'_, AppState>, host: Host) -> Result<Host> {
 }
 
 #[tauri::command]
+pub async fn system_keys(s: State<'_, AppState>) -> Result<Vec<String>> {
+    if !s.core.vault.lock().is_unlocked() { return Err(Error::VaultLocked); }
+    blocking(rookery_core::ssh::system_keys).await
+}
+
+#[tauri::command]
+pub async fn setup_passwordless(
+    s: State<'_, AppState>, host_id: String, updated_at: i64, identity_id: String, username: String,
+    key_name: Option<String>, passphrase: String, password: String, confirmed: bool,
+) -> Result<String> {
+    require_remote_change(&s, &host_id, confirmed)?;
+    s.core.connections.setup_passwordless(&host_id, updated_at, &identity_id, &username, key_name, passphrase, password).await
+}
+
+#[tauri::command]
 pub async fn host_delete(s: State<'_, AppState>, id: String) -> Result<()> {
     s.core.connections.close(&id).await;
     s.core.db.delete_host(&id)
@@ -387,6 +402,14 @@ pub async fn sftp_delete(s: State<'_, AppState>, host_id: String, path: String, 
     s.core.sftp.delete(&host_id, &path, is_dir, recursive).await
 }
 
+#[derive(Serialize)]
+pub struct UploadStartError {
+    #[serde(flatten)]
+    error: Error,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    started_ids: Vec<String>,
+}
+
 #[tauri::command]
 pub async fn sftp_upload(
     s: State<'_, AppState>,
@@ -394,18 +417,59 @@ pub async fn sftp_upload(
     local_paths: Vec<String>,
     remote_dir: String,
     confirmed: bool,
-) -> Result<Vec<String>> {
-    require_remote_change(&s, &host_id, confirmed)?;
-    let mut ids = Vec::new();
-    for p in local_paths {
-        let path = std::path::PathBuf::from(&p);
+) -> std::result::Result<Vec<String>, UploadStartError> {
+    require_remote_change(&s, &host_id, confirmed)
+        .map_err(|error| UploadStartError { error, started_ids: Vec::new() })?;
+    start_upload_batch(local_paths, |p| async {
+        let path = std::path::PathBuf::from(p);
         if path.is_dir() {
-            ids.push(s.core.sftp.upload_dir(&host_id, path, &remote_dir).await?);
+            s.core.sftp.upload_dir(&host_id, path, &remote_dir).await
         } else {
-            ids.push(s.core.sftp.upload(&host_id, path, &remote_dir).await?);
+            s.core.sftp.upload(&host_id, path, &remote_dir).await
+        }
+    }).await
+}
+
+async fn start_upload_batch<F: std::future::Future<Output = Result<String>>>(
+    paths: Vec<String>,
+    mut start: impl FnMut(String) -> F,
+) -> std::result::Result<Vec<String>, UploadStartError> {
+    let mut ids = Vec::new();
+    for path in paths {
+        match start(path).await {
+            Ok(id) => ids.push(id),
+            Err(error) => return Err(UploadStartError { error, started_ids: ids }),
         }
     }
     Ok(ids)
+}
+
+#[tokio::test]
+async fn partial_upload_error_keeps_started_ids_and_stops_at_first_failure() {
+    let paths = (1..=6).map(|n| n.to_string()).collect();
+    let mut calls = 0;
+    let result = start_upload_batch(paths, |path| {
+        calls += 1;
+        std::future::ready(if calls == 5 {
+            Err(Error::Other("transfer limit".into()))
+        } else {
+            Ok(format!("job-{path}"))
+        })
+    }).await;
+    let error = serde_json::to_value(result.unwrap_err()).unwrap();
+    assert_eq!(calls, 5);
+    assert_eq!(error["kind"], "other");
+    assert_eq!(error["message"], "transfer limit");
+    assert_eq!(error["started_ids"], serde_json::json!(["job-1", "job-2", "job-3", "job-4"]));
+}
+
+#[tokio::test]
+async fn upload_batch_preserves_success_and_first_failure_responses() {
+    let paths = vec!["a".to_string(), "b".to_string()];
+    let success = start_upload_batch(paths.clone(), |path| std::future::ready(Ok(path))).await;
+    assert_eq!(success.ok(), Some(paths.clone()));
+    let failure = start_upload_batch(paths, |_| std::future::ready(Err(Error::VaultLocked))).await;
+    assert_eq!(serde_json::to_value(failure.unwrap_err()).unwrap(), serde_json::to_value(Error::VaultLocked).unwrap());
 }
 
 #[tauri::command]
@@ -546,6 +610,12 @@ pub async fn docker_images_import(s: State<'_, AppState>, req: rookery_core::ima
 #[tauri::command]
 pub fn docker_images_import_cancel(s: State<'_, AppState>, job_id: String) {
     s.core.image_imports.cancel(&job_id);
+}
+
+#[tauri::command]
+pub fn docker_images_import_status(s: State<'_, AppState>, ids: Vec<String>) -> Result<Vec<rookery_core::imageimport::ImageImportJob>> {
+    if !s.core.vault.lock().is_unlocked() { return Err(Error::VaultLocked); }
+    Ok(s.core.image_imports.status(&ids))
 }
 
 #[tauri::command]

@@ -16,7 +16,7 @@ export const CLEAR_AFTER_MS = 30_000;
 const sh = (v: string) => (/^[\w.@%+=:,/-]+$/.test(v) ? v : `'${v.replace(/'/g, `'\\''`)}'`);
 
 /** "Copy connection": the ssh command for this host (no password). */
-export function connectionCommand(c: { address: string; port: number; username: string }): string {
+export function connectionCommand(c: { address: string; port: number; username: string; keyPath?: string | null }): string {
   const target = c.username ? `${c.username}@${c.address}` : c.address;
-  return `ssh ${c.port && c.port !== 22 ? `-p ${c.port} ` : ""}${sh(target)}`;
+  return `ssh ${c.keyPath ? `-i ${sh(c.keyPath)} ` : ""}${c.port && c.port !== 22 ? `-p ${c.port} ` : ""}${target.startsWith("-") ? "-- " : ""}${sh(target)}`;
 }

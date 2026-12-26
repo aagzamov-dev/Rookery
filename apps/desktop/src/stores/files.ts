@@ -4,6 +4,9 @@ import { create } from "zustand";
 import { api, asCoreError } from "../ipc/api";
 import type { FileEntry } from "../ipc/bindings/FileEntry";
 import type { Transfer } from "../ipc/bindings/Transfer";
+import { sampleUpload, type UploadSample } from "./uploadProgress";
+
+export type FileTransfer = Transfer & { uploadSample?: UploadSample };
 
 export const FRESH_MS = 60_000;
 
@@ -56,7 +59,7 @@ export interface EditState {
 
 interface FilesState {
   byHost: Record<string, HostFiles>;
-  transfers: Record<string, Transfer>;
+  transfers: Record<string, FileTransfer>;
   edits: Record<string, EditState>;
   setVisible: (hostId: string, variant: "panel" | "full", visible: boolean) => void;
   patch: (hostId: string, p: Partial<HostFiles>) => void;
@@ -121,7 +124,11 @@ export const useFiles = create<FilesState>((set, get) => ({
     if (st.visible && st.follow && st.path !== null && st.path !== cwd) void get().open(hostId, cwd);
   },
 
-  setTransfer: (t) => set((s) => ({ transfers: { ...s.transfers, [t.id]: t } })),
+  setTransfer: (t) => set((s) => {
+    const uploading = t.upload && t.state === "running" && (t.upload_phase == null || t.upload_phase === "uploading");
+    const transfer = uploading ? { ...t, uploadSample: sampleUpload(t.bytes, s.transfers[t.id]?.uploadSample) } : t;
+    return { transfers: { ...s.transfers, [t.id]: transfer } };
+  }),
   dismissTransfer: (id) =>
     set((s) => {
       const transfers = { ...s.transfers };

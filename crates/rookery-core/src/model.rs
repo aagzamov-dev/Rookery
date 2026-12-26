@@ -364,6 +364,8 @@ pub enum SessionState {
 pub struct SessionInfo {
     pub host_id: String,
     pub state: SessionState,
+    #[ts(optional = nullable)]
+    pub reconnect_attempt: Option<u32>,
     pub latency_ms: Option<u32>,
     pub error: Option<String>,
     pub leases: u32,
@@ -760,6 +762,10 @@ pub struct Transfer {
     #[ts(type = "number")]
     pub total: u64,
     pub state: TransferState,
+    #[ts(optional = nullable)]
+    pub upload_phase: Option<String>,
+    #[ts(optional = nullable)]
+    pub retry_attempt: Option<u32>,
     pub error: Option<String>,
 }
 

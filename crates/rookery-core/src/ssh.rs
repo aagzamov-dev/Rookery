@@ -18,7 +18,9 @@ use tokio::sync::{broadcast, Notify};
 use tokio::task::JoinHandle;
 
 use crate::db::Db;
-use crate::model::{AuthKind, SessionInfo, SessionState};
+mod passwordless;
+pub use passwordless::system_keys;
+use crate::model::{AuthKind, Host, SessionInfo, SessionState};
 use crate::vault::Vault;
 use crate::{CoreEvent, Error, Result, SESSION_GRACE};
 
@@ -66,8 +68,7 @@ impl Connector {
             .map_err(|_| Error::Ssh("Connection or authentication timed out; check the network and retry".into()))?
     }
 
-    async fn connect_inner(&self, host_id: &str) -> Result<(Arc<SshHandle>, u32)> {
-        let host = self.db.get_host(host_id)?;
+    fn check_route(&self, host: &Host) -> Result<()> {
         if host.jump_host_id.is_some() {
             return Err(Error::Other("Jump hosts are not supported yet; this connection was not attempted directly".into()));
         }
@@ -81,27 +82,10 @@ impl Connector {
             group_id = group.parent_id;
         }
         if group_id.is_some() { return Err(Error::Other("Group ancestry is cyclic or too deep; check the configured route".into())); }
-        let identity_id = self
-            .db
-            .resolve_identity_id(&host)?
-            .ok_or_else(|| Error::SecretRequired("no login identity set for this host or its group".into()))?;
-        let ident = self.db.get_identity(&identity_id)?;
-        if ident.auth == AuthKind::Agent { return Err(Error::Other("SSH-agent authentication is not supported yet; choose a password or private key".into())); }
+        Ok(())
+    }
 
-        // Copy secrets out of the vault before any `.await` (never hold the lock across awaits).
-        let (password, key_text, passphrase) = {
-            let v = self.vault.lock();
-            if !v.is_unlocked() {
-                return Err(Error::VaultLocked);
-            }
-            (
-                v.get(&ident.secret_id("password"))?,
-                v.get(&ident.secret_id("key"))?,
-                v.get(&ident.secret_id("passphrase"))?,
-            )
-        };
-
-        let known = self.db.get_known_host(&host.id)?;
+    async fn open(&self, host: &Host, known: Option<crate::model::KnownHost>) -> Result<(SshHandle, u32)> {
         let observed = Arc::new(Mutex::new(None));
         let handler = ClientHandler { expected: known.as_ref().map(|k| k.fingerprint.clone()), observed: observed.clone() };
         let config = Arc::new(client::Config {
@@ -116,7 +100,7 @@ impl Connector {
             tokio::time::timeout(CONNECT_TIMEOUT, client::connect(config, (host.address.as_str(), host.port), handler))
                 .await;
 
-        let mut handle = match connected {
+        let handle = match connected {
             Err(_) => return Err(Error::Ssh(format!("connection to {} timed out", host.address))),
             Ok(Ok(h)) => h,
             Ok(Err(e)) => {
@@ -142,33 +126,58 @@ impl Connector {
         };
         let latency = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
 
+        Ok((handle, latency))
+    }
+
+    async fn connect_inner(&self, host_id: &str) -> Result<(Arc<SshHandle>, u32)> {
+        let host = self.db.get_host(host_id)?;
+        self.check_route(&host)?;
+        let identity_id = self
+            .db
+            .resolve_identity_id(&host)?
+            .ok_or_else(|| Error::SecretRequired("no login identity set for this host or its group".into()))?;
+        let ident = self.db.get_identity(&identity_id)?;
+        if ident.auth == AuthKind::Agent { return Err(Error::Other("SSH-agent authentication is not supported yet; choose a password or private key".into())); }
+
+        // Copy secrets out of the vault before any `.await` (never hold the lock across awaits).
+        let (password, key_text, passphrase) = {
+            let v = self.vault.lock();
+            if !v.is_unlocked() {
+                return Err(Error::VaultLocked);
+            }
+            (
+                v.get(&ident.secret_id("password"))?,
+                v.get(&ident.secret_id("key"))?,
+                v.get(&ident.secret_id("passphrase"))?,
+            )
+        };
+
+        let (mut handle, latency) = self.open(&host, self.db.get_known_host(&host.id)?).await?;
         let user = ident.username.as_str();
         let ok = match ident.auth {
             AuthKind::Password => {
                 let pw = password.ok_or_else(|| Error::SecretRequired(format!("password for {}", ident.name)))?;
                 handle.authenticate_password(user, pw.as_str()).await?.success()
             }
-            AuthKind::KeyFile | AuthKind::KeyInVault => {
-                let pass = passphrase.as_ref().map(|p| p.as_str());
-                let key = if ident.auth == AuthKind::KeyFile {
-                    let path = ident
-                        .key_path
-                        .as_deref()
-                        .ok_or_else(|| Error::SecretRequired(format!("key file path for {}", ident.name)))?;
-                    russh::keys::load_secret_key(expand_home(path), pass)
-                } else {
-                    let text = key_text.ok_or_else(|| Error::SecretRequired(format!("private key for {}", ident.name)))?;
-                    russh::keys::decode_secret_key(text.as_str(), pass)
-                }
-                .map_err(|e| match e {
-                    russh::keys::Error::KeyIsEncrypted => Error::SecretRequired(format!("key passphrase for {}", ident.name)),
-                    other => Error::Ssh(other.to_string()),
-                })?;
-                let hash = handle.best_supported_rsa_hash().await?.flatten();
-                handle
-                    .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
-                    .await?
-                    .success()
+            AuthKind::KeyFile => {
+                let path = ident.key_path.as_deref()
+                    .ok_or_else(|| Error::SecretRequired(format!("key file path for {}", ident.name)))?;
+                // Local key errors need user action. Only transport failures should reconnect.
+                let key = passwordless::FileKey::load(&expand_home(path), passphrase.as_ref().map(|p| p.as_str()))
+                    .map_err(|error| match error {
+                        Error::Ssh(reason) => Error::SecretRequired(format!("Could not load the private key. Check the key file and passphrase ({reason})")),
+                        other => other,
+                    })?;
+                key.authenticate(&mut handle, user).await?
+            }
+            AuthKind::KeyInVault => {
+                let text = key_text.ok_or_else(|| Error::SecretRequired(format!("private key for {}", ident.name)))?;
+                let key = russh::keys::decode_secret_key(text.as_str(), passphrase.as_ref().map(|p| p.as_str()))
+                    .map_err(|e| match e {
+                        russh::keys::Error::KeyIsEncrypted => Error::SecretRequired(format!("key passphrase for {}", ident.name)),
+                        other => Error::SecretRequired(format!("Could not decode the saved private key ({other})")),
+                    })?;
+                passwordless::FileKey::Local(Arc::new(key)).authenticate(&mut handle, user).await?
             }
             AuthKind::Agent => {
                 return Err(Error::Other("SSH agent login arrives in a later version; use a key file or password".into()))
@@ -212,9 +221,14 @@ struct Entry {
 
 impl Entry {
     fn set_state(&self, state: SessionState, latency: Option<u32>, error: Option<String>) {
+        self.report_state(state, latency, error, None);
+    }
+
+    fn report_state(&self, state: SessionState, latency: Option<u32>, error: Option<String>, reconnect_attempt: Option<u32>) {
         let info = {
             let mut i = self.info.lock();
             i.state = state;
+            i.reconnect_attempt = reconnect_attempt;
             if latency.is_some() {
                 i.latency_ms = latency;
             }
@@ -243,7 +257,7 @@ impl Entry {
             }
             Err(e) => {
                 drop(guard);
-                self.reconnect_requires_action.store(!matches!(e, Error::Ssh(_)), Ordering::SeqCst);
+                self.reconnect_requires_action.store(!e.is_ssh(), Ordering::SeqCst);
                 self.set_state(SessionState::Error, None, Some(e.to_string()));
                 Err(e)
             }
@@ -259,17 +273,22 @@ impl Entry {
         let entry = self.clone();
         *slot = Some(tokio::spawn(async move {
             let mut backoff = Duration::from_secs(1);
+            let mut attempt = 0u32;
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(WATCH_EVERY) => {}
                     _ = entry.network_restored.notified() => {}
                 }
                 if entry.leases.load(Ordering::SeqCst) == 0 {
-                    return;
+                    // A new lease can reuse this transport until the grace period closes it.
+                    backoff = Duration::from_secs(1);
+                    attempt = 0;
+                    continue;
                 }
                 let closed = entry.handle.lock().await.as_ref().map(|h| h.is_closed()).unwrap_or(true);
                 if !closed {
                     backoff = Duration::from_secs(1);
+                    attempt = 0;
                     continue;
                 }
                 let auto = entry.connector.db.get_host(&entry.host_id).map(|h| h.auto_reconnect).unwrap_or(false);
@@ -279,14 +298,19 @@ impl Entry {
                     entry.set_state(SessionState::Error, None, Some("connection lost".into()));
                     return;
                 }
-                entry.set_state(SessionState::Reconnecting, None, Some("connection lost".into()));
+                attempt = attempt.saturating_add(1);
+                entry.report_state(SessionState::Reconnecting, None, Some("connection lost".into()), Some(attempt));
                 tokio::select! {
                     _ = tokio::time::sleep(backoff) => {}
                     _ = entry.network_restored.notified() => {}
                 }
                 backoff = (backoff * 2).min(BACKOFF_MAX);
                 let mut guard = entry.handle.lock().await;
-                if guard.as_ref().is_some_and(|handle| !handle.is_closed()) {
+                if entry.leases.load(Ordering::SeqCst) == 0
+                    || guard.as_ref().is_some_and(|handle| !handle.is_closed())
+                {
+                    attempt = 0;
+                    backoff = Duration::from_secs(1);
                     continue;
                 }
                 match entry.connector.connect(&entry.host_id).await {
@@ -294,9 +318,10 @@ impl Entry {
                         *guard = Some(h);
                         drop(guard);
                         entry.set_state(SessionState::Connected, Some(latency), None);
+                        attempt = 0;
                         backoff = Duration::from_secs(1);
                     }
-                    Err(e) if !matches!(e, Error::Ssh(_)) => {
+                    Err(e) if !e.is_ssh() => {
                         *guard = None;
                         drop(guard);
                         entry.reconnect_requires_action.store(true, Ordering::SeqCst);
@@ -305,7 +330,7 @@ impl Entry {
                     }
                     Err(e) => {
                         drop(guard);
-                        entry.set_state(SessionState::Reconnecting, None, Some(e.to_string()));
+                        entry.report_state(SessionState::Reconnecting, None, Some(e.to_string()), Some(attempt));
                     }
                 }
             }
@@ -402,6 +427,7 @@ impl ConnectionManager {
                     info: Mutex::new(SessionInfo {
                         host_id: host_id.to_string(),
                         state: SessionState::Idle,
+                        reconnect_attempt: None,
                         latency_ms: None,
                         error: None,
                         leases: 0,
@@ -414,7 +440,7 @@ impl ConnectionManager {
             .clone()
     }
 
-    /// Take a lease, connecting if needed. This is the ONLY way a connection opens.
+    /// Take a lease, connecting if needed. Key setup uses separate short-lived connections for verification.
     pub async fn acquire(&self, host_id: &str) -> Result<Lease> {
         if host_id == crate::computer::ID { return Err(Error::Other("This computer uses native tools, without SSH.".into())); }
         let entry = self.entry(host_id);

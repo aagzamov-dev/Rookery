@@ -7,9 +7,9 @@ export type ImageImportJob = { id: string, host_id: string, path: string,
  */
 state: string, 
 /**
- * While running: checking | uploading | paused | verifying_upload | loading | verifying_images
+ * While running: checking | uploading | paused | resuming | verifying_upload | loading | verifying_images
  */
-phase: string, 
+phase: string, retry_attempt?: number | null,
 /**
  * Bytes uploaded so far (servers only).
  */

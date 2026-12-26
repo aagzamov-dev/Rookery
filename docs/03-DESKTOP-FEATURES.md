@@ -133,7 +133,7 @@ Drag the sidebar edge or focus it and use Left/Right to resize. Width is saved o
 - Panel (right of terminal, resizable) and full view share one component. Columns: name, size, modified, perms (view only). Virtualised. Breadcrumb path, hidden files toggle, sort.
 - Actions: upload (drag-drop, picker), download, new folder, rename, delete (confirm), chmod, copy path, open in terminal (cd), edit.
 - Selecting a regular file shows Download in the toolbar. Selecting a file or folder shows ZIP; a selected `.zip` shows Unzip instead. Name the new sibling archive or extraction folder; existing destinations are refused. These operations run over SSH with Python 3 on the server. Symbolic links, special files, and unsafe extraction paths are refused; failures can leave partial output for inspection.
-- Transfers queue with progress, pause/cancel; resumable where SFTP allows.
+- Up to four file transfers can run at once. Regular file uploads verify the remote partial file before resuming after an SSH disconnect. Recursive folder uploads do not resume. If only part of a batch starts, the accepted transfers remain visible.
 
 ### 4.3 Follow terminal
 - Uses OSC 7 (cwd) reported by the prompt. The Files panel offers "Turn on", which (after showing the exact lines) appends a marked block to `~/.bashrc` / `~/.zshrc` once; it takes effect in new terminals. **Never** runs `pwd` or polls. Following only moves a browser that is already open — it never opens SFTP by itself.

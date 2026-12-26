@@ -24,7 +24,7 @@ use crate::terminal::shell_quote;
 use crate::{new_id, CoreEvent, Error, Result};
 
 mod upload;
-pub(crate) use upload::{UploadDestination, UploadProgress};
+pub(crate) use upload::{transport_failed, UploadDestination, UploadProgress, UploadStaging};
 
 const CHUNK: usize = 64 * 1024;
 const PROGRESS_EVERY: Duration = Duration::from_millis(150);
@@ -37,9 +37,9 @@ fn sftp_err(e: impl std::fmt::Display) -> Error {
 
 pub(crate) struct Conn {
     /// Keeps the SSH session open; also used by the editor for remote commands.
-    pub(crate) lease: Lease,
+    pub(crate) lease: Arc<Lease>,
     pub(crate) s: SftpSession,
-    handle: Arc<crate::ssh::SshHandle>,
+    pub(crate) handle: Arc<crate::ssh::SshHandle>,
 }
 
 struct EditWatch {
@@ -125,6 +125,10 @@ impl Sftp {
     }
 
     pub(crate) async fn conn(&self, host_id: &str) -> Result<Arc<Conn>> {
+        self.conn_with_lease(host_id, None).await
+    }
+
+    async fn conn_with_lease(&self, host_id: &str, upload_lease: Option<&Arc<Lease>>) -> Result<Arc<Conn>> {
         let mut map = self.sessions.lock().await;
         if let Some(c) = map.get(host_id) {
             if c.lease.handle().await.is_ok_and(|handle| Arc::ptr_eq(&handle, &c.handle)) {
@@ -133,7 +137,10 @@ impl Sftp {
         }
         map.remove(host_id);
         let c = tokio::time::timeout(Duration::from_secs(30), async {
-            let lease = self.conns.acquire(host_id).await?;
+            let lease = match upload_lease {
+                Some(lease) => lease.clone(),
+                None => Arc::new(self.conns.acquire(host_id).await?),
+            };
             let handle = lease.handle().await?;
             let ch = handle.channel_open_session().await?;
             ch.request_subsystem(true, "sftp").await?;
@@ -415,6 +422,14 @@ impl Sftp {
         self.sessions.lock().await.remove(host_id);
     }
 
+    async fn forget_upload_session(&self, host_id: &str, failed: &Arc<Conn>) {
+        // Other transfers may still be using this channel. Let its last owner close it.
+        let mut sessions = self.sessions.lock().await;
+        if sessions.get(host_id).is_some_and(|current| Arc::ptr_eq(current, failed)) {
+            sessions.remove(host_id);
+        }
+    }
+
     /// Delete a remote file over SFTP, falling back to `rm -f` (which also succeeds when the file
     /// was never created). `Err` = the file may still be there.
     pub(crate) async fn remove_file_best_effort(&self, host_id: &str, remote: &str) -> Result<()> {
@@ -468,6 +483,8 @@ impl Sftp {
             bytes: 0,
             total: files.iter().map(|f| f.2).sum(),
             state: TransferState::Running,
+            upload_phase: None,
+            retry_attempt: None,
             error: None,
         };
         let me = self.clone();
@@ -548,6 +565,8 @@ impl Sftp {
             bytes: 0,
             total: meta.size.unwrap_or(0),
             state: TransferState::Running,
+            upload_phase: None,
+            retry_attempt: None,
             error: None,
         };
         let me = self.clone();
@@ -765,34 +784,74 @@ impl Sftp {
 }
 
 pub(crate) async fn create_staging(c: &Conn, path: &str) -> Result<russh_sftp::client::fs::File> {
+    open_staging(c, path).await.map_err(sftp_err)
+}
+
+async fn open_staging(c: &Conn, path: &str) -> std::result::Result<russh_sftp::client::fs::File, russh_sftp::client::error::Error> {
     let mut attributes = FileAttributes::empty();
     attributes.permissions = Some(0o600);
-    c.s.open_with_flags_and_attributes(path, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE, attributes).await.map_err(sftp_err)
+    c.s.open_with_flags_and_attributes(path, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE, attributes).await
 }
 
 pub(crate) async fn prepare_upload(c: &Conn, remote: &str) -> Result<(String, String)> {
-    let target = shell_quote(remote);
-    let command = format!("if [ -e {target} ] || [ -L {target} ]; then [ -f {target} ] && [ ! -L {target} ] && [ \"$(stat -c %u -- {target})\" = \"$(id -u)\" ] && [ \"$(stat -c %h -- {target})\" = 1 ] || {{ echo 'Cannot safely replace this file; use the built-in editor or another destination'; exit 1; }}; stat -c '%u:%g:%a:%h:%s:%Y:%i' -- {target}; else echo missing; fi");
-    let result = exec(c.lease.handle().await?.as_ref(), &command, Duration::from_secs(10)).await?;
-    if result.exit != Some(0) { return Err(Error::Other(result.stdout.trim().into())); }
+    let original = upload_destination_version(c, remote).await?;
+    if original != "missing" {
+        original_destination_access(&original)?;
+    }
     let parent = remote.rsplit_once('/').map(|(dir, _)| dir).unwrap_or(".");
-    Ok((format!("{parent}/.rookery-{}.part", new_id()), result.stdout.trim().into()))
+    Ok((format!("{parent}/.rookery-{}.part", new_id()), original))
+}
+
+const UPLOAD_DESTINATION_VERSION_FORMAT: &str = "%u:%g:%a:%h:%s:%Y:%i|%y|%z";
+
+fn original_destination_access(version: &str) -> Result<(u32, u32)> {
+    let mut fields = version.split(':').skip(1);
+    let gid = fields.next().and_then(|value| value.parse().ok());
+    let mode = fields.next().and_then(|value| u32::from_str_radix(value, 8).ok());
+    let (gid, mode) = gid.zip(mode).filter(|(_, mode)| *mode <= 0o7777)
+        .ok_or_else(|| Error::Other("Could not verify the destination group and permissions".into()))?;
+    if mode & 0o6000 != 0 {
+        return Err(Error::Other("Cannot safely replace a setuid or setgid file. Choose another destination.".into()));
+    }
+    Ok((gid, mode))
+}
+
+async fn upload_destination_version(c: &Conn, remote: &str) -> Result<String> {
+    let target = shell_quote(remote);
+    let command = format!("if [ -e {target} ] || [ -L {target} ]; then [ -f {target} ] && [ ! -L {target} ] && [ \"$(stat -c %u -- {target})\" = \"$(id -u)\" ] && [ \"$(stat -c %h -- {target})\" = 1 ] || {{ echo 'Cannot safely replace this file; use the built-in editor or another destination'; exit 1; }}; stat -c '{UPLOAD_DESTINATION_VERSION_FORMAT}' -- {target}; else echo missing; fi");
+    let result = exec(&c.handle, &command, Duration::from_secs(30)).await?;
+    if result.exit.is_none() {
+        return Err(Error::Ssh("The connection ended while checking the upload destination".into()));
+    }
+    if result.exit != Some(0) { return Err(Error::Other(result.stdout.trim().into())); }
+    Ok(result.stdout.trim().into())
 }
 
 pub(crate) async fn finish_upload(c: &Conn, staging: &str, remote: &str, original: &str) -> Result<()> {
-    let (temp, target) = (shell_quote(staging), shell_quote(remote));
-    let check = if original == "missing" {
+    publish_upload(c, staging, remote, original, None).await
+}
+
+fn unchanged_upload_destination(target: &str, original: &str) -> String {
+    if original == "missing" {
         format!("[ ! -e {target} ] && [ ! -L {target} ]")
     } else {
-        format!("[ ! -L {target} ] && [ \"$(stat -c '%u:%g:%a:%h:%s:%Y:%i' -- {target})\" = {} ] && chmod --reference={target} -- {temp} && chgrp --reference={target} -- {temp}", shell_quote(original))
-    };
+        format!("[ ! -L {target} ] && [ \"$(stat -c '{UPLOAD_DESTINATION_VERSION_FORMAT}' -- {target})\" = {} ]", shell_quote(original))
+    }
+}
+
+async fn publish_upload(c: &Conn, staging: &str, remote: &str, original: &str, stage: Option<upload::PublicationStage<'_>>) -> Result<()> {
+    let (temp, target) = (shell_quote(staging), shell_quote(remote));
+    let target_check = unchanged_upload_destination(&target, original);
+    let stage_check = stage.map(|stage| format!("{} && ", stage.guard(&temp))).unwrap_or_default();
     let install = if original == "missing" {
         format!("ln -- {temp} {target} && rm -- {temp}")
     } else {
-        format!("mv -f -- {temp} {target}")
+        // Use the checked values even if the target changes between commands. Set the group while private.
+        let (gid, mode) = original_destination_access(original)?;
+        format!("chgrp -- +{gid} {temp} && chmod -- {mode:o} {temp} && mv -f -- {temp} {target}")
     };
-    let command = format!("{check} && {install}");
-    let result = exec(c.lease.handle().await?.as_ref(), &command, Duration::from_secs(10)).await?;
+    let command = format!("{stage_check}{target_check} && {install}");
+    let result = exec(&c.handle, &command, Duration::from_secs(30)).await?;
     if result.exit.is_none() {
         return Err(Error::Ssh("The connection ended without confirming publication".into()));
     }
@@ -832,6 +891,16 @@ pub(crate) async fn exercise_staged_uploads(core: &crate::Core, host_id: &str) {
     let link = format!("{dir}/link");
     c.s.symlink(&remote, &link).await.unwrap();
     assert!(prepare_upload(&c, &link).await.is_err());
+    let mut download = c.s.open(&remote).await.unwrap();
+    let mut bytes = [0; 15];
+    download.read_exact(&mut bytes[..8]).await.unwrap();
+    core.sftp.forget_upload_session(host_id, &c).await;
+    let reopened = core.sftp.conn(host_id).await.unwrap();
+    assert!(!Arc::ptr_eq(&c, &reopened));
+    download.read_exact(&mut bytes[8..]).await.unwrap();
+    assert_eq!(&bytes, b"external change");
+    drop(download);
+    drop(reopened);
     core.connections.close(host_id).await;
     let renewed = core.sftp.conn(host_id).await.unwrap();
     assert!(!Arc::ptr_eq(&c, &renewed));
@@ -854,61 +923,69 @@ async fn exercise_resumable_upload(core: &crate::Core, host_id: &str, remote_dir
 
     let local_dir = tempfile::tempdir().unwrap();
     let local = local_dir.path().join("resume.bin");
-    let bytes = vec![0x5a; 16 * 1024 * 1024];
+    let bytes = vec![0x5a; 24 * 1024 * 1024];
     tokio::fs::write(&local, &bytes).await.unwrap();
     let digest = Sha256::digest(&bytes).into();
     let stage_path = format!("{remote_dir}/staging");
-    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
-    let mut paused_tx = Some(paused_tx);
-    let mut interrupted = false;
-    let mut resumed = false;
+    let (paused_tx, mut paused_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut interrupted = 0;
+    let mut resumed = 0;
     let cancel = AtomicBool::new(false);
-    let send = core.sftp.put_verified_file(host_id, &local, &stage_path, digest, &cancel, |event| {
+    let destination = UploadDestination::capture(&core.db, host_id).unwrap();
+    let original_lease = Arc::new(core.connections.acquire(host_id).await.unwrap());
+    let mut last_paused = None;
+    let send = core.sftp.put_verified_file(&destination, &original_lease, &local, &stage_path, digest, &cancel, |event| {
         match event {
-            UploadProgress::Sending(offset) if offset > 0 && offset < bytes.len() as u64 => {
-                if interrupted {
-                    resumed = true;
-                } else {
-                    interrupted = true;
-                    eprintln!("Interrupting SFTP after {offset} acknowledged bytes");
-                    // Close the transport at an acknowledged checkpoint before any further write.
-                    tokio::task::block_in_place(|| {
-                        tokio::runtime::Handle::current().block_on(core.connections.close(host_id));
-                    });
-                }
+            UploadProgress::Checkpoint(offset) if interrupted < 2 => {
+                interrupted += 1;
+                eprintln!("Interrupting SFTP after {offset} acknowledged bytes");
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(core.connections.close(host_id));
+                });
             }
-            UploadProgress::Paused(offset) => {
-                if let Some(tx) = paused_tx.take() { let _ = tx.send(offset); }
+            UploadProgress::Paused(offset, _) => {
+                last_paused = Some(offset);
+                paused_tx.send(offset).unwrap();
+            }
+            UploadProgress::Sending(offset) if last_paused.is_some() => {
+                let paused = last_paused.take().unwrap();
+                assert!(offset > 0 && offset >= paused);
+                resumed += 1;
             }
             _ => {}
         }
     });
-    let (sent, _lease) = tokio::time::timeout(Duration::from_secs(45), async {
+    let sent = tokio::time::timeout(Duration::from_secs(60), async {
         tokio::pin!(send);
-        let offset = tokio::select! {
-            result = &mut send => panic!("upload ended before the disconnect pause: {result:?}"),
-            offset = paused_rx => offset.unwrap(),
-        };
-        assert!(offset > 0 && offset < bytes.len() as u64);
-        eprintln!("SFTP upload paused at {offset} bytes. Reconnecting");
-        if let Ok(container) = std::env::var("ROOKERY_TEST_RESTART_SSH_CONTAINER") {
-            assert!(container.starts_with("rookery-validation-") && container.ends_with("-ssh"));
-            let result = tokio::process::Command::new("docker")
-                .args(["restart", "--time", "1", &container]).output().await.unwrap();
-            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-            eprintln!("Disposable SSH container restarted");
-        }
-        let lease = loop {
-            match core.connections.acquire(host_id).await {
-                Ok(lease) => break lease,
-                Err(Error::Ssh(_)) => tokio::time::sleep(Duration::from_millis(250)).await,
-                Err(error) => panic!("reconnect failed: {error}"),
+        for interruption in 0..2 {
+            let offset = tokio::select! {
+                _ = &mut send => panic!("upload ended before the disconnect pause"),
+                offset = paused_rx.recv() => offset.unwrap(),
+            };
+            assert!(offset >= upload::CHECKPOINT_BYTES && offset < bytes.len() as u64);
+            eprintln!("SFTP upload paused at {offset} bytes. Reconnecting");
+            if interruption == 0 {
+                if let Ok(container) = std::env::var("ROOKERY_TEST_RESTART_SSH_CONTAINER") {
+                    assert!(container.starts_with("rookery-validation-") && container.ends_with("-ssh"));
+                    let result = tokio::process::Command::new("docker")
+                        .args(["restart", "--time", "1", &container]).output().await.unwrap();
+                    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+                    eprintln!("Disposable SSH container restarted");
+                }
             }
-        };
-        eprintln!("SSH transport reconnected");
-        (send.await, lease)
-    }).await.expect("the paused upload should resume after reconnect");
-    assert!(sent.unwrap() && interrupted && resumed);
+            loop {
+                match core.connections.acquire(host_id).await {
+                    Ok(_) => break,
+                    Err(e) if e.is_ssh() => tokio::time::sleep(Duration::from_millis(250)).await,
+                    Err(error) => panic!("reconnect failed: {error}"),
+                }
+            }
+            eprintln!("SSH transport reconnected");
+        }
+        send.await
+    }).await.expect("the paused upload should resume after each reconnect");
+    assert!(sent.unwrap().is_some());
+    assert_eq!((interrupted, resumed), (2, 2));
     eprintln!("Verified SFTP upload resumed");
     let staged = core.sftp.read_small(host_id, &stage_path, bytes.len() as u64).await.unwrap();
     assert_eq!(Sha256::digest(&staged)[..], digest);

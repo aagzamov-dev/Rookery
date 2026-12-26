@@ -1,7 +1,9 @@
 // Single event channel from the core (`core`), dispatched into stores / terminals.
 import { api } from "./api";
+import { fileRecovery, imageRecovery } from "./uploadRecovery";
 import { listen } from "@tauri-apps/api/event";
 import type { CoreEvent } from "./bindings/CoreEvent";
+import type { Transfer } from "./bindings/Transfer";
 import { useDocker, useDockerSudo, useImageExports, useImageImports, useLogExports } from "../stores/docker";
 import { editKey, useFiles } from "../stores/files";
 import { useLogs } from "../stores/logs";
@@ -57,7 +59,10 @@ export function dispatch(ev: CoreEvent) {
       useLogs.getState().end(ev.host_id, ev.stream, ev.reason);
       break;
     case "transfer": {
+      fileRecovery.received(ev.transfer.id);
       const f = useFiles.getState();
+      const previous = f.transfers[ev.transfer.id];
+      if (previous && !activeTransfer(previous)) break;
       f.setTransfer(ev.transfer);
       // Refresh the folder an upload landed in (cheap, one listing).
       if (ev.transfer.upload && ev.transfer.state === "done") {
@@ -100,9 +105,13 @@ export function dispatch(ev: CoreEvent) {
     case "image_export":
       useImageExports.getState().received(ev.job);
       break;
-    case "image_import":
+    case "image_import": {
+      imageRecovery.received(ev.job.id);
+      const previous = useImageImports.getState().jobs[ev.job.id];
+      if (previous && previous.state !== "running") break;
       useImageImports.getState().received(ev.job);
       break;
+    }
     case "sql_result":
       useSql.getState().onResult(ev);
       break;
@@ -114,12 +123,44 @@ export function dispatch(ev: CoreEvent) {
       useDockerSudo.getState().clear();
       break;
     case "vault_unlocked":
+      // The import status command is unavailable while the vault is locked.
+      if (imageRecovery.unseen.size || Object.values(useImageImports.getState().jobs).some(job => job.state === "running")) {
+        void imageRecovery.refresh(recoverImports);
+      }
       break;
+  }
+}
+
+function activeTransfer(t: Transfer) {
+  return t.state === "running" || t.state === "paused" || t.state === "verifying";
+}
+
+async function recoverTransfers() {
+  const before = useFiles.getState().transfers;
+  for (const transfer of await api.transferStatus()) {
+    const current = useFiles.getState().transfers[transfer.id];
+    if (!current && (before[transfer.id] || (!activeTransfer(transfer) && !fileRecovery.unseen.has(transfer.id)))) continue;
+    if (activeTransfer(transfer) && current !== before[transfer.id]) continue;
+    dispatch({ type: "transfer", transfer });
+  }
+}
+
+async function recoverImports() {
+  const before = useImageImports.getState().jobs;
+  const active = Object.values(before).filter(job => job.state === "running").map(job => job.id);
+  for (const job of await api.dockerImagesImportStatus([...active, ...imageRecovery.unseen])) {
+    const current = useImageImports.getState().jobs[job.id];
+    if (!current && (before[job.id] || (job.state !== "running" && !imageRecovery.unseen.has(job.id)))) continue;
+    if (job.state === "running" && current !== before[job.id]) continue;
+    dispatch({ type: "image_import", job });
   }
 }
 
 async function recoverEventLoss(count: number) {
   terminalRegistry.markEventGap();
+  // A failed refresh in one service must not prevent the others from recovering.
+  void fileRecovery.refresh(recoverTransfers);
+  void imageRecovery.refresh(recoverImports);
   const warning = `${count} application events were missed. Results may be incomplete; no operation was replayed.`;
   useLogs.setState((state) => ({ streams: Object.fromEntries(Object.entries(state.streams).map(([key, stream]) => [key, { ...stream, dropped: (stream.dropped ?? 0) + 1 }])) }));
   useSql.setState((state) => ({ runs: Object.fromEntries(Object.entries(state.runs).map(([id, run]) => [id, run.finished ? run : { ...run, notices: [...run.notices.slice(-199), warning] }])) }));
@@ -130,9 +171,6 @@ async function recoverEventLoss(count: number) {
     useSql.setState((state) => ({ runs: Object.fromEntries(Object.entries(state.runs).map(([id, run]) => [id, pending.includes(id) && !active.has(id) ? { ...run, finished: true } : run])) }));
     for (const state of await api.sqlSessionStates()) if (state.type === "sql_session") useSql.getState().onSession(state);
     await Promise.all([useSync.getState().load(), useBackup.getState().load()]);
-    for (const transfer of await api.transferStatus()) {
-      if (useFiles.getState().transfers[transfer.id]?.state === "running") useFiles.getState().setTransfer(transfer);
-    }
     for (const info of await api.sessionsAll()) useSessions.getState().setInfo(info);
   } catch {
     useSql.setState((state) => ({ sessions: Object.fromEntries(Object.entries(state.sessions).map(([id, session]) => [id, { ...session, state: "lost", message: "Status could not be refreshed. Reconnect before continuing." }])) }));
