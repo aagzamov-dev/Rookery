@@ -1,7 +1,11 @@
 //! Provision a system key using fresh, host-key-pinned connections, never a pooled session.
 use super::*;
 use crate::model::Identity;
-use russh::keys::{agent::client::AgentClient, ssh_key::LineEnding, Algorithm, PrivateKey, PublicKeyBase64};
+use russh::keys::{
+    agent::{client::AgentClient, AgentIdentity},
+    ssh_key::LineEnding,
+    Algorithm, PrivateKey, PublicKeyBase64,
+};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -46,7 +50,9 @@ impl FileKey {
                     .await
                     .map_err(|_| agent_required())?;
                 let keys = agent.request_identities().await.map_err(|_| agent_required())?;
-                if !keys.iter().any(|k| k.key_data() == key.key_data()) {
+                if !keys.iter().any(|identity| {
+                    matches!(identity, AgentIdentity::PublicKey { key: candidate, .. } if candidate.key_data() == key.key_data())
+                }) {
                     return Err(agent_required());
                 }
                 handle
@@ -55,7 +61,7 @@ impl FileKey {
                     .map_err(agent_auth_error)?
             }
         };
-        Ok(result.success())
+        auth_succeeded(handle, result).await
     }
 }
 
@@ -110,7 +116,7 @@ fn generate_key(path: &Path, pass: Option<&str>) -> Result<()> {
     if public.symlink_metadata().is_ok() || path.symlink_metadata().is_ok() {
         return Err(Error::Other("Key already exists. Select it from the list.".into()));
     }
-    let mut rng = rand::rngs::OsRng;
+    let mut rng = rand_ssh::rng();
     let key = PrivateKey::random(&mut rng, Algorithm::Ed25519).map_err(|_| Error::Crypto)?;
     let line = key.public_key().to_openssh().map_err(|_| Error::Crypto)?;
     let key = match pass {
@@ -253,7 +259,7 @@ impl ConnectionManager {
                     &password
                 };
                 let (mut handle, _) = c.open(&host, Some(known.clone())).await?;
-                if !handle.authenticate_password(username, pw.as_str()).await?.success() {
+                if !authenticate_password(&mut handle, username, pw.as_str()).await? {
                     return Err(Error::AuthFailed);
                 }
                 check()?;

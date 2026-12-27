@@ -7,7 +7,7 @@ use crate::{
 };
 use parking_lot::Mutex;
 use russh::{
-    server::{Auth, Msg, Server as _, Session},
+    server::{Auth, ChannelOpenHandle, Msg, PublicKeyOffer, Server as _, Session, VerifiedPublicKey},
     Channel, ChannelId,
 };
 use russh_sftp::protocol::{Attrs, FileAttributes, Handle, OpenFlags, Status, StatusCode};
@@ -20,6 +20,8 @@ const TARGET: &str = "/tmp/demo.tar";
 #[derive(Default)]
 struct Remote {
     logins: usize,
+    reauth_attempts: usize,
+    authorized_key: Option<russh::keys::PublicKey>,
     data: Vec<u8>,
     stage: Option<String>,
     stage_mode: u32,
@@ -42,6 +44,25 @@ struct Remote {
 }
 
 type Shared = Arc<Mutex<Remote>>;
+
+impl Remote {
+    fn authenticate(&mut self) -> Result<Auth, russh::Error> {
+        if self.logins > 0 && self.scenario.interrupts_reauthentication() {
+            self.reauth_attempts += 1;
+            if self.reauth_attempts == 1 {
+                return match self.scenario {
+                    Scenario::RejectReauthentication(_) => Ok(Auth::Reject {
+                        proceed_with_methods: Some(russh::MethodSet::empty()),
+                        partial_success: false,
+                    }),
+                    _ => Err(russh::Error::Disconnect),
+                };
+            }
+        }
+        self.logins += 1;
+        Ok(Auth::Accept)
+    }
+}
 
 fn target_stat(command: &str, target: &[u8], scenario: Scenario) -> String {
     let mode = original_target_mode(scenario);
@@ -72,25 +93,58 @@ struct Server(Shared);
 struct Client {
     remote: Shared,
     channels: HashMap<ChannelId, Channel<Msg>>,
+    auth_disconnect: Option<tokio::sync::oneshot::Receiver<russh::server::Handle>>,
 }
 
 impl russh::server::Server for Server {
     type Handler = Client;
     fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Client {
-        Client { remote: self.0.clone(), channels: HashMap::new() }
+        Client { remote: self.0.clone(), channels: HashMap::new(), auth_disconnect: None }
     }
 }
 
 impl russh::server::Handler for Client {
     type Error = russh::Error;
     async fn auth_password(&mut self, _: &str, _: &str) -> Result<Auth, Self::Error> {
-        self.remote.lock().logins += 1;
+        let mut remote = self.remote.lock();
+        if remote.authorized_key.is_some() {
+            return Ok(Auth::reject());
+        }
+        remote.authenticate()
+    }
+
+    async fn auth_publickey_offered(&mut self, _: &str, _: PublicKeyOffer<'_>) -> Result<Auth, Self::Error> {
+        let reconnecting = self.remote.lock().logins > 0;
+        if let (true, Some(handle)) = (reconnecting, self.auth_disconnect.take()) {
+            self.remote.lock().reauth_attempts += 1;
+            handle.await.unwrap().disconnect(
+                russh::Disconnect::ProtocolError,
+                "Too many authentication failures".into(),
+                String::new(),
+            ).await?;
+        }
+        // The unsigned offer can only produce PK_OK. The queued disconnect is
+        // sent before the server processes the signed authentication request.
         Ok(Auth::Accept)
     }
 
-    async fn channel_open_session(&mut self, channel: Channel<Msg>, _: &mut Session) -> Result<bool, Self::Error> {
+    async fn auth_publickey(&mut self, user: &str, key: VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
+        let mut remote = self.remote.lock();
+        if user != "tester" || remote.authorized_key.as_ref() != Some(key.public_key) {
+            return Ok(Auth::reject());
+        }
+        remote.authenticate()
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
         self.channels.insert(channel.id(), channel);
-        Ok(true)
+        reply.accept().await;
+        Ok(())
     }
 
     async fn subsystem_request(&mut self, id: ChannelId, name: &str, session: &mut Session) -> Result<(), Self::Error> {
@@ -141,8 +195,12 @@ impl russh::server::Handler for Client {
             format!("ROOKERY-DOCKER-ID:\"{daemon}\"\n")
         } else if cmd.contains("docker load -i") {
             remote.loads += 1;
-            lose_reply = true;
-            String::new()
+            if remote.scenario.interrupts_reauthentication() {
+                "Loaded image: demo:latest\n".into()
+            } else {
+                lose_reply = true;
+                String::new()
+            }
         } else if cmd.contains("docker image ls") && remote.loads > 0 {
             remote.inventory_checks += 1;
             lose_reply = remote.inventory_checks == 1;
@@ -231,7 +289,7 @@ impl russh::server::Handler for Client {
         }
         if !lose_reply {
             if !output.is_empty() {
-                session.data(id, russh::CryptoVec::from_slice(output.as_bytes()))?;
+                session.data(id, output)?;
             }
             session.exit_status_request(id, exit)?;
         }
@@ -320,7 +378,9 @@ impl russh_sftp::server::Handler for Files {
                 return Err(StatusCode::Failure);
             }
             remote.data.extend(data);
-            if !matches!(remote.scenario, Scenario::Resume | Scenario::Cancel | Scenario::Corrupt | Scenario::MissingKey) {
+            if !matches!(remote.scenario, Scenario::Resume | Scenario::Cancel | Scenario::Corrupt | Scenario::MissingKey)
+                && !remote.scenario.interrupts_reauthentication()
+            {
                 return Ok(ok(id));
             }
             // Cut the transport before and after a durable 8 MiB checkpoint.
@@ -379,13 +439,13 @@ impl russh_sftp::server::Handler for Files {
     }
 }
 
-async fn connect(core: &Core, remote: Shared) -> String {
+async fn connect(core: &Core, remote: Shared, auth: AuthKind) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let key =
-        russh::keys::PrivateKey::random(&mut rand::rngs::OsRng, russh::keys::ssh_key::Algorithm::Ed25519).unwrap();
-    let config = Arc::new(russh::server::Config { keys: vec![key], ..Default::default() });
-    tokio::spawn(async move { Server(remote).run_on_socket(config, &listener).await.unwrap() });
+        russh::keys::PrivateKey::random(&mut rand_ssh::rng(), russh::keys::ssh_key::Algorithm::Ed25519).unwrap();
+    let mut config = russh::server::Config::default();
+    config.keys = vec![key];
     core.vault.lock().create("fixture password").unwrap();
     let identity = core
         .db
@@ -393,7 +453,7 @@ async fn connect(core: &Core, remote: Shared) -> String {
             id: String::new(),
             name: "Fixture".into(),
             username: "tester".into(),
-            auth: AuthKind::Password,
+            auth,
             key_path: None,
             has_password: false,
             has_key: false,
@@ -402,7 +462,40 @@ async fn connect(core: &Core, remote: Shared) -> String {
             updated_at: 0,
         })
         .unwrap();
-    core.vault.lock().set(&identity.secret_id("password"), "fixture").unwrap();
+    if identity.auth == AuthKind::KeyInVault {
+        // Exercise a server without the default ChaCha20 cipher on every reconnect.
+        use russh::keys::{ssh_key::LineEnding, Algorithm, PrivateKey};
+        config.preferred.cipher = vec![russh::cipher::AES_128_CTR].into();
+        config.preferred.mac = vec![russh::mac::HMAC_SHA256].into();
+        let key = PrivateKey::random(&mut rand_ssh::rng(), Algorithm::Ed25519).unwrap();
+        remote.lock().authorized_key = Some(key.public_key().clone());
+        let pem = key.to_openssh(LineEnding::LF).unwrap();
+        core.vault.lock().set(&identity.secret_id("key"), pem.as_str()).unwrap();
+    } else {
+        core.vault.lock().set(&identity.secret_id("password"), "fixture").unwrap();
+    }
+    let openssh_rejection = remote.lock().scenario == Scenario::OpenSshRejectReauthentication;
+    tokio::spawn(async move {
+        let config = Arc::new(config);
+        let mut server = Server(remote);
+        if !openssh_rejection {
+            server.run_on_socket(config, &listener).await.unwrap();
+            return;
+        }
+        loop {
+            let (socket, addr) = listener.accept().await.unwrap();
+            let mut client = server.new_client(Some(addr));
+            let config = config.clone();
+            tokio::spawn(async move {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                client.auth_disconnect = Some(rx);
+                if let Ok((handle, session)) = russh::server::start_stream(config, socket, client).await {
+                    assert!(tx.send(handle).is_ok());
+                    let _ = session.await;
+                }
+            });
+        }
+    });
     let host = core
         .db
         .save_host(Host {
@@ -442,6 +535,44 @@ async fn files_resume_and_publish_once() {
 #[tokio::test]
 async fn docker_resumes_and_reconciles_a_lost_load_reply() {
     exercise(true, Scenario::Resume).await;
+}
+
+#[tokio::test]
+async fn files_resume_with_vault_key_authentication() {
+    exercise(false, Scenario::ResumeWithKey).await;
+}
+
+#[tokio::test]
+async fn docker_resumes_with_vault_key_authentication() {
+    exercise(true, Scenario::ResumeWithKey).await;
+}
+
+#[tokio::test]
+async fn files_resume_after_interrupted_reauthentication() {
+    exercise(false, Scenario::DropReauthentication(AuthKind::Password)).await;
+    exercise(false, Scenario::DropReauthentication(AuthKind::KeyInVault)).await;
+}
+
+#[tokio::test]
+async fn docker_resumes_after_interrupted_reauthentication() {
+    exercise(true, Scenario::DropReauthentication(AuthKind::KeyInVault)).await;
+    exercise(true, Scenario::DropReauthentication(AuthKind::Password)).await;
+}
+
+#[tokio::test]
+async fn explicit_reauthentication_denial_stops_both_uploads() {
+    exercise(false, Scenario::RejectReauthentication(AuthKind::Password)).await;
+    exercise(true, Scenario::RejectReauthentication(AuthKind::KeyInVault)).await;
+}
+
+#[tokio::test]
+async fn openssh_reauthentication_disconnect_stops_file_upload() {
+    exercise(false, Scenario::OpenSshRejectReauthentication).await;
+}
+
+#[tokio::test]
+async fn openssh_reauthentication_disconnect_stops_docker_upload() {
+    exercise(true, Scenario::OpenSshRejectReauthentication).await;
 }
 
 #[tokio::test]
@@ -601,6 +732,10 @@ enum Scenario {
     #[default]
     Resume,
     ResumeAfterIdle,
+    ResumeWithKey,
+    DropReauthentication(AuthKind),
+    RejectReauthentication(AuthKind),
+    OpenSshRejectReauthentication,
     Corrupt,
     DiskFull,
     DockerTagChanged,
@@ -625,9 +760,20 @@ enum Scenario {
     PublishStageChanged,
 }
 
+impl Scenario {
+    fn interrupts_reauthentication(self) -> bool {
+        matches!(self, Self::DropReauthentication(_)) || self.rejects_reauthentication()
+    }
+
+    fn rejects_reauthentication(self) -> bool {
+        matches!(self, Self::RejectReauthentication(_) | Self::OpenSshRejectReauthentication)
+    }
+}
+
 async fn exercise(docker: bool, scenario: Scenario) {
     let after_idle = scenario == Scenario::ResumeAfterIdle;
-    let scenario = if after_idle { Scenario::Resume } else { scenario };
+    let with_key = scenario == Scenario::ResumeWithKey;
+    let scenario = if after_idle || with_key { Scenario::Resume } else { scenario };
     let cancel = matches!(scenario, Scenario::Cancel | Scenario::CancelCreate);
     let corrupt = scenario == Scenario::Corrupt;
     let full = scenario == Scenario::DiskFull;
@@ -647,7 +793,13 @@ async fn exercise(docker: bool, scenario: Scenario) {
     }));
     let tmp = tempfile::tempdir().unwrap();
     let core = Core::init(tmp.path()).unwrap();
-    let host = connect(&core, remote.clone()).await;
+    let auth = match scenario {
+        Scenario::DropReauthentication(auth) | Scenario::RejectReauthentication(auth) => auth,
+        Scenario::OpenSshRejectReauthentication => AuthKind::KeyInVault,
+        _ if with_key => AuthKind::KeyInVault,
+        _ => AuthKind::Password,
+    };
+    let host = connect(&core, remote.clone(), auth).await;
     let lease = core.connections.acquire(&host).await.unwrap();
     if scenario == Scenario::MissingKey {
         // The open connection works until the next authentication needs the key.
@@ -696,7 +848,9 @@ async fn exercise(docker: bool, scenario: Scenario) {
         loop {
             let (phase, retry, transferred) = match events.recv().await.unwrap() {
                 CoreEvent::Session { info } if info.state == crate::model::SessionState::Reconnecting => {
-                    assert_eq!(info.reconnect_attempt, Some(1));
+                    if !matches!(scenario, Scenario::DropReauthentication(_)) {
+                        assert_eq!(info.reconnect_attempt, Some(1));
+                    }
                     reconnects += 1;
                     continue;
                 }
@@ -731,6 +885,14 @@ async fn exercise(docker: bool, scenario: Scenario) {
                 }
                 CoreEvent::ImageImport { job: j } if scenario == Scenario::MissingKey && j.state == "failed" => {
                     assert!(j.error.unwrap().contains("private key"));
+                    break;
+                }
+                CoreEvent::Transfer { transfer: t } if scenario.rejects_reauthentication() && t.state == TransferState::Failed => {
+                    assert!(t.error.unwrap().contains("authentication failed"));
+                    break;
+                }
+                CoreEvent::ImageImport { job: j } if scenario.rejects_reauthentication() && j.state == "failed" => {
+                    assert!(j.error.unwrap().contains("authentication failed"));
                     break;
                 }
                 CoreEvent::Transfer { transfer: t } if full && t.state == TransferState::Failed => {
@@ -776,6 +938,10 @@ async fn exercise(docker: bool, scenario: Scenario) {
                     (phase, t.retry_attempt, t.bytes)
                 }
                 CoreEvent::ImageImport { job: j } if docker => {
+                    if matches!(scenario, Scenario::DropReauthentication(_)) && j.state == "done" {
+                        assert_eq!(j.loaded, ["demo:latest"]);
+                        break;
+                    }
                     if scenario == Scenario::DockerTagChanged && j.state == "failed" {
                         assert!(j.error.unwrap().contains("Docker tags changed since confirmation"));
                         break;
@@ -785,6 +951,7 @@ async fn exercise(docker: bool, scenario: Scenario) {
                         break;
                     }
                     if j.state == "unknown" {
+                        assert!(!matches!(scenario, Scenario::DropReauthentication(_)), "{:?}", j.note);
                         assert!(scenario != Scenario::DockerTagChanged, "Docker loaded the archive after the approved tags changed");
                         assert!(scenario != Scenario::DockerDaemonChanged, "Docker loaded the archive on another daemon");
                         if scenario == Scenario::DockerLoadDaemonChanged {
@@ -870,6 +1037,26 @@ async fn exercise(docker: bool, scenario: Scenario) {
             assert_eq!(reconnects, 1);
             assert_eq!(server.loads + server.publications, 0);
             assert_eq!(server.offsets, [0]);
+            return;
+        }
+        Scenario::DropReauthentication(_) => {
+            assert_eq!(server.reauth_attempts, 2);
+            assert_eq!(server.logins, 2);
+            assert_eq!(server.offsets, [0, MIB]);
+            assert!(server.data == bytes);
+            assert_eq!(server.publications, usize::from(!docker));
+            assert_eq!(server.loads, usize::from(docker));
+            if !docker {
+                assert!(server.target.as_deref() == Some(bytes.as_slice()));
+            }
+            return;
+        }
+        Scenario::RejectReauthentication(_) | Scenario::OpenSshRejectReauthentication => {
+            assert_eq!(server.reauth_attempts, 1);
+            assert_eq!(server.logins, 1);
+            assert_eq!(server.offsets, [0]);
+            assert_eq!(server.loads + server.publications, 0);
+            assert!(core.connections.reconnect_requires_action(&host));
             return;
         }
         Scenario::PublishPrivileged(mode) => {
@@ -966,7 +1153,7 @@ async fn shared_upload_lease_retries_refusal_but_stops_on_a_changed_host_key() {
     let tmp = tempfile::tempdir().unwrap();
     let core = Core::init(tmp.path()).unwrap();
     let remote = Shared::default();
-    let id = connect(&core, remote.clone()).await;
+    let id = connect(&core, remote.clone(), AuthKind::Password).await;
     // Reserve a port without listening so the first attempt is refused.
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -981,11 +1168,25 @@ async fn shared_upload_lease_retries_refusal_but_stops_on_a_changed_host_key() {
         retries.push(attempt);
         let listener = socket.take().unwrap().listen(4).unwrap();
         let key =
-            russh::keys::PrivateKey::random(&mut rand::rngs::OsRng, russh::keys::ssh_key::Algorithm::Ed25519).unwrap();
-        let config = Arc::new(russh::server::Config { keys: vec![key], ..Default::default() });
+            russh::keys::PrivateKey::random(&mut rand_ssh::rng(), russh::keys::ssh_key::Algorithm::Ed25519).unwrap();
+        let mut config = russh::server::Config::default();
+        config.keys = vec![key];
+        // The retry must still reach host-key verification with older SSH negotiation settings.
+        config.preferred.kex = vec![
+            russh::kex::DH_G16_SHA512,
+            russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+        ].into();
+        config.preferred.cipher = vec![russh::cipher::AES_128_CTR].into();
+        config.preferred.mac = vec![russh::mac::HMAC_SHA1].into();
+        let config = Arc::new(config);
         let mut server = Server(remote.clone());
         tokio::spawn(async move { server.run_on_socket(config, &listener).await.unwrap() });
     }).await;
     assert_eq!(retries, [Some(1)]);
-    assert!(matches!(result, Err(Error::HostKeyChanged { .. })));
+    let Err(error) = result else { panic!("accepted a different host key") };
+    let Error::HostKeyChanged { actual, .. } = error else { panic!("{error}") };
+    assert_eq!(remote.lock().logins, 0);
+    core.connections.trust_pending_key(&id, &actual).unwrap();
+    let _lease = core.connections.acquire(&id).await.unwrap();
+    assert_eq!(remote.lock().logins, 1);
 }

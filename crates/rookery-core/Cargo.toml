@@ -32,8 +32,21 @@ base64 = "0.22"
 keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
 
 # ssh
-russh = "0.52"
+russh = { version = "0.67.1", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "hash-sha1",
+    "kex-dh",
+    "key-ecdsa",
+    "key-encryption",
+    "key-rsa",
+] }
 russh-sftp = "2"
+# Match russh's RNG API without changing the vault and backup RNG dependency.
+rand_ssh = { package = "rand", version = "0.10" }
 
 # SQL connections (v0.7). TLS through rustls + ring only: aws-lc-rs needs cmake / NASM on Windows.
 tokio-postgres = { version = "0.7.18", default-features = false, features = ["runtime"] }

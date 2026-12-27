@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use russh::client::{self, Handle};
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey};
-use russh::{ChannelMsg, Disconnect};
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::{kex, mac, ChannelMsg, Disconnect};
 use tokio::sync::{broadcast, Notify};
 use tokio::task::JoinHandle;
 
@@ -42,12 +42,57 @@ pub struct ClientHandler {
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
 
-    async fn check_server_key(&mut self, key: &PublicKey) -> std::result::Result<bool, Self::Error> {
+    async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> std::result::Result<bool, Self::Error> {
+        let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
+            return Ok(false);
+        };
         let fp = key.fingerprint(HashAlg::Sha256).to_string();
         let kt = key.algorithm().to_string();
         *self.observed.lock() = Some((kt, fp.clone()));
         Ok(self.expected.as_deref() == Some(fp.as_str()))
     }
+
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> std::result::Result<(), Self::Error> {
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(info) => match info.reason_code {
+                Disconnect::AuthCancelledByUser | Disconnect::IllegalUserName | Disconnect::NoMoreAuthMethodsAvailable => {
+                    Err(russh::Error::NoAuthMethod)
+                }
+                // OpenSSH sends this instead of USERAUTH_FAILURE at MaxAuthTries.
+                Disconnect::ProtocolError if info.message == "Too many authentication failures" => {
+                    Err(russh::Error::NoAuthMethod)
+                }
+                _ => Ok(()),
+            },
+            client::DisconnectReason::Error(error) => Err(error),
+        }
+    }
+}
+
+async fn authenticate_password(handle: &mut SshHandle, user: &str, password: &str) -> Result<bool> {
+    let result = handle.authenticate_password(user, password).await?;
+    auth_succeeded(handle, result).await
+}
+
+async fn auth_succeeded(handle: &mut SshHandle, result: client::AuthResult) -> Result<bool> {
+    if let client::AuthResult::Failure {
+        remaining_methods,
+        partial_success: false,
+    } = &result
+    {
+        if remaining_methods.is_empty() && handle.is_closed() {
+            // russh reports a lost reply as an empty failure. A real empty rejection
+            // also ends the session, but its task exits with NoAuthMethod.
+            return match handle.await {
+                Err(russh::Error::NoAuthMethod) => Ok(false),
+                _ => Err(Error::Ssh("SSH connection lost during authentication".into())),
+            };
+        }
+    }
+    Ok(result.success())
 }
 
 // ---------------------------------------------------------------------------
@@ -88,12 +133,19 @@ impl Connector {
     async fn open(&self, host: &Host, known: Option<crate::model::KnownHost>) -> Result<(SshHandle, u32)> {
         let observed = Arc::new(Mutex::new(None));
         let handler = ClientHandler { expected: known.as_ref().map(|k| k.fingerprint.clone()), observed: observed.clone() };
-        let config = Arc::new(client::Config {
-            keepalive_interval: Some(Duration::from_secs(host.keepalive_s.max(5) as u64)),
-            keepalive_max: 3,
-            inactivity_timeout: None,
-            ..Default::default()
-        });
+        let mut config = client::Config::default();
+        config.keepalive_interval = Some(Duration::from_secs(host.keepalive_s.max(5) as u64));
+        config.keepalive_max = 3;
+        config.inactivity_timeout = None;
+        // Keep older server algorithms available after russh's preferred defaults.
+        config.preferred.kex.to_mut().extend([
+            kex::DH_G18_SHA512,
+            kex::DH_G17_SHA512,
+            kex::DH_G16_SHA512,
+            kex::DH_G15_SHA512,
+        ]);
+        config.preferred.mac.to_mut().extend([mac::HMAC_SHA1_ETM, mac::HMAC_SHA1]);
+        let config = Arc::new(config);
 
         let started = Instant::now();
         let connected =
@@ -157,7 +209,7 @@ impl Connector {
         let ok = match ident.auth {
             AuthKind::Password => {
                 let pw = password.ok_or_else(|| Error::SecretRequired(format!("password for {}", ident.name)))?;
-                handle.authenticate_password(user, pw.as_str()).await?.success()
+                authenticate_password(&mut handle, user, pw.as_str()).await?
             }
             AuthKind::KeyFile => {
                 let path = ident.key_path.as_deref()
@@ -906,6 +958,48 @@ async fn exec_bounded(handle: &SshHandle, cmd: &str, input: Option<Vec<u8>>, tim
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn explicit_reauthentication_disconnect_reasons_are_denials() {
+        let mut handler = ClientHandler {
+            expected: None,
+            observed: Default::default(),
+        };
+        for reason_code in [
+            Disconnect::AuthCancelledByUser,
+            Disconnect::IllegalUserName,
+            Disconnect::NoMoreAuthMethodsAvailable,
+        ] {
+            let reason = client::DisconnectReason::ReceivedDisconnect(client::RemoteDisconnectInfo {
+                reason_code,
+                message: String::new(),
+                lang_tag: "en".into(),
+            });
+            assert!(matches!(
+                client::Handler::disconnected(&mut handler, reason).await,
+                Err(russh::Error::NoAuthMethod),
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn unrelated_protocol_errors_and_disconnect_messages_are_not_denials() {
+        let mut handler = ClientHandler {
+            expected: None,
+            observed: Default::default(),
+        };
+        for (reason_code, message) in [
+            (Disconnect::ProtocolError, "unexpected message"),
+            (Disconnect::ByApplication, "Too many authentication failures"),
+        ] {
+            let reason = client::DisconnectReason::ReceivedDisconnect(client::RemoteDisconnectInfo {
+                reason_code,
+                message: message.into(),
+                lang_tag: String::new(),
+            });
+            assert!(client::Handler::disconnected(&mut handler, reason).await.is_ok());
+        }
+    }
 
     #[test]
     fn output_cap_counts_stdout_and_stderr_before_allocation() {
