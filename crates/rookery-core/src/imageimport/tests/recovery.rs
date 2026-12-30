@@ -111,12 +111,21 @@ impl russh::server::Handler for Client {
         let mut disconnect = false;
         let mut exit = 0;
         let output = if cmd.contains("ROOKERY-SHA256") {
+            if remote.scenario == Scenario::VerifyCorrupt {
+                remote.stage_inode += 1;
+                remote.data[0] ^= 1;
+            }
             let data = if cmd.contains(TARGET) {
                 remote.target.as_deref().unwrap()
             } else {
                 remote.data.as_slice()
             };
             let checksum = sha(data);
+            if remote.scenario == Scenario::DockerStageChanged {
+                // Return the valid initial checksum, then replace the staging path.
+                remote.stage_inode += 1;
+                remote.data = b"unrelated replacement".to_vec();
+            }
             if remote.scenario == Scenario::Resume && remote.data.len() > 10 * MIB {
                 remote.checksum_checks += 1;
                 lose_reply = remote.checksum_checks == 1;
@@ -157,6 +166,10 @@ impl russh::server::Handler for Client {
         } else if cmd.contains("ROOKERY-STAGE:") {
             remote.stage_identity_checks += 1;
             lose_reply = remote.scenario == Scenario::PublishIdentityReplyLost && remote.stage_identity_checks == 1;
+            if remote.scenario == (Scenario::PublishStageRejected { before_publication: true }) {
+                remote.stage_inode += 1;
+                remote.data = b"unrelated replacement".to_vec();
+            }
             format!("test login banner\nROOKERY-STAGE:1:{}:1000:{}:{}|1970-01-01 00:00:01.000000001 +0000\n", remote.stage_inode, remote.stage_links, remote.data.len())
         } else if cmd.contains("chmod 600 -- /proc/self/fd/3") {
             let stage = format!("1:{}:1000:{}:{}|1970-01-01 00:00:01.000000001 +0000", remote.stage_inode, remote.stage_links, remote.data.len());
@@ -177,7 +190,14 @@ impl russh::server::Handler for Client {
         } else if cmd.contains("ln --") || cmd.contains("mv -f --") {
             remote.publication_requests += 1;
             let first = remote.publication_requests == 1;
-            if first && remote.scenario == Scenario::PublishStageChanged {
+            if first && remote.scenario == (Scenario::PublishStageRejected { before_publication: false }) {
+                // A different file took the staging name after capture. The server
+                // checks the inode before chmod or rename and rejects publication.
+                assert!(cmd.contains("stat -c '%d:%i:%u:%h:%s|%y'"));
+                remote.stage_inode += 1;
+                remote.data = b"unrelated replacement".to_vec();
+                exit = 1;
+            } else if first && remote.scenario == Scenario::PublishStageChanged {
                 remote.data[0] ^= 1;
                 lose_reply = true;
             } else if first && matches!(
@@ -216,8 +236,17 @@ impl russh::server::Handler for Client {
                 remote.publications += 1;
                 remote.target = Some(remote.data.clone());
                 remote.target_mode = original_target_mode(remote.scenario);
-                remote.stage = None;
-                disconnect = first && remote.scenario == Scenario::PublishReplyLost;
+                if remote.scenario == Scenario::PublishReplyLostWithReplacedStage {
+                    // Publication completed, but someone reused the staging name before reconnection.
+                    remote.stage_inode += 1;
+                    remote.data = b"unrelated replacement".to_vec();
+                } else {
+                    remote.stage = None;
+                }
+                disconnect = first && matches!(
+                    remote.scenario,
+                    Scenario::PublishReplyLost | Scenario::PublishReplyLostWithReplacedStage
+                );
             } else {
                 exit = 1;
             }
@@ -460,8 +489,18 @@ async fn docker_resumes_using_a_connection_reused_after_idle() {
 }
 
 #[tokio::test]
-async fn changed_partial_file_is_not_published() {
+async fn changed_partial_file_is_neither_published_nor_removed() {
     exercise(false, Scenario::Corrupt).await;
+}
+
+#[tokio::test]
+async fn file_changed_during_final_verification_is_neither_published_nor_removed() {
+    exercise(false, Scenario::VerifyCorrupt).await;
+}
+
+#[tokio::test]
+async fn docker_does_not_load_or_remove_a_stage_replaced_before_use() {
+    exercise(true, Scenario::DockerStageChanged).await;
 }
 
 #[tokio::test]
@@ -547,6 +586,16 @@ async fn files_do_not_chmod_a_substituted_stage_even_with_identical_bytes() {
 }
 
 #[tokio::test]
+async fn files_do_not_delete_a_substituted_stage_after_publication_rejection() {
+    exercise(false, Scenario::PublishStageRejected { before_publication: false }).await;
+}
+
+#[tokio::test]
+async fn files_do_not_delete_a_substituted_stage_before_publication() {
+    exercise(false, Scenario::PublishStageRejected { before_publication: true }).await;
+}
+
+#[tokio::test]
 async fn files_retry_the_stage_identity_check_when_its_reply_is_lost() {
     exercise(false, Scenario::PublishIdentityReplyLost).await;
 }
@@ -583,6 +632,11 @@ async fn files_confirm_publication_after_reply_is_lost() {
 }
 
 #[tokio::test]
+async fn files_do_not_delete_a_substituted_stage_after_lost_reply() {
+    exercise(false, Scenario::PublishReplyLostWithReplacedStage).await;
+}
+
+#[tokio::test]
 async fn docker_rechecks_tags_after_rehashing_on_a_new_connection() {
     exercise(true, Scenario::DockerTagChanged).await;
 }
@@ -605,6 +659,8 @@ enum Scenario {
     ResumeCreate,
     #[default]
     Resume,
+    VerifyCorrupt,
+    DockerStageChanged,
     ResumeAfterIdle,
     Corrupt,
     DiskFull,
@@ -622,11 +678,13 @@ enum Scenario {
     PublishUnsafeMode,
     PublishStageLinked,
     PublishStageReplaced,
+    PublishStageRejected { before_publication: bool },
     PublishIdentityReplyLost,
     PublishChanged,
     PublishChangedBeforeRetry,
     PublishCoarseTimestamps,
     PublishReplyLost,
+    PublishReplyLostWithReplacedStage,
     PublishStageChanged,
 }
 
@@ -639,13 +697,14 @@ async fn exercise(docker: bool, scenario: Scenario) {
     let unsafe_publication = matches!(
         scenario,
         Scenario::PublishWrongGroup | Scenario::PublishChanged | Scenario::PublishChangedBeforeRetry | Scenario::PublishCoarseTimestamps
-            | Scenario::PublishStageChanged | Scenario::PublishStageLinked | Scenario::PublishStageReplaced | Scenario::PublishUnsafeMode
+            | Scenario::PublishStageChanged | Scenario::PublishStageLinked | Scenario::PublishStageReplaced
+            | Scenario::PublishStageRejected { .. } | Scenario::PublishUnsafeMode
     );
     let target = matches!(
         scenario,
         Scenario::PublishPrivileged(_) | Scenario::PublishGroup | Scenario::PublishWrongGroup | Scenario::PublishExisting | Scenario::PublishModeCopied | Scenario::PublishStageLinked | Scenario::PublishStageReplaced | Scenario::PublishIdentityReplyLost
             | Scenario::PublishChanged | Scenario::PublishChangedBeforeRetry | Scenario::PublishLateMove | Scenario::PublishUnsafeMode
-            | Scenario::PublishCoarseTimestamps
+            | Scenario::PublishCoarseTimestamps | Scenario::PublishStageRejected { .. }
     ).then(|| b"original".to_vec());
     let remote = Arc::new(Mutex::new(Remote {
         target, target_mode: original_target_mode(scenario), scenario, ..Default::default()
@@ -764,12 +823,26 @@ async fn exercise(docker: bool, scenario: Scenario) {
                         break;
                     }
                     if corrupt && t.state == TransferState::Failed {
-                        assert!(t.error.unwrap().contains("no longer matches"));
+                        let stage = remote.lock().stage.clone().expect("changed partial upload was removed");
+                        let error = t.error.unwrap();
+                        assert!(error.contains("no longer matches"));
+                        assert!(error.contains(&stage));
+                        break;
+                    }
+                    if scenario == Scenario::VerifyCorrupt && t.state == TransferState::Failed {
+                        let stage = remote.lock().stage.clone().expect("changed verified upload was removed");
+                        let error = t.error.unwrap();
+                        assert!(error.contains("uploaded bytes did not match"));
+                        assert!(error.contains(&stage));
                         break;
                     }
                     if t.state == TransferState::Done {
-                        assert!(!corrupt && !unsafe_publication, "Files published during {scenario:?}");
+                        assert!(!corrupt && !unsafe_publication && scenario != Scenario::VerifyCorrupt, "Files published during {scenario:?}");
                         if scenario == Scenario::ResumeCreate { assert!(t.error.is_none()); }
+                        if scenario == Scenario::PublishReplyLostWithReplacedStage {
+                            let stage = remote.lock().stage.clone().expect("staging file was removed");
+                            assert!(t.error.unwrap().contains(&stage));
+                        }
                         break;
                     }
                     assert!(!matches!(t.state, TransferState::Failed | TransferState::Cancelled), "{:?}", t.error);
@@ -781,6 +854,12 @@ async fn exercise(docker: bool, scenario: Scenario) {
                     (phase, t.retry_attempt, t.bytes)
                 }
                 CoreEvent::ImageImport { job: j } if docker => {
+                    if scenario == Scenario::DockerStageChanged && j.state == "failed" {
+                        let stage = remote.lock().stage.clone().expect("replacement archive was removed");
+                        assert!(j.error.unwrap().contains("verified upload changed"));
+                        assert!(j.note.unwrap().contains(&stage));
+                        break;
+                    }
                     if scenario == Scenario::DockerTagChanged && j.state == "failed" {
                         assert!(j.error.unwrap().contains("Docker tags changed since confirmation"));
                         break;
@@ -902,6 +981,20 @@ async fn exercise(docker: bool, scenario: Scenario) {
             assert_eq!(server.target.as_deref(), Some(b"original".as_slice()));
             return;
         }
+        Scenario::PublishStageRejected { before_publication } => {
+            assert_eq!(server.publication_requests, usize::from(!before_publication));
+            assert_eq!(server.publications, 0);
+            assert_eq!(server.data, b"unrelated replacement");
+            assert_eq!(server.target.as_deref(), Some(b"original".as_slice()));
+            return;
+        }
+        Scenario::PublishReplyLostWithReplacedStage => {
+            assert_eq!(server.publication_requests, 1);
+            assert_eq!(server.publications, 1);
+            assert_eq!(server.data, b"unrelated replacement");
+            assert_eq!(server.target.as_deref(), Some(bytes.as_slice()));
+            return;
+        }
         Scenario::PublishLateMove => {
             assert_eq!(server.publications, 1);
             assert_eq!(server.target.as_deref(), Some(bytes.as_slice()));
@@ -937,6 +1030,19 @@ async fn exercise(docker: bool, scenario: Scenario) {
             assert_ne!(server.data[0], bytes[0]);
             return;
         }
+        Scenario::VerifyCorrupt => {
+            assert_eq!(server.publication_requests, 0);
+            assert_eq!(reconnects, 0);
+            assert!(server.target.is_none());
+            assert_eq!(server.data[1..], bytes[1..]);
+            assert_ne!(server.data[0], bytes[0]);
+            return;
+        }
+        Scenario::DockerStageChanged => {
+            assert_eq!(server.loads, 0);
+            assert_eq!(server.data, b"unrelated replacement");
+            return;
+        }
         _ => {}
     }
     assert_eq!(server.publications, usize::from(!docker && scenario == Scenario::Resume));
@@ -944,6 +1050,9 @@ async fn exercise(docker: bool, scenario: Scenario) {
         assert_eq!(server.loads, 0);
         assert_eq!(server.offsets, [0]);
         assert_eq!(phases.iter().any(|phase| phase == "paused"), cancel);
+        if full {
+            assert!(server.stage.is_none(), "an owned, unchanged stage should be cleaned up");
+        }
         return;
     }
     assert_eq!(reconnects, if corrupt { 1 } else { 2 });

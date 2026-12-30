@@ -23,7 +23,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev dbus-x11 gnome-keyring xvfb xauth
       - run: node --test .github/scripts/release.test.cjs site/downloads.test.cjs
       - run: rustup toolchain install
       - name: Verify signed update fixtures
@@ -43,6 +43,18 @@ jobs:
       - run: npm --workspace apps/desktop run build
       - run: cargo build --locked -p rookery-tauri
       - run: cargo test --locked -p rookery-tauri --lib
+      - name: Exercise native PIN storage and last-window shutdown on an isolated desktop
+        if: runner.os == 'Linux'
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: python3 -B ${{ github.workspace }}/scripts/test_linux_desktop.py
+        run: |
+          cargo test --locked -p rookery-core --lib native_keychain_pin -- --ignored
+          cargo test --locked -p rookery-tauri --lib last_window_close_drains -- --ignored
+      - name: Exercise a disposable PIN in the hosted runner's native credential store
+        if: runner.os != 'Linux'
+        env:
+          ROOKERY_TEST_NATIVE_KEYCHAIN: '1'
+        run: cargo test --locked -p rookery-core --lib native_keychain_pin -- --ignored
       - name: Check Linux GLib backport and GTK dependency resolution
         if: runner.os == 'Linux'
         run: |

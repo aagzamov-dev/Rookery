@@ -71,7 +71,7 @@ export async function requestAppShutdown(
       }
       return await finishShutdown(action, finish, sameWorkspace, () => dirtyDocs().length > 0 || openTransactions().length > 0);
     }
-    if (!(await allowDatabaseSessionClose(runningDatabaseSessions()))) return false;
+    if (!(await allowDatabaseSessionClose(runningDatabaseSessions())) || !sameWorkspace()) return false;
     if (queryRunning()) {
       await askConfirm({
         title: "Database query is running",

@@ -21,7 +21,9 @@ export function useAutoLock() {
     }
 
     function onInput(event: Event) {
-      if (checkDeadline()) {
+      // A wake event may already have locked the vault in this turn, before
+      // React applies the hidden and inert attributes to the workspace.
+      if (useVault.getState().lockPhase === "locking" || checkDeadline()) {
         event.preventDefault();
         event.stopImmediatePropagation();
         return;

@@ -13,6 +13,7 @@ pub(crate) enum UploadProgress {
     CreatingStage,
     StageNotCreated,
     Staged,
+    StageUncertain,
     Sending(u64),
     Checkpoint(u64),
     Paused(u64, u32),
@@ -719,7 +720,9 @@ impl Sftp {
                 digest,
                 cancel,
                 |progress| match progress {
-                    UploadProgress::CreatingStage => *recovery = Some(UploadStaging::Possible(staging.clone())),
+                    UploadProgress::CreatingStage | UploadProgress::StageUncertain => {
+                        *recovery = Some(UploadStaging::Possible(staging.clone()))
+                    }
                     UploadProgress::StageNotCreated => *recovery = None,
                     UploadProgress::Staged => *recovery = Some(UploadStaging::Confirmed(staging.clone())),
                     UploadProgress::Resuming => self.upload_stage(t, "resuming"),
@@ -742,6 +745,9 @@ impl Sftp {
             .await?
             .ok_or_else(|| Error::Other("Upload cancelled".into()))?;
 
+        // The publication checks can reject a changed staging path. Leave the
+        // complete file for inspection rather than deleting whatever is there.
+        *recovery = Some(UploadStaging::Possible(staging.clone()));
         let mut attempt = 0;
         let (current, stage_version) = loop {
             let result = cancellable(cancel, async {
@@ -775,14 +781,14 @@ impl Sftp {
         let version = stage_version.as_deref();
         let initial_stage = version.map(|version| PublicationStage { version, access: None });
         let result = publish_if_running(cancel, async {
+            // Once dispatched, publication errors already identify the stage.
+            *recovery = None;
             self.upload_stage(t, "publishing");
             publish_upload(&current, &staging, &t.remote, &original, initial_stage).await
         }).await;
         match result {
             Ok(()) => *recovery = None,
             Err(error) if transport_failed(&error) => {
-                // Preserve the complete stage until we know whether publication succeeded.
-                *recovery = None;
                 self.forget_upload_session(host_id, &current).await;
                 let reconciliation = async {
                     let mut attempt = 0;
@@ -823,8 +829,20 @@ impl Sftp {
                         .await;
                         let result = match check {
                             Ok(None) => {
-                                // The link may have succeeded before the staging name was removed.
-                                *recovery = Some(UploadStaging::Confirmed(staging.clone()));
+                                // A link can succeed before removing the staging name. The
+                                // destination confirms publication but says nothing about
+                                // what currently occupies the staging path.
+                                if original == "missing" {
+                                    if let Some(conn) = session {
+                                        let stage = tokio::time::timeout(
+                                            Duration::from_secs(5),
+                                            staging_attrs(&conn, &staging),
+                                        ).await;
+                                        if !matches!(stage, Ok(Ok(None))) {
+                                            *recovery = Some(UploadStaging::Possible(staging.clone()));
+                                        }
+                                    }
+                                }
                                 return Ok(());
                             }
                             Ok(Some((conn, stage))) => {
@@ -941,14 +959,14 @@ impl Sftp {
                                 return Err(sftp_err(error));
                             }
                         };
-                        create_confirmed = true;
-                        progress(UploadProgress::Staged);
                         let attrs = file.metadata().await.map_err(sftp_err)?;
                         let owner = attrs.uid.ok_or_else(|| Error::Other("The server did not report the upload staging owner.".into()))?;
                         let candidate = Staging { owner, total };
                         if staging_size(&attrs, &candidate)? != 0 {
                             return Err(Error::Other("The upload staging file was changed during setup.".into()));
                         }
+                        create_confirmed = true;
+                        progress(UploadProgress::Staged);
                         staging = Some(candidate);
                         new_file = Some(file);
                     }
@@ -957,7 +975,8 @@ impl Sftp {
                 let mut offset = if new_file.is_some() {
                     0
                 } else {
-                    require_staging(&conn, remote, staging).await?.0
+                    require_staging(&conn, remote, staging).await
+                        .inspect_err(|_| progress(UploadProgress::StageUncertain))?.0
                 };
                 let current_source = tokio::fs::metadata(local).await?;
                 if current_source.len() != total || current_source.modified()? != source_metadata.modified()? {
@@ -965,6 +984,7 @@ impl Sftp {
                 }
                 let mut digest = checkpoint.1.clone();
                 if offset < checkpoint.0 {
+                    progress(UploadProgress::StageUncertain);
                     return Err(Error::Other("The partial upload shrank since its last checkpoint. Start the upload again.".into()));
                 }
                 if offset > 0 && offset < total {
@@ -972,8 +992,10 @@ impl Sftp {
                     source.seek(SeekFrom::Start(checkpoint.0)).await?;
                     let tail = offset - checkpoint.0;
                     if hash_into(&mut source, tail, &mut digest).await? != tail
-                        || !remote_matches(&conn, remote, finish_hash(digest.clone()), offset).await?
+                        || !remote_matches(&conn, remote, finish_hash(digest.clone()), offset).await
+                            .inspect_err(|_| progress(UploadProgress::StageUncertain))?
                     {
+                        progress(UploadProgress::StageUncertain);
                         return Err(Error::Other("The partial upload no longer matches the source. Start the upload again.".into()));
                     }
                     checkpoint = (offset, digest.clone());
@@ -1017,8 +1039,12 @@ impl Sftp {
                 }
                 progress(UploadProgress::Sending(total));
                 progress(UploadProgress::Verifying);
-                let (size, modified) = require_staging(&conn, remote, staging).await?;
-                if size != total || !remote_matches(&conn, remote, expected, total).await? {
+                let (size, modified) = require_staging(&conn, remote, staging).await
+                    .inspect_err(|_| progress(UploadProgress::StageUncertain))?;
+                if size != total || !remote_matches(&conn, remote, expected, total).await
+                    .inspect_err(|_| progress(UploadProgress::StageUncertain))?
+                {
+                    progress(UploadProgress::StageUncertain);
                     return Err(Error::Other("The uploaded bytes did not match the approved file. Start the upload again.".into()));
                 }
                 if !create_confirmed {

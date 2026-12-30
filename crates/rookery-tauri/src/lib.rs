@@ -64,6 +64,31 @@ impl NativeExit {
         self.pending = Some((code, ready.clone()));
         ExitAction::Drain { code, ready }
     }
+
+    fn handle(&mut self, app: &tauri::AppHandle, code: Option<i32>, api: tauri::ExitRequestApi) {
+        let state = app.state::<AppState>();
+        let core = &state.core;
+        match self.request(code, || {
+            core.image_imports.begin_exit();
+            core.sftp.begin_upload_exit();
+            core.image_imports.has_running() || core.sftp.has_uploads()
+        }) {
+            ExitAction::Allow => {}
+            ExitAction::Prevent => api.prevent_exit(),
+            ExitAction::Drain { code, ready } => {
+                api.prevent_exit();
+                let handle = app.clone();
+                let imports = core.image_imports.clone();
+                let sftp = core.sftp.clone();
+                tauri::async_runtime::spawn(async move {
+                    let deadline = std::time::Duration::from_secs(30);
+                    tokio::join!(imports.wait_idle(deadline), sftp.wait_uploads(deadline));
+                    ready.store(true, Ordering::SeqCst);
+                    handle.exit(code);
+                });
+            }
+        }
+    }
 }
 
 pub fn run() {
@@ -295,28 +320,7 @@ pub fn run() {
         .run(move |app, event| {
             // Keep sessions available for outstanding publication replies and import cleanup.
             if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
-                let state = app.state::<AppState>();
-                let core = &state.core;
-                match native_exit.request(code, || {
-                    core.image_imports.begin_exit();
-                    core.sftp.begin_upload_exit();
-                    core.image_imports.has_running() || core.sftp.has_uploads()
-                }) {
-                    ExitAction::Allow => {}
-                    ExitAction::Prevent => api.prevent_exit(),
-                    ExitAction::Drain { code, ready } => {
-                        api.prevent_exit();
-                        let handle = app.clone();
-                        let imports = core.image_imports.clone();
-                        let sftp = core.sftp.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let deadline = std::time::Duration::from_secs(30);
-                            tokio::join!(imports.wait_idle(deadline), sftp.wait_uploads(deadline));
-                            ready.store(true, Ordering::SeqCst);
-                            handle.exit(code);
-                        });
-                    }
-                }
+                native_exit.handle(app, code, api);
             }
         });
 }
@@ -324,6 +328,52 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires the isolated Linux desktop fixture"]
+    fn last_window_close_drains_a_pending_folder_upload() {
+        use rookery_core::model::TransferState;
+        use tauri::RunEvent;
+
+        let root = std::path::PathBuf::from(std::env::var_os("ROOKERY_NATIVE_TEST_DIR").unwrap());
+        let core = Core::init(root.join("profile")).unwrap();
+        core.vault.lock().create("test password").unwrap();
+        let folder = root.join("upload");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("data"), b"fixture").unwrap();
+        // Hold the upload at admission until the real last-window event cancels it.
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let sftp = core.sftp.clone();
+        let id = runtime.block_on(sftp.upload_dir("fixture", folder, "/remote")).unwrap();
+        let mut context = tauri::generate_context!();
+        let window = &mut context.config_mut().app.windows[0];
+        window.visible = false;
+        window.url = tauri::WebviewUrl::External("about:blank".parse().unwrap());
+        let app = tauri::Builder::default().any_thread()
+            .manage(AppState { core, attachments: Mutex::default() })
+            .build(context).unwrap();
+        let mut exit = NativeExit::default();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let observed = requests.clone();
+        let upload = sftp.clone();
+        let code = app.run_return(move |handle, event| match event {
+            RunEvent::Ready => handle.get_webview_window("main").unwrap().close().unwrap(),
+            RunEvent::ExitRequested { api, code, .. } => {
+                observed.lock().push(code);
+                exit.handle(handle, code, api);
+                if code.is_none() {
+                    runtime.block_on(upload.wait_uploads(std::time::Duration::from_secs(5)));
+                }
+            }
+            _ => {}
+        });
+        assert_eq!(code, 0);
+        assert_eq!(*requests.lock(), [None, Some(0)]);
+        assert!(!sftp.has_uploads());
+        let transfer = sftp.transfer_status().into_iter().find(|item| item.id == id).unwrap();
+        assert_eq!(transfer.state, TransferState::Cancelled);
+    }
 
     #[test]
     fn native_exit_waits_for_drain_and_preserves_the_requested_code() {

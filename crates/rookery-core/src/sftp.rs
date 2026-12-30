@@ -659,8 +659,7 @@ impl Sftp {
             let res: Result<()> = async {
                 let mut src = c.s.open(&remote).await.map_err(sftp_err)?;
                 let tmp = local.with_file_name(format!(".{}.{}.rookerypart", local.file_name().unwrap_or_default().to_string_lossy(), t.id));
-                recovery = Some(tmp.to_string_lossy().into_owned());
-                let mut dst = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).await?;
+                let mut dst = open_download_staging(&tmp, &mut recovery).await?;
                 let mut buf = vec![0u8; CHUNK];
                 let mut last = Instant::now();
                 loop {
@@ -688,7 +687,7 @@ impl Sftp {
                     t.state = TransferState::Failed;
                     me.sessions.lock().await.remove(&t.host_id);
                     t.error = Some(match &recovery {
-                        Some(path) => format!("{e}. Partial recovery file: {path}"),
+                        Some(path) => format!("{e}. Partial recovery file: {}", path.display()),
                         None => e.to_string(),
                     });
                 }
@@ -962,6 +961,12 @@ impl Sftp {
         self.edits.lock().retain(|(host, _), _| host != host_id);
         self.sessions.lock().await.remove(host_id);
     }
+}
+
+async fn open_download_staging(path: &Path, recovery: &mut Option<PathBuf>) -> Result<tokio::fs::File> {
+    let file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(path).await?;
+    *recovery = Some(path.to_owned());
+    Ok(file)
 }
 
 pub(crate) async fn create_staging(c: &Conn, path: &str) -> Result<russh_sftp::client::fs::File> {
@@ -1597,6 +1602,24 @@ mod guard_tests {
         let transfer = core.sftp.transfer_status().into_iter().find(|t| t.id == id).unwrap();
         assert_eq!(transfer.state, TransferState::Cancelled);
         assert!(!core.sftp.has_uploads());
+    }
+
+    #[tokio::test]
+    async fn download_staging_only_reports_recovery_after_exclusive_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir.path().join(".notes.collision.rookerypart");
+        tokio::fs::write(&sentinel, b"other transfer").await.unwrap();
+        let mut recovery = None;
+        assert!(open_download_staging(&sentinel, &mut recovery).await.is_err());
+        assert_eq!(tokio::fs::read(&sentinel).await.unwrap(), b"other transfer");
+        assert_eq!(recovery, None);
+
+        let owned = dir.path().join(".notes.owned.rookerypart");
+        let mut staging = open_download_staging(&owned, &mut recovery).await.unwrap();
+        staging.write_all(b"partial download").await.unwrap();
+        staging.shutdown().await.unwrap();
+        assert_eq!(recovery.as_deref(), Some(owned.as_path()));
+        assert_eq!(tokio::fs::read(owned).await.unwrap(), b"partial download");
     }
 
     #[tokio::test]

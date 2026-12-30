@@ -703,23 +703,28 @@ class TerminalRegistry {
   }
 
   async pasteFromClipboard(key: string) {
+    const workspace = useVault.getState().status;
     const source = this.byKey.get(key);
     const channel = source?.termId;
-    if (!source || source.blockInput) return;
+    if (!workspace?.unlocked || !source || source.blockInput) return;
     let text: string | null = null;
     try {
       text = await readClipboard();
     } catch (err) {
+      if (useVault.getState().status !== workspace) return;
       this.byKey.get(key)?.term.write(`\r\n\x1b[33m${(err as Error).message}\x1b[0m\r\n`);
       text = null;
     }
-    if (text && this.byKey.get(key) === source && source.termId === channel) await this.pasteText(key, text);
+    if (text && useVault.getState().status === workspace && this.byKey.get(key) === source && source.termId === channel) {
+      await this.pasteText(key, text);
+    }
   }
 
   /** Paste with the multi-line warning (docs/03 §3.4). */
   async pasteText(key: string, text: string) {
+    const workspace = useVault.getState().status;
     const e = this.byKey.get(key);
-    if (!e || !text || e.blockInput) return;
+    if (!workspace?.unlocked || !e || !text || e.blockInput) return;
     const channel = e.termId;
     const normalized = text.replace(/\r\n?/g, "\n");
     const lines = normalized.replace(/\n+$/, "").split("\n");
@@ -733,6 +738,7 @@ class TerminalRegistry {
         confirmLabel: `Paste ${lines.length} lines`,
         danger: prod,
       });
+      if (useVault.getState().status !== workspace) return;
       if (!ok) {
         e.term.focus();
         return;

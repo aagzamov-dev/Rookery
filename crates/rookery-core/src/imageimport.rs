@@ -1547,7 +1547,7 @@ impl ImageImports {
             |progress| {
                 job.retry_attempt = None;
                 match progress {
-                    UploadProgress::CreatingStage => {
+                    UploadProgress::CreatingStage | UploadProgress::StageUncertain => {
                         *temp.lock() = Some(UploadStaging::Possible(remote.clone()));
                         return;
                     }
@@ -1582,6 +1582,9 @@ impl ImageImports {
             return Ok(Outcome::Cancelled);
         };
 
+        // A failed pre-load check can mean another file occupies this path.
+        // Only the successful checks below restore automatic cleanup.
+        *temp.lock() = Some(UploadStaging::Possible(remote.clone()));
         let mut attempt = 0;
         let h = loop {
             self.validate_destination(host_id, Some(destination))?;
@@ -1610,6 +1613,7 @@ impl ImageImports {
             }
         };
         self.validate_destination(host_id, Some(destination))?;
+        *temp.lock() = Some(UploadStaging::Confirmed(remote.clone()));
         if cancel.load(Ordering::SeqCst) {
             return Ok(Outcome::Cancelled);
         }

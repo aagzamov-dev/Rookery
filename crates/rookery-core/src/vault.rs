@@ -132,10 +132,15 @@ impl PinStore for KeyringPinStore {
             .map_err(|e| Error::Keychain(e.to_string()))
     }
     fn delete(&self, vault_id: &str) -> Result<()> {
-        match Self::entry(vault_id)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(Error::Keychain(e.to_string())),
+        // A failed migration cleanup may have left a second, older PIN.
+        // Remove the fallback first so a failed clear cannot reactivate it.
+        for service in [LEGACY_KEYCHAIN_SERVICE, KEYCHAIN_SERVICE] {
+            match Self::entry_in(service, vault_id)?.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => {}
+                Err(e) => return Err(Error::Keychain(e.to_string())),
+            }
         }
+        Ok(())
     }
 }
 
@@ -303,12 +308,13 @@ impl Vault {
         let pk = derive(pin.as_bytes(), &salt, entry.kdf)?;
         match open(&pk, &entry.wrapped_vk, vault_id.as_bytes()) {
             Ok(vk) => {
-                self.vk = Some(to_key(&vk)?);
+                let key = to_key(&vk)?;
                 if entry.failures != 0 {
                     entry.failures = 0;
                     entry.last_fail_ms = 0;
                     self.pins.set(&vault_id, &serde_json::to_string(&entry)?)?;
                 }
+                self.vk = Some(key);
                 Ok(())
             }
             Err(_) => {
@@ -964,6 +970,34 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a disposable native keychain"]
+    fn native_keychain_pin_survives_restart_and_clears_legacy_copy() {
+        assert_eq!(std::env::var("ROOKERY_TEST_NATIVE_KEYCHAIN").as_deref(), Ok("1"),
+            "run with the isolated native keychain fixture");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let mut v = Vault::load_or_new(&path).unwrap();
+        v.create("fixture master password").unwrap();
+        v.set("fixture", "saved").unwrap();
+        v.set_pin("1234").unwrap();
+        let id = v.vault_id().unwrap().to_owned();
+        let legacy = KeyringPinStore::entry_in(LEGACY_KEYCHAIN_SERVICE, &id).unwrap();
+        // Simulate a completed migration whose old keychain entry could not be deleted.
+        legacy.set_password(&KeyringPinStore.get(&id).unwrap().unwrap()).unwrap();
+        v.change_pin("5678", &PinCredential::Pin("1234".into())).unwrap();
+        drop(v);
+
+        let mut reopened = Vault::load_or_new(&path).unwrap();
+        assert!(matches!(reopened.unlock_pin("1234"), Err(Error::WrongPin { .. })));
+        reopened.unlock_pin("5678").unwrap();
+        assert_eq!(reopened.get("fixture").unwrap().unwrap().as_str(), "saved");
+        reopened.clear_pin().unwrap();
+        reopened.lock();
+        assert!(matches!(reopened.unlock_pin("1234"), Err(Error::PinNotSet)));
+        assert!(!reopened.is_unlocked());
+    }
+
+    #[test]
     fn pin_write_failure_keeps_existing_pin_and_lock_state() {
         struct FailingPins { pins: MemPins, fail: Arc<std::sync::atomic::AtomicBool> }
         impl PinStore for FailingPins {
@@ -980,9 +1014,13 @@ mod tests {
         v.create("correct horse battery").unwrap();
         v.set_pin("1234").unwrap();
         v.lock();
+        assert!(matches!(v.unlock_pin("9999"), Err(Error::WrongPin { .. })));
         fail.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(matches!(v.change_pin("4321", &PinCredential::Master("correct horse battery".into())), Err(Error::Keychain(_))));
         assert!(!v.is_unlocked());
+        assert!(matches!(v.unlock_pin("1234"), Err(Error::Keychain(_))));
+        assert!(!v.is_unlocked(), "failed keychain reset must leave the vault locked");
+        assert!(matches!(v.get("fixture"), Err(Error::VaultLocked)));
         fail.store(false, std::sync::atomic::Ordering::Relaxed);
         v.unlock_pin("1234").unwrap();
     }

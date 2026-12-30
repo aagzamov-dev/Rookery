@@ -140,6 +140,27 @@ it.each(["focus", "pageshow", "visibilitychange", "keydown", "pointerdown", "cli
   },
 );
 
+it("blocks input queued behind a wake event while the workspace is locking", async () => {
+  const now = Date.now() + useKeys.getState().app.autoLockMin * 60_000 + 1;
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  ipc.vaultLock.mockResolvedValueOnce(locked);
+  const notes = document.querySelector<HTMLInputElement>('[aria-label="Server notes"]')!;
+  const received = vi.fn();
+  notes.addEventListener("keydown", received);
+  const key = new KeyboardEvent("keydown", { key: "Enter", cancelable: true, bubbles: true });
+
+  await act(async () => {
+    window.dispatchEvent(new Event("focus"));
+    expect(useVault.getState().lockPhase).toBe("locking");
+    // Input may already be queued before React hides the old workspace.
+    notes.dispatchEvent(key);
+  });
+
+  expect(key.defaultPrevented).toBe(true);
+  expect(received).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(container.querySelector('[aria-label="PIN"]'));
+});
+
 it("starts a fresh idle interval after PIN unlock and respects Never", async () => {
   const app = useKeys.getState().app;
   const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 3_600_000);

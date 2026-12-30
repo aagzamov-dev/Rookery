@@ -6,7 +6,7 @@ import { useEditor } from "../stores/editor";
 import { useSql, type SqlSessionMeta } from "../stores/sql";
 import { useVault } from "../stores/vault";
 import { useFinalShutdown } from "./finalShutdown";
-import { requestWindowClose } from "./tabActions";
+import { requestAppShutdown, requestWindowClose } from "./tabActions";
 
 const ipc = vi.hoisted(() => ({ invoke: vi.fn(), sqlTx: vi.fn(async (_id: string, _action: string) => {}) }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: ipc.invoke }));
@@ -110,6 +110,15 @@ it("explains why a locked workspace with open work needs unlocking before exit",
   expect(destroy).not.toHaveBeenCalled();
   expect(useVault.getState().closeRequiresUnlock).toBe(true);
   expect(useDialogs.getState().current).toBeNull();
+});
+
+it("cancels an update review if locking starts during the first work check", async () => {
+  const review = vi.fn(async () => true);
+  const closing = requestAppShutdown("updating Rookery", destroy, review);
+  useVault.getState().markLocked();
+  expect(await closing).toBe(false);
+  expect(review).not.toHaveBeenCalled();
+  expect(destroy).not.toHaveBeenCalled();
 });
 
 it("does not commit a different transaction that appeared while the prompt was open", async () => {

@@ -7,9 +7,12 @@ import { COMPUTER_ID } from "../../local/target";
 import { useSessions } from "../../../stores/sessions";
 import { useTabs } from "../../../stores/tabs";
 import { useNotifications } from "../../../stores/notifications";
+import { useDialogs } from "../../../stores/dialogs";
+import { useVault } from "../../../stores/vault";
 import { terminalRegistry as registry, type TermOptions } from "./registry";
 
 const ipc = vi.hoisted(() => ({
+  clipboardRead: vi.fn<() => Promise<string>>(),
   localTermOpen: vi.fn(async () => "local"),
   localTermClose: vi.fn(async () => {}),
   localTermWrite: vi.fn(async () => {}),
@@ -32,6 +35,7 @@ vi.mock("@xterm/xterm", () => ({
     private input?: (data: string) => void;
     onData(handler: (data: string) => void) { this.input = handler; }
     paste(data: string) { this.input?.(data); }
+    focus() {}
     dispose() {}
     write() {}
   },
@@ -52,6 +56,52 @@ afterEach(() => {
   registry.dispose("k");
   vi.clearAllMocks();
 });
+
+const unlocked = { initialised: true, unlocked: true, pin_set: true, pin_disabled: false, pin_length: 4, pin_attempts_left: 5 };
+
+it.each([false, true])("drops clipboard data read across a vault lock (unlocked again: %s)", async (again) => {
+  await open();
+  useVault.getState().setStatus(unlocked);
+  let deliver!: (text: string) => void;
+  ipc.clipboardRead.mockImplementationOnce(() => new Promise<string>((resolve) => { deliver = resolve; }));
+  try {
+    const paste = registry.pasteFromClipboard("k");
+    useVault.getState().markLocked();
+    if (again) useVault.getState().setStatus({ ...unlocked });
+    deliver("old command");
+    await paste;
+    expect(ipc.termWrite).not.toHaveBeenCalled();
+
+    useVault.getState().setStatus({ ...unlocked });
+    ipc.clipboardRead.mockResolvedValueOnce("new paste");
+    await registry.pasteFromClipboard("k");
+    expect(ipc.termWrite).toHaveBeenCalledExactlyOnceWith("channel", "new paste");
+  } finally {
+    useVault.setState({ status: null });
+  }
+});
+
+it("requires a new multiline paste after locking while its confirmation is open", async () => {
+  await open();
+  const { terminal } = useKeys.getState();
+  useKeys.setState({ terminal: { ...terminal, warnMultilinePaste: true } });
+  useVault.getState().setStatus(unlocked);
+  try {
+    const paste = registry.pasteText("k", "first\nsecond\n");
+    const dialog = useDialogs.getState().current;
+    if (dialog?.kind !== "confirm") throw new Error("Expected a paste confirmation");
+    useVault.getState().markLocked();
+    useVault.getState().setStatus({ ...unlocked });
+    dialog.resolve(true);
+    useDialogs.getState().done();
+    await paste;
+    expect(ipc.termWrite).not.toHaveBeenCalled();
+  } finally {
+    useVault.setState({ status: null });
+    useKeys.setState({ terminal });
+  }
+});
+
 it("reopens a lost terminal once when selected without replaying offline commands", async () => {
   await open();
   registry.setVisible("k", false);

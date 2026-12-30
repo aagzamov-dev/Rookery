@@ -462,17 +462,54 @@ fn read_limited(path: &Path) -> Result<Vec<u8>> {
 }
 
 /// Atomic write next to the target (cloud clients never upload a half-written file).
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+fn write_atomic(path: &Path, bytes: &[u8], sync_device: Option<&str>) -> Result<()> {
     check_file_size(bytes.len() as u64)?;
     let tmp = path.with_file_name(format!(".rookery-{}.tmp", new_id()));
     let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let written = file.write_all(bytes).and_then(|_| file.sync_all());
     drop(file);
-    if let Err(error) = written.and_then(|_| std::fs::rename(&tmp, path)) {
+    let published = written.map_err(Error::from).and_then(|_| match sync_device {
+        Some(device_id) => publish_sync_backup(&tmp, path, device_id),
+        None => std::fs::rename(&tmp, path).map_err(Error::from),
+    });
+    if let Err(error) = published {
         let _ = std::fs::remove_file(&tmp);
-        return Err(error.into());
+        return Err(error);
     }
     Ok(())
+}
+
+fn publish_sync_backup(stage: &Path, path: &Path, device_id: &str) -> Result<()> {
+    let read_error = |error: Error| Error::Other(format!(
+        "Could not read the existing sync backup at {} ({error}). Nothing was replaced. Check access and retry.",
+        path.display(),
+    ));
+    let existing = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            return crate::computer::rename_exclusive(stage, path);
+            #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+            {
+                std::fs::hard_link(stage, path)?;
+                std::fs::remove_file(stage)?;
+                return Ok(());
+            }
+        }
+        Err(error) => return Err(read_error(error.into())),
+    };
+    // The name contains only a prefix of the device ID. Check the full ID in
+    // the file header, which remains readable after a sync password rotation.
+    if existing.is_file() {
+        let bytes = read_limited(path).map_err(read_error)?;
+        if split_file(&bytes).is_ok_and(|(header, _, encrypted)| header.device_id == device_id && encrypted.len() >= 16) {
+            return std::fs::rename(stage, path).map_err(Error::from);
+        }
+    }
+    Err(Error::Other(format!(
+        "The sync backup path already contains an unrecognized file at {} and nothing was replaced. Move the existing file to another name, then retry.",
+        path.display(),
+    )))
 }
 
 fn slug(s: &str) -> String {
@@ -688,7 +725,7 @@ impl Backup {
     /// Write a full backup. `password` None = the saved sync password.
     pub fn export_file(&self, path: &Path, password: Option<&str>) -> Result<()> {
         let bytes = self.encrypt_payload(password)?;
-        write_atomic(path, &bytes)
+        write_atomic(path, &bytes, None)
     }
 
     /// Peek into a backup before importing. Fails with `WrongPassword` when the password does not fit.
@@ -822,7 +859,7 @@ impl Backup {
         let need = force_push || !own_path.exists() || self.state.lock().pushed.as_deref() != Some(rev.as_str());
         if need {
             let bytes = self.encrypt_payload(None)?;
-            write_atomic(&own_path, &bytes)?;
+            write_atomic(&own_path, &bytes, Some(&cfg.device_id))?;
             self.state.lock().pushed = Some(rev);
         }
         Ok(merged_any.then_some(total))
@@ -1237,7 +1274,7 @@ mod tests {
         let path = tmp.path().join("previous.rookerybackup");
         std::fs::write(&path, b"keep this backup").unwrap();
         let too_large = vec![0; MAX_FILE as usize + 1];
-        assert!(write_atomic(&path, &too_large).is_err());
+        assert!(write_atomic(&path, &too_large, None).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"keep this backup");
     }
 
@@ -1259,10 +1296,54 @@ mod tests {
         let other = path.with_extension("rookery-tmp");
         std::fs::write(&path, b"old backup").unwrap();
         std::fs::write(&other, b"other work").unwrap();
-        write_atomic(&path, b"new backup").unwrap();
+        write_atomic(&path, b"new backup", None).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"new backup");
         assert_eq!(std::fs::read(&other).unwrap(), b"other work");
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn sync_preserves_the_reason_when_an_existing_backup_cannot_be_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("device.rookerybackup");
+        // Sparse length triggers the read limit before allocating a payload.
+        File::create(&path).unwrap().set_len(MAX_FILE + 1).unwrap();
+        let error = write_atomic(&path, b"new", Some("device")).unwrap_err().to_string();
+        assert!(error.contains("too large"), "{error}");
+        assert!(!error.contains("Move the existing file"), "{error}");
+        assert_eq!(path.metadata().unwrap().len(), MAX_FILE + 1);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_retries_after_windows_reader_releases_the_destination() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("sync");
+        std::fs::create_dir(&folder).unwrap();
+        let core = crate::Core::init(tmp.path().join("app")).unwrap();
+        core.vault.lock().create("master password").unwrap();
+        core.backup.set_password("sync password").unwrap();
+        let cfg = core.backup.config().unwrap();
+        core.backup.sync_inner(&folder, &cfg, false).unwrap();
+        let path = std::fs::read_dir(&folder).unwrap().next().unwrap().unwrap().path();
+        let previous = std::fs::read(&path).unwrap();
+        // A reader can hold its file without sharing any access with other processes.
+        let reader = File::options().read(true).share_mode(0).open(&path).unwrap();
+
+        let error = core.backup.sync_inner(&folder, &cfg, true).unwrap_err().to_string();
+        assert!(error.contains("retry"), "{error}");
+        assert!(!error.contains("Move the existing file"), "{error}");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+
+        drop(reader);
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+        core.backup.sync_inner(&folder, &cfg, true).unwrap();
+        assert_ne!(std::fs::read(&path).unwrap(), previous);
+        assert!(core.backup.inspect_file(&path, None).is_ok());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
     }
 
     #[test]
@@ -1295,6 +1376,38 @@ mod tests {
         assert_eq!(core.backup.inspect_file(&destination, None).unwrap().device_name, "After");
         assert_eq!(std::fs::read(&previous).unwrap(), original);
         assert_eq!(std::fs::read(&archive).unwrap(), original);
+    }
+
+    #[test]
+    fn sync_keeps_unrecognized_files_at_the_device_backup_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("sync");
+        std::fs::create_dir(&folder).unwrap();
+        let core = crate::Core::init(tmp.path().join("app")).unwrap();
+        core.vault.lock().create("master password").unwrap();
+        core.backup.set_password("sync password").unwrap();
+        let cfg = core.backup.config().unwrap();
+        let path = folder.join(format!("rookery-{}-{}.rookerybackup", slug(&cfg.device_name), &cfg.device_id[..8]));
+        let foreign = crate::Core::init(tmp.path().join("other-app")).unwrap();
+        foreign.vault.lock().create("other master password").unwrap();
+        let foreign_file = tmp.path().join("foreign.rookerybackup");
+        foreign.backup.export_file(&foreign_file, Some("sync password")).unwrap();
+        let foreign_bytes = std::fs::read(&foreign_file).unwrap();
+
+        for bytes in [b"unrecognized file".as_slice(), foreign_bytes.as_slice()] {
+            std::fs::write(&path, bytes).unwrap();
+            let error = core.backup.sync_inner(&folder, &cfg, true).unwrap_err();
+            assert!(error.to_string().contains("nothing was replaced"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        }
+
+        std::fs::rename(&path, folder.join("rookery-preserved.rookerybackup")).unwrap();
+        core.backup.sync_inner(&folder, &cfg, false).unwrap();
+        core.backup.set_password("rotated sync password").unwrap();
+        core.backup.sync_inner(&folder, &cfg, false).unwrap();
+        assert!(core.backup.inspect_file(&path, Some("rotated sync password")).is_ok());
+        assert_eq!(std::fs::read(folder.join("rookery-preserved.rookerybackup")).unwrap(), foreign_bytes);
     }
 
     #[tokio::test(flavor = "multi_thread")]
