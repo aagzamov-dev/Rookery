@@ -1,6 +1,7 @@
 // One keydown listener (capture phase) for every shortcut in the app.
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { activeServerHostId, closeTab, lockApp, cycleTab } from "../app/tabActions";
+import { useFinalShutdown } from "../app/finalShutdown";
 import { COMPUTER_ID } from "../features/local/target";
 import { useLocalShells } from "../features/local/LocalTab";
 import { terminalRegistry } from "../features/server-tab/terminal/registry";
@@ -61,13 +62,13 @@ export function activeTerminalKey(termKey: string | null): string | null {
   return null;
 }
 
-function workspaceHidden() {
+function workspaceUnavailable() {
   const { status, pinSkipped } = useVault.getState();
-  return needsLockScreen(status, pinSkipped);
+  return useFinalShutdown.getState().active || needsLockScreen(status, pinSkipped);
 }
 
 export function runAction(id: ActionId, termKey: string | null) {
-  if (workspaceHidden()) return;
+  if (workspaceUnavailable()) return;
   if (id === "sql.editCell") {
     document.activeElement?.closest("[data-sql-grid]")?.dispatchEvent(new Event("sql-edit-cell"));
     return;
@@ -333,7 +334,7 @@ export function installKeyDispatcher(): () => void {
 
   const onKey = (e: KeyboardEvent) => {
     const keys = useKeys.getState();
-    if (e.defaultPrevented || keys.recording || workspaceHidden()) return;
+    if (e.defaultPrevented || keys.recording || workspaceUnavailable()) return;
     const chord = eventToChord(e);
     if (!chord) return;
     // Overlays own their shortcuts, including when a portal is taking focus.

@@ -6,6 +6,7 @@ import type { VaultStatus } from "../ipc/bindings/VaultStatus";
 import { useVault } from "../stores/vault";
 import { Modal } from "../ui/primitives";
 import { ContextMenu } from "../ui/ContextMenu";
+import { ShortcutRecorder } from "../ui/ShortcutRecorder";
 import { App } from "./App";
 
 const ipc = vi.hoisted(() => ({
@@ -18,6 +19,7 @@ const ipc = vi.hoisted(() => ({
 vi.mock("../ipc/api", () => ({ api: ipc }));
 vi.mock("./Shell", () => ({
   Shell: () => <>
+    <ShortcutRecorder value={null} onChange={() => {}} />
     <Modal title="Server details" onClose={() => {}}><input aria-label="Server notes" /></Modal>
     <ContextMenu x={0} y={0} items={[{ label: "Export database", onClick: () => {} }]} onClose={() => {}} />
   </>,
@@ -69,7 +71,9 @@ it("covers the workspace during a single pending lock and lets the PIN take focu
     await act(async () => { finish(locked); await first; await second; });
   }
   const pin = container.querySelector<HTMLInputElement>('[aria-label="PIN"]')!;
-  pin.focus();
+  expect(document.activeElement).toBe(pin);
+  pin.blur();
+  window.dispatchEvent(new Event("focus"));
   expect(document.activeElement).toBe(pin);
   expect(dialog.closest("[hidden]")).not.toBeNull();
 });
@@ -94,4 +98,19 @@ it("keeps the workspace covered when lock fails and allows a retry", async () =>
   await act(async () => retry.click());
   expect(container.querySelector('[aria-label="PIN"]')).not.toBeNull();
   expect(ipc.vaultLock).toHaveBeenCalledTimes(2);
+});
+
+it("allows PIN keystrokes when the workspace locks during shortcut recording", async () => {
+  const record = Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "Not set")!;
+  await act(async () => record.click());
+  const before = new KeyboardEvent("keydown", { key: "1", cancelable: true });
+  window.dispatchEvent(before);
+  expect(before.defaultPrevented).toBe(true);
+
+  ipc.vaultLock.mockResolvedValueOnce(locked);
+  await act(async () => { await useVault.getState().lock(); });
+  const pin = container.querySelector<HTMLInputElement>('[aria-label="PIN"]')!;
+  const digit = new KeyboardEvent("keydown", { key: "1", cancelable: true, bubbles: true });
+  pin.dispatchEvent(digit);
+  expect(digit.defaultPrevented).toBe(false);
 });

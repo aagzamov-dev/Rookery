@@ -7,6 +7,8 @@
 //! - VK lives only in memory and is zeroized on lock.
 
 use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -16,8 +18,10 @@ use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::db::{Db, CREDENTIAL_COMMIT_KEY};
 use crate::model::VaultStatus;
 use crate::{now_ms, Error, Result};
 
@@ -58,6 +62,15 @@ struct VaultFile {
     kdf: KdfParams,
     wrapped_vk: Sealed,
     secrets: BTreeMap<String, Sealed>,
+}
+
+/// The old vault contains only sealed secrets. SQLite records which side committed.
+#[derive(Serialize, Deserialize)]
+struct CredentialJournal {
+    previous_commit: Option<String>,
+    commit: String,
+    before: VaultFile,
+    after_hash: [u8; 32],
 }
 
 /// Stored in the OS keychain, never on disk.
@@ -132,6 +145,7 @@ pub struct Vault {
     vk: Option<Zeroizing<[u8; 32]>>,
     pins: Box<dyn PinStore>,
     defer_save: bool,
+    recovery_required: bool,
 }
 
 impl Vault {
@@ -141,12 +155,16 @@ impl Vault {
 
     pub fn with_pin_store(path: impl AsRef<Path>, pins: Box<dyn PinStore>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let file = if path.exists() {
-            Some(serde_json::from_slice(&std::fs::read(&path)?)?)
-        } else {
-            None
-        };
-        Ok(Self { path, file, vk: None, pins, defer_save: false })
+        let _writer = lock_writer(&path)?;
+        require_no_journal(&path)?;
+        let file = read_optional(&path)?.map(|bytes| serde_json::from_slice(&bytes)).transpose()?;
+        Ok(Self { path, file, vk: None, pins, defer_save: false, recovery_required: false })
+    }
+
+    pub(crate) fn load_profile(path: PathBuf, db: &Db) -> Result<Self> {
+        let _writer = lock_writer(&path)?;
+        let file = recover_file(&path, db)?;
+        Ok(Self { path, file, vk: None, pins: Box::new(KeyringPinStore), defer_save: false, recovery_required: false })
     }
 
     pub fn is_initialised(&self) -> bool {
@@ -190,12 +208,14 @@ impl Vault {
             wrapped_vk: seal(&kek, vk.as_ref(), b"vk")?,
             secrets: BTreeMap::new(),
         };
+        self.publish(None, &file)?;
         self.file = Some(file);
         self.vk = Some(vk);
-        self.save()
+        Ok(())
     }
 
     pub fn unlock_master(&mut self, master: &str) -> Result<()> {
+        self.check_recovery()?;
         let file = self.file.as_ref().ok_or(Error::VaultNotInitialised)?;
         let salt = B64.decode(&file.salt).map_err(|_| Error::Crypto)?;
         let kek = derive(master.as_bytes(), &salt, file.kdf)?;
@@ -214,6 +234,7 @@ impl Vault {
         let salt = B64.decode(&file.salt).map_err(|_| Error::Crypto)?;
         let kek = derive(master.as_bytes(), &salt, file.kdf)?;
         open(&kek, &file.wrapped_vk, b"vk").map_err(|_| Error::WrongPassword)?;
+        let _profile = self.lock_current_file()?;
         Ok(())
     }
 
@@ -267,6 +288,7 @@ impl Vault {
     }
 
     pub fn unlock_pin(&mut self, pin: &str) -> Result<()> {
+        self.check_recovery()?;
         let vault_id = self.vault_id()?.to_string();
         let mut entry = self.pin_entry()?.ok_or(Error::PinNotSet)?;
         if entry.failures >= PIN_DISABLE_AFTER {
@@ -386,24 +408,76 @@ impl Vault {
                 sealed.push((id.clone(), seal(vk, value.as_bytes(), id.as_bytes())?));
             }
         }
-        let file = self.file.as_mut().ok_or(Error::VaultNotInitialised)?;
-        file.secrets.retain(|k, _| !k.starts_with(prefix));
-        file.secrets.extend(sealed);
-        self.save()
+        self.update_secrets(|secrets| {
+            secrets.retain(|k, _| !k.starts_with(prefix));
+            secrets.extend(sealed);
+        })
     }
 
-    pub(crate) fn restore_on_error<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        let before = self.file.clone();
-        let result = work(self);
-        if let Err(error) = &result {
-            if self.file != before {
-                self.file = before;
-                if let Err(restore) = self.save() {
-                    return Err(Error::Other(format!("{error}. Vault rollback could not be persisted: {restore}")));
+    pub(crate) fn update_credentials<T>(&mut self, db: &Db, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.check_recovery()?;
+        if !self.is_unlocked() { return Err(Error::VaultLocked); }
+        let _writer = lock_writer(&self.path)?;
+        let current = recover_file(&self.path, db)?;
+        check_current(self.file.as_ref(), current.as_ref())?;
+        let before = self.file.clone().ok_or(Error::VaultNotInitialised)?;
+        let previous_commit = db.credential_commit()?;
+        let mut journal_started = false;
+        self.defer_save = true;
+        let result = db.atomic(|| {
+            let value = work(self)?;
+            let after = self.file.as_ref().ok_or(Error::VaultNotInitialised)?;
+            if after != &before {
+                let bytes = serde_json::to_vec_pretty(after)?;
+                let commit = crate::new_id();
+                let journal = CredentialJournal {
+                    previous_commit,
+                    commit: commit.clone(),
+                    before: before.clone(),
+                    after_hash: Sha256::digest(&bytes).into(),
+                };
+                journal_started = true;
+                write_durable(&journal_path(&self.path), &serde_json::to_vec(&journal)?)?;
+                #[cfg(test)]
+                if INTERRUPT_CREDENTIAL_TEST.get() == Some(CredentialTestPhase::FailVaultWrite) {
+                    INTERRUPT_CREDENTIAL_TEST.set(None);
+                    return Err(std::io::Error::other("interrupted vault write").into());
                 }
+                write_durable(&self.path, &bytes)?;
+                db.set_setting(CREDENTIAL_COMMIT_KEY, &commit)?;
+                #[cfg(test)]
+                interrupt_credential_test(CredentialTestPhase::BeforeCommit);
+            }
+            Ok(value)
+        });
+        self.defer_save = false;
+
+        match result {
+            Ok(value) => {
+                if journal_started {
+                    #[cfg(test)]
+                    interrupt_credential_test(CredentialTestPhase::AfterCommit);
+                    if let Err(error) = remove_journal(&self.path) {
+                        tracing::warn!("could not remove committed credential recovery journal: {error}");
+                    }
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                self.file = Some(before);
+                if journal_started {
+                    match recover_file(&self.path, db) {
+                        Ok(file) => self.file = file,
+                        Err(recovery) => {
+                            self.recovery_required = true;
+                            self.lock();
+                            return Err(Error::Other(format!("{error}. Credential recovery must finish on restart: {recovery}")));
+                        }
+                    }
+                }
+                Err(error)
             }
         }
-        result
     }
 
     pub(crate) fn atomic<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -414,12 +488,16 @@ impl Vault {
         self.defer_save = false;
         match result {
             Ok(value) if self.file == before => Ok(value),
-            Ok(value) => match self.save() {
+            Ok(value) => match self.publish(before.as_ref(), self.file.as_ref().ok_or(Error::VaultNotInitialised)?) {
                 Ok(()) => Ok(value),
                 Err(error) => { self.file = before; Err(error) }
             },
             Err(error) => { self.file = before; Err(error) }
         }
+    }
+
+    pub(crate) fn lock_current_file(&self) -> Result<VaultWriter> {
+        lock_current(&self.path, self.file.as_ref())
     }
 
     // ---------------------------------------------------------- internal
@@ -436,15 +514,139 @@ impl Vault {
         }
     }
 
-    /// Atomic write: temp file + rename.
-    fn save(&self) -> Result<()> {
-        if self.defer_save { return Ok(()); }
-        let file = self.file.as_ref().ok_or(Error::VaultNotInitialised)?;
-        let tmp = self.path.with_extension("bin.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(file)?)?;
-        std::fs::rename(&tmp, &self.path)?;
+    fn check_recovery(&self) -> Result<()> {
+        if self.recovery_required {
+            return Err(Error::Other("Restart Rookery to finish credential recovery.".into()));
+        }
         Ok(())
     }
+
+    fn publish(&self, before: Option<&VaultFile>, file: &VaultFile) -> Result<()> {
+        let _writer = lock_current(&self.path, before)?;
+        write_durable(&self.path, &serde_json::to_vec_pretty(file)?)
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum CredentialTestPhase {
+    FailVaultWrite,
+    BeforeCommit,
+    AfterCommit,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INTERRUPT_CREDENTIAL_TEST: std::cell::Cell<Option<CredentialTestPhase>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn interrupt_credential_test(phase: CredentialTestPhase) {
+    if INTERRUPT_CREDENTIAL_TEST.get() == Some(phase) {
+        // Exit without rolling back SQLite or dropping the vault lock in Rust.
+        std::process::exit(83);
+    }
+}
+
+pub(crate) fn journal_path(path: &Path) -> PathBuf {
+    path.with_extension("bin.credentials")
+}
+
+pub(crate) struct VaultWriter(File);
+
+impl Drop for VaultWriter {
+    fn drop(&mut self) {
+        // A concurrently launched child may still hold a duplicate until exec.
+        // Closing our descriptor alone would leave the profile locked meanwhile.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_writer(path: &Path) -> Result<VaultWriter> {
+    let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(path.with_extension("bin.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(VaultWriter(lock)),
+        Err(TryLockError::WouldBlock) => Err(Error::Other("Another Rookery instance is updating the vault. Try again shortly.".into())),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+fn require_no_journal(path: &Path) -> Result<()> {
+    if journal_path(path).try_exists()? {
+        return Err(Error::Other("Reopen Rookery to finish credential recovery.".into()));
+    }
+    Ok(())
+}
+
+fn lock_current(path: &Path, expected: Option<&VaultFile>) -> Result<VaultWriter> {
+    let writer = lock_writer(path)?;
+    require_no_journal(path)?;
+    let current: Option<VaultFile> = read_optional(path)?.map(|bytes| serde_json::from_slice(&bytes)).transpose()?;
+    check_current(expected, current.as_ref())?;
+    Ok(writer)
+}
+
+fn check_current(expected: Option<&VaultFile>, current: Option<&VaultFile>) -> Result<()> {
+    if expected != current {
+        return Err(Error::Other("The vault changed in another Rookery instance. Reopen Rookery before saving changes.".into()));
+    }
+    Ok(())
+}
+
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Called while holding the vault writer lock, after SQLite resolved its transaction.
+fn recover_file(path: &Path, db: &Db) -> Result<Option<VaultFile>> {
+    let bytes = read_optional(path)?;
+    let current: Option<VaultFile> = bytes.as_deref().map(serde_json::from_slice).transpose()?;
+    let Some(journal) = read_optional(&journal_path(path))? else { return Ok(current) };
+    let journal: CredentialJournal = serde_json::from_slice(&journal)?;
+    let mismatched = || Error::Other("The credential recovery journal does not match this database and vault. Keep all three files together for recovery.".into());
+    let current = current.ok_or_else(mismatched)?;
+    if current.vault_id != journal.before.vault_id {
+        return Err(mismatched());
+    }
+    let commit = db.credential_commit()?;
+    let is_after = bytes.is_some_and(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) == journal.after_hash);
+    let recovered = if commit.as_deref() == Some(journal.commit.as_str()) && is_after {
+        current
+    } else if commit == journal.previous_commit && (current == journal.before || is_after) {
+        if current != journal.before {
+            write_durable(path, &serde_json::to_vec_pretty(&journal.before)?)?;
+        }
+        journal.before
+    } else {
+        return Err(mismatched());
+    };
+    remove_journal(path)?;
+    Ok(Some(recovered))
+}
+
+fn remove_journal(path: &Path) -> Result<()> {
+    fs::remove_file(journal_path(path))?;
+    sync_parent(path)
+}
+
+fn write_durable(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|e| e.error)?;
+    sync_parent(path)
+}
+
+fn sync_parent(_path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?.sync_all()?;
+    Ok(())
 }
 
 fn validate_pin(pin: &str) -> Result<()> {
@@ -613,6 +815,31 @@ mod tests {
         v.set("x", "PLAINTEXT-MARKER").unwrap();
         let raw = std::fs::read_to_string(dir.path().join("vault.bin")).unwrap();
         assert!(!raw.contains("PLAINTEXT-MARKER"));
+    }
+
+    #[test]
+    fn durable_writes_leave_foreign_temporary_files_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault.bin");
+        for path in [vault.clone(), journal_path(&vault)] {
+            let sentinel = dir.path().join(format!("{}.tmp", path.file_name().unwrap().to_string_lossy()));
+            fs::write(&sentinel, b"unrelated").unwrap();
+            write_durable(&path, b"first").unwrap();
+            write_durable(&path, b"second").unwrap();
+            assert_eq!(fs::read(&sentinel).unwrap(), b"unrelated");
+            assert_eq!(fs::read(&path).unwrap(), b"second");
+        }
+    }
+
+    #[test]
+    fn writer_unlocks_even_when_a_child_still_holds_a_duplicate_descriptor() {
+        let profile = tempfile::tempdir().unwrap();
+        let path = profile.path().join("vault.bin");
+        let writer = lock_writer(&path).unwrap();
+        let _inherited = writer.0.try_clone().unwrap();
+        assert!(lock_writer(&path).is_err());
+        drop(writer);
+        let _next = lock_writer(&path).unwrap();
     }
 
     #[test]

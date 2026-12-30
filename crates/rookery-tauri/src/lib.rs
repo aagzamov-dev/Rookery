@@ -20,6 +20,18 @@ pub struct AppState {
     pub attachments: Mutex<HashMap<String, Lease>>,
 }
 
+/// Check work directly after the webview stops admitting new commands, since its event state can lag.
+#[tauri::command]
+fn shutdown_has_work(s: tauri::State<'_, AppState>, update: bool) -> bool {
+    let core = &s.core;
+    !core.sql.active_queries().is_empty()
+        || core.sql.session_states().iter().any(|event| {
+            matches!(event, rookery_core::CoreEvent::SqlSession { tx_open: true, .. })
+        })
+        || core.database_files.status().iter().any(|job| job.state == "running")
+        || (update && (core.sftp.has_uploads() || core.image_imports.has_running()))
+}
+
 pub fn run() {
     let context = tauri::generate_context!();
     // GTK uses the program name as the Wayland app ID. Tauri names the Linux
@@ -78,6 +90,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            shutdown_has_work,
             notifications::desktop_notification_permission,
             notifications::desktop_notification_request_permission,
             notifications::desktop_notification_send,

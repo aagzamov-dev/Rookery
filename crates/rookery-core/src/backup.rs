@@ -110,6 +110,8 @@ pub struct Payload {
 
 /// Everything that syncs, secrets included (they only ever leave the process encrypted).
 pub fn collect(db: &Db, vault: &Vault) -> Result<Payload> {
+    // Another instance must not change credential metadata while we read the vault.
+    let _vault_file = vault.lock_current_file()?;
     let mut secrets: HashMap<String, BTreeMap<String, String>> = HashMap::new();
     for (id, value) in vault.secrets_with_prefix("identity:")? {
         // identity:<uuid>:<kind>
@@ -675,12 +677,11 @@ impl Backup {
     }
 
     fn apply(&self, payload: &Payload) -> Result<MergeSummary> {
-        let mut vault = self.vault.lock();
-        let sum = vault.restore_on_error(|vault| self.db.atomic(|| vault.atomic(|vault| {
+        let sum = crate::update_credentials(&self.db, &self.vault, |vault| {
             let (sum, ops) = merge(&self.db, payload)?;
             apply_secret_ops(vault, ops)?;
             Ok(sum)
-        })))?;
+        })?;
         if sum.changed() || !sum.notes.is_empty() {
             let _ = self.events.send(CoreEvent::DataChanged { summary: sum.clone() });
         }
@@ -714,19 +715,16 @@ impl Backup {
         if payload.format != FORMAT {
             return Err(Error::Other("not a Rookery data file".into()));
         }
-        let sum = {
-            let mut vault = self.vault.lock();
-            vault.restore_on_error(|vault| self.db.atomic(|| vault.atomic(|vault| {
-                if mode == ImportMode::Replace {
-                    self.db.wipe_synced()?;
-                    vault.delete_prefix("identity:")?;
-                    vault.delete_prefix("dbconn:")?;
-                }
-                let (sum, ops) = merge(&self.db, &payload)?;
-                apply_secret_ops(vault, ops)?;
-                Ok(sum)
-            })))?
-        };
+        let sum = crate::update_credentials(&self.db, &self.vault, |vault| {
+            if mode == ImportMode::Replace {
+                self.db.wipe_synced()?;
+                vault.delete_prefix("identity:")?;
+                vault.delete_prefix("dbconn:")?;
+            }
+            let (sum, ops) = merge(&self.db, &payload)?;
+            apply_secret_ops(vault, ops)?;
+            Ok(sum)
+        })?;
         let _ = self.events.send(CoreEvent::DataChanged { summary: sum.clone() });
         self.state.lock().pushed = None; // our sync file should reflect the import
         Ok(sum)
@@ -905,13 +903,13 @@ mod tests {
         core.vault.lock().set("identity:existing:password", "original").unwrap();
         core.db.put_host(&host("existing", "original", 1)).unwrap();
         let mut vault = core.vault.lock();
-        let result: Result<()> = vault.restore_on_error(|vault| core.db.atomic(|| vault.atomic(|vault| {
+        let result: Result<()> = vault.update_credentials(&core.db, |vault| {
             core.db.wipe_synced()?;
             vault.delete_prefix("identity:")?;
             core.db.put_host(&host("incoming", "new", 2))?;
             vault.set("identity:new:password", "new")?;
             Err(Error::Other("injected late restore failure".into()))
-        })));
+        });
         assert!(result.is_err());
         assert_eq!(core.db.list_hosts().unwrap().len(), 1);
         assert_eq!(core.db.get_host("existing").unwrap().name, "original");

@@ -158,8 +158,9 @@ impl Sudo {
         if let Some(p) = self.typed.lock().get(host_id) {
             return Ok(Some(p.clone()));
         }
-        let Ok(ident) = self.identity(host_id) else { return Ok(None) };
         let v = self.vault.lock();
+        let _profile = v.lock_current_file()?;
+        let Ok(ident) = self.identity(host_id) else { return Ok(None) };
         if !v.is_unlocked() {
             return Err(Error::VaultLocked);
         }

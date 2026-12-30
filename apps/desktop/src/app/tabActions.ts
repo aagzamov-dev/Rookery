@@ -8,7 +8,7 @@ import { needsLockScreen, useVault } from "../stores/vault";
 import { askChoice, askConfirm } from "../stores/dialogs";
 import { dirtyDocs, useEditor } from "../stores/editor";
 import { forgetHost as forgetEditor, stateOf } from "../features/editor/actions";
-import { api } from "../ipc/api";
+import { api, hasPendingNativeWork } from "../ipc/api";
 import { useDatabaseFiles } from "../stores/databaseFiles";
 import { useDocker } from "../stores/docker";
 import { useFiles } from "../stores/files";
@@ -16,6 +16,7 @@ import { useLogs } from "../stores/logs";
 import { useSessions } from "../stores/sessions";
 import { useSql } from "../stores/sql";
 import { useTabs, type Tab } from "../stores/tabs";
+import { useFinalShutdown } from "./finalShutdown";
 
 /**
  * Closing a server tab frees everything for that server: terminals, SFTP, edit watchers, buffers, lease.
@@ -55,21 +56,21 @@ export async function requestAppShutdown(
   finish: () => Promise<void>,
   reviewRestart?: () => Promise<boolean>,
 ): Promise<boolean> {
-  if (shuttingDown) return false;
+  if (shuttingDown || useFinalShutdown.getState().active) return false;
   shuttingDown = true;
   try {
     const { status, pinSkipped } = useVault.getState();
-    if (needsLockScreen(status, pinSkipped)) {
+    const locked = needsLockScreen(status, pinSkipped);
+    const sameWorkspace = () => useVault.getState().status === status && useVault.getState().pinSkipped === pinSkipped;
+    if (locked) {
       // A locked workspace cannot present a decision safely.
       if (reviewRestart) return false;
       if (dirtyDocs().length || openTransactions().length || runningDatabaseSessions().length || queryRunning()) {
         useVault.setState({ closeRequiresUnlock: true });
         return false;
       }
-      await finish();
-      return true;
+      return await finishShutdown(action, finish, sameWorkspace, () => dirtyDocs().length > 0 || openTransactions().length > 0);
     }
-    const sameWorkspace = () => useVault.getState().status === status;
     if (!(await allowDatabaseSessionClose(runningDatabaseSessions()))) return false;
     if (queryRunning()) {
       await askConfirm({
@@ -86,24 +87,47 @@ export async function requestAppShutdown(
     if (!(await settleEditor(null, action)) || !sameWorkspace()) return false;
     const transactions = openTransactions();
     if (!(await settleTransactions(transactions, action)) || !sameWorkspace()) return false;
-    const newlyDirty = dirtyDocs().some((doc) => {
+    const newlyDirty = () => dirtyDocs().some((doc) => {
       const before = reviewed.get(doc.key);
       return !before || before.doc !== doc || before.text !== stateOf(doc.key)?.doc;
     });
-    if (newlyDirty || runningDatabaseSessions().length || queryRunning() ||
-        openTransactions().some((transaction) => !transactions.includes(transaction))) {
-      await askConfirm({
-        title: "Work changed during review",
-        body: "Review the latest changes and running operations before closing Rookery.",
-        confirmLabel: "Keep Rookery open",
-      });
-      return false;
-    }
-    await finish();
-    return true;
+    return await finishShutdown(action, finish, sameWorkspace, () =>
+      newlyDirty() || openTransactions().some((transaction) => !transactions.includes(transaction)));
   } finally {
     shuttingDown = false;
   }
+}
+
+async function finishShutdown(
+  action: "closing Rookery" | "updating Rookery",
+  finish: () => Promise<void>,
+  sameWorkspace: () => boolean,
+  workChanged: () => boolean,
+): Promise<boolean> {
+  useFinalShutdown.setState({ active: true });
+  let complete = false;
+  try {
+    const nativeWork = hasPendingNativeWork() || await api.shutdownHasWork(action === "updating Rookery");
+    if (!sameWorkspace()) return false;
+    if (!nativeWork && !workChanged() && !runningDatabaseSessions().length && !queryRunning()) {
+      await finish();
+      complete = true;
+      return true;
+    }
+  } finally {
+    if (!complete) useFinalShutdown.setState({ active: false });
+  }
+  const { status, pinSkipped } = useVault.getState();
+  if (needsLockScreen(status, pinSkipped)) {
+    useVault.setState({ closeRequiresUnlock: true });
+  } else {
+    await askConfirm({
+      title: "Work changed during review",
+      body: "Review the latest changes and running operations before trying again.",
+      confirmLabel: "Keep Rookery open",
+    });
+  }
+  return false;
 }
 
 export async function requestWindowClose(destroy: () => Promise<void>) {

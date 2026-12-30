@@ -26,6 +26,20 @@ use crate::{CoreEvent, Error, Result, SESSION_GRACE};
 
 pub type SshHandle = Handle<ClientHandler>;
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SshTarget {
+    pub(crate) address: String,
+    pub(crate) port: u16,
+    pub(crate) username: String,
+    pub(crate) fingerprint: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct ConnectedSsh {
+    pub(crate) handle: Arc<SshHandle>,
+    pub(crate) target: SshTarget,
+}
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const WATCH_EVERY: Duration = Duration::from_secs(2);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -65,7 +79,7 @@ struct Connector {
 }
 
 impl Connector {
-    async fn connect(&self, host_id: &str) -> Result<(Arc<SshHandle>, u32)> {
+    async fn connect(&self, host_id: &str) -> Result<(ConnectedSsh, u32)> {
         tokio::time::timeout(Duration::from_secs(25), self.connect_inner(host_id)).await
             .map_err(|_| Error::Ssh("Connection or authentication timed out; check the network and retry".into()))?
     }
@@ -130,30 +144,30 @@ impl Connector {
         Ok((handle, latency))
     }
 
-    async fn connect_inner(&self, host_id: &str) -> Result<(Arc<SshHandle>, u32)> {
-        let host = self.db.get_host(host_id)?;
-        self.check_route(&host)?;
-        let identity_id = self
-            .db
-            .resolve_identity_id(&host)?
-            .ok_or_else(|| Error::SecretRequired("no login identity set for this host or its group".into()))?;
-        let ident = self.db.get_identity(&identity_id)?;
-        if ident.auth == AuthKind::Agent { return Err(Error::Other("SSH-agent authentication is not supported yet; choose a password or private key".into())); }
-
-        // Copy secrets out of the vault before any `.await` (never hold the lock across awaits).
-        let (password, key_text, passphrase) = {
+    async fn connect_inner(&self, host_id: &str) -> Result<(ConnectedSsh, u32)> {
+        // Resolve one coherent profile snapshot and release both locks before network I/O.
+        let (host, ident, known, password, key_text, passphrase) = {
             let v = self.vault.lock();
-            if !v.is_unlocked() {
-                return Err(Error::VaultLocked);
-            }
-            (
-                v.get(&ident.secret_id("password"))?,
-                v.get(&ident.secret_id("key"))?,
-                v.get(&ident.secret_id("passphrase"))?,
-            )
-        };
+            if !v.is_unlocked() { return Err(Error::VaultLocked); }
+            let _profile = v.lock_current_file()?;
+            let host = self.db.get_host(host_id)?;
+            self.check_route(&host)?;
+            let identity_id = self
+                .db
+                .resolve_identity_id(&host)?
+                .ok_or_else(|| Error::SecretRequired("no login identity set for this host or its group".into()))?;
+            let ident = self.db.get_identity(&identity_id)?;
+            if ident.auth == AuthKind::Agent { return Err(Error::Other("SSH-agent authentication is not supported yet; choose a password or private key".into())); }
 
-        let (mut handle, latency) = self.open(&host, self.db.get_known_host(&host.id)?).await?;
+            let known = self.db.get_known_host(&host.id)?;
+            let password = v.get(&ident.secret_id("password"))?;
+            let key = v.get(&ident.secret_id("key"))?;
+            let passphrase = v.get(&ident.secret_id("passphrase"))?;
+            (host, ident, known, password, key, passphrase)
+        };
+        let fingerprint = known.as_ref().map(|key| key.fingerprint.clone());
+        let (mut handle, latency) = self.open(&host, known).await?;
+        let fingerprint = fingerprint.ok_or_else(|| Error::Ssh("The connected host key was not verified".into()))?;
         let user = ident.username.as_str();
         let ok = match ident.auth {
             AuthKind::Password => {
@@ -190,7 +204,8 @@ impl Connector {
         }
         let _ = self.db.touch_known_host(&host.id);
         // `handle` is only borrowed mutably during auth; from here on it is shared.
-        Ok((Arc::new(handle), latency))
+        let target = SshTarget { address: host.address, port: host.port, username: ident.username, fingerprint };
+        Ok((ConnectedSsh { handle: Arc::new(handle), target }, latency))
     }
 }
 
@@ -211,7 +226,7 @@ struct Entry {
     host_id: String,
     connector: Connector,
     events: broadcast::Sender<CoreEvent>,
-    handle: tokio::sync::Mutex<Option<Arc<SshHandle>>>,
+    handle: tokio::sync::Mutex<Option<ConnectedSsh>>,
     leases: AtomicU32,
     generation: AtomicU64,
     info: Mutex<SessionInfo>,
@@ -240,21 +255,19 @@ impl Entry {
         let _ = self.events.send(CoreEvent::Session { info });
     }
 
-    async fn ensure_connected(self: &Arc<Self>) -> Result<Arc<SshHandle>> {
+    async fn ensure_connected(self: &Arc<Self>) -> Result<()> {
         let mut guard = self.handle.lock().await;
-        if let Some(h) = guard.as_ref() {
-            if !h.is_closed() {
-                return Ok(h.clone());
-            }
+        if guard.as_ref().is_some_and(|connection| !connection.handle.is_closed()) {
+            return Ok(());
         }
         self.set_state(SessionState::Connecting, None, None);
         match self.connector.connect(&self.host_id).await {
             Ok((h, latency)) => {
-                *guard = Some(h.clone());
+                *guard = Some(h);
                 drop(guard);
                 self.set_state(SessionState::Connected, Some(latency), None);
                 self.start_watcher();
-                Ok(h)
+                Ok(())
             }
             Err(e) => {
                 drop(guard);
@@ -287,7 +300,7 @@ impl Entry {
                     continue;
                 }
                 let mut guard = entry.handle.lock().await;
-                if let Some(handle) = guard.as_ref().filter(|h| !h.is_closed()).cloned() {
+                if let Some(handle) = guard.as_ref().map(|c| &c.handle).filter(|h| !h.is_closed()).cloned() {
                     drop(guard);
                     if woke {
                         let _ = tokio::time::timeout(WATCH_EVERY, handle.send_keepalive(true)).await;
@@ -315,7 +328,7 @@ impl Entry {
                 backoff = (backoff * 2).min(BACKOFF_MAX);
                 let mut guard = entry.handle.lock().await;
                 if entry.leases.load(Ordering::SeqCst) == 0
-                    || guard.as_ref().is_some_and(|handle| !handle.is_closed())
+                    || guard.as_ref().is_some_and(|connection| !connection.handle.is_closed())
                 {
                     attempt = 0;
                     backoff = Duration::from_secs(1);
@@ -349,8 +362,8 @@ impl Entry {
         if let Some(w) = self.watcher.lock().take() {
             w.abort();
         }
-        if let Some(h) = self.handle.lock().await.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), h.disconnect(Disconnect::ByApplication, "", "en")).await;
+        if let Some(connection) = self.handle.lock().await.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), connection.handle.disconnect(Disconnect::ByApplication, "", "en")).await;
         }
         self.set_state(SessionState::Idle, None, None);
     }
@@ -376,8 +389,20 @@ impl Lease {
             .handle
             .lock()
             .await
+            .as_ref()
+            .map(|connection| &connection.handle)
+            .filter(|handle| !handle.is_closed())
+            .cloned()
+            .ok_or_else(|| Error::Ssh("not connected".into()))
+    }
+
+    pub(crate) async fn connected(&self) -> Result<ConnectedSsh> {
+        self.entry
+            .handle
+            .lock()
+            .await
             .clone()
-            .filter(|h| !h.is_closed())
+            .filter(|connection| !connection.handle.is_closed())
             .ok_or_else(|| Error::Ssh("not connected".into()))
     }
 }
@@ -480,7 +505,7 @@ impl ConnectionManager {
 
     /// Read the current transport without opening a new connection.
     pub(crate) fn has_live_transport(&self, host_id: &str) -> bool {
-        self.entry(host_id).handle.try_lock().is_ok_and(|handle| handle.as_ref().is_some_and(|handle| !handle.is_closed()))
+        self.entry(host_id).handle.try_lock().is_ok_and(|handle| handle.as_ref().is_some_and(|c| !c.handle.is_closed()))
     }
 
     pub fn info(&self, host_id: &str) -> SessionInfo {

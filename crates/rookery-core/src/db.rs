@@ -228,6 +228,7 @@ impl Db {
 
     fn configure(conn: &mut Connection) -> Result<()> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let migrations = Migrations::new(MIGRATIONS.iter().map(|s| M::up(s)).collect());
         migrations.to_latest(conn)?;
@@ -779,6 +780,14 @@ impl Db {
 
     // -------------------------------------------------------------- settings
 
+    pub(crate) fn credential_commit(&self) -> Result<Option<String>> {
+        let _gate = self.gate.lock();
+        if !self.connection().is_autocommit() {
+            return Err(Error::Other("SQLite has not settled the credential transaction.".into()));
+        }
+        self.get_setting(CREDENTIAL_COMMIT_KEY)
+    }
+
     pub fn get_setting<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
         let c = self.connection();
         let v: Option<String> = c
@@ -1042,6 +1051,8 @@ const HOST_SELECT: &str = "SELECT id, group_id, name, address, port, env_label, 
     created_at, updated_at, terminal_mode, restore_terminals FROM hosts";
 
 /// Settings that stay on this device (open tabs, dashboard tab, sync / backup config, SQL editor text).
+// Use the reserved local backup namespace so older versions also exclude it.
+pub(crate) const CREDENTIAL_COMMIT_KEY: &str = "backup.credential_commit";
 pub const LOCAL_SETTING_KEYS: &[&str] = &["ui.session", "ui.dashboard.tab", "sync.settings", "ui.sql.drafts", "ui.sql.tables", "ui.computer.enabled", "ui.computer.editor", "ui.git.folders.__computer__", crate::sudo::AUTO_HOSTS_KEY];
 
 pub fn is_local_setting(key: &str) -> bool {

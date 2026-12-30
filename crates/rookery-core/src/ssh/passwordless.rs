@@ -243,8 +243,12 @@ impl ConnectionManager {
         };
         tokio::time::timeout(Duration::from_secs(75), async {
             if !verify().await? {
-                check()?;
-                let saved = c.vault.lock().get(&old.secret_id("password"))?;
+                let saved = {
+                    let vault = c.vault.lock();
+                    let _profile = vault.lock_current_file()?;
+                    check()?;
+                    vault.get(&old.secret_id("password"))?
+                };
                 let pw = if password.is_empty() {
                     saved
                         .as_deref()
@@ -280,29 +284,24 @@ impl ConnectionManager {
         })
         .await
         .map_err(|_| Error::Ssh("Key setup timed out. Check the server and retry.".into()))??;
-        let mut vault = c.vault.lock();
-        vault.restore_on_error(|vault| {
-            c.db.atomic(|| {
-                vault.atomic(|vault| {
-                    let mut current = check()?;
-                    let login = c.db.save_identity(Identity {
-                        id: crate::new_id(),
-                        name: format!("{username}@{} (SSH key)", host.name),
-                        auth: AuthKind::KeyFile,
-                        key_path: Some(path),
-                        ..old.clone()
-                    })?;
-                    if !pass.is_empty() {
-                        vault.set(&login.secret_id("passphrase"), &pass)?;
-                    }
-                    if let Some(sudo) = vault.get(&old.secret_id("sudo"))?.or(vault.get(&old.secret_id("password"))?) {
-                        vault.set(&login.secret_id("sudo"), &sudo)?;
-                    }
-                    current.identity_id = Some(login.id.clone());
-                    c.db.save_host(current)?;
-                    Ok(login.id)
-                })
-            })
+        crate::update_credentials(&c.db, &c.vault, |vault| {
+            let mut current = check()?;
+            let login = c.db.save_identity(Identity {
+                id: crate::new_id(),
+                name: format!("{username}@{} (SSH key)", host.name),
+                auth: AuthKind::KeyFile,
+                key_path: Some(path),
+                ..old.clone()
+            })?;
+            if !pass.is_empty() {
+                vault.set(&login.secret_id("passphrase"), &pass)?;
+            }
+            if let Some(sudo) = vault.get(&old.secret_id("sudo"))?.or(vault.get(&old.secret_id("password"))?) {
+                vault.set(&login.secret_id("sudo"), &sudo)?;
+            }
+            current.identity_id = Some(login.id.clone());
+            c.db.save_host(current)?;
+            Ok(login.id)
         })
     }
 }

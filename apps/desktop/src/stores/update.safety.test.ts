@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { COMPUTER_ID } from "../features/local/target";
+import { api } from "../ipc/api";
+import { useFinalShutdown } from "../app/finalShutdown";
 import { useDatabaseFiles } from "./databaseFiles";
 import { useDialogs } from "./dialogs";
 import { useTabs } from "./tabs";
@@ -16,7 +18,10 @@ const release = vi.hoisted(() => ({
 const restart = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock("@tauri-apps/plugin-updater", () => ({ check: async () => release }));
 vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: restart }));
-vi.mock("../ipc/api", () => ({ api: { settingSet: vi.fn(async () => {}) } }));
+const invoke = vi.hoisted(() => vi.fn(async (command: string) => {
+  if (command === "shutdown_has_work") return false;
+}));
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 vi.mock("../features/server-tab/terminal/registry", () => ({ terminalRegistry: {} }));
 
 const job = {
@@ -32,6 +37,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  useFinalShutdown.setState({ active: false });
   useDatabaseFiles.setState({ jobs: {} });
   useDialogs.setState({ current: null, queue: [] });
   vi.clearAllMocks();
@@ -62,4 +68,28 @@ it("holds installation if a database job starts during download and reuses the p
   expect(release.download).toHaveBeenCalledTimes(1);
   expect(release.install).toHaveBeenCalledTimes(1);
   expect(restart).toHaveBeenCalledTimes(1);
+});
+
+it("admits work during download and blocks it only during native installation", async () => {
+  let finishDownload!: () => void;
+  let failInstall!: (error: Error) => void;
+  release.download.mockImplementationOnce(() => new Promise<void>((resolve) => { finishDownload = resolve; }));
+  release.install.mockImplementationOnce(() => new Promise<void>((_, reject) => { failInstall = reject; }));
+  const updating = useUpdate.getState().install();
+  await api.localTermOpen("shell", 80, 24);
+  expect(invoke).toHaveBeenCalledWith("local_term_open", expect.anything());
+  invoke.mockClear();
+  finishDownload();
+  await vi.waitFor(() => expect(release.install).toHaveBeenCalledTimes(1));
+  try {
+    await expect(api.databaseFileStart("session", { kind: "restore", backup_id: "backup" })).rejects.toThrow(/shutting down/i);
+    expect(invoke).not.toHaveBeenCalledWith("database_file_start", expect.anything());
+  } finally {
+    failInstall(new Error("Installer unavailable"));
+    await updating;
+  }
+  expect(useUpdate.getState().phase).toBe("error");
+  expect(restart).not.toHaveBeenCalled();
+  await api.localTermOpen("shell", 80, 24);
+  expect(invoke).toHaveBeenCalledWith("local_term_open", expect.anything());
 });

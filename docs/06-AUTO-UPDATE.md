@@ -137,6 +137,6 @@ Parallel platform preparation can create duplicate draft releases for the same t
 
 ## Publisher verification
 
-The trusted publisher builds the locked helper in `.github/verify-update`. It checks signed updater packages against the public key from the default branch before updating manifests. It reads the actual release bytes and checks the version in the signed comment. For compatibility, signatures without a version are accepted only through 1.4.1. This covers the macOS updater archive. The separate first-install DMG still needs platform verification.
+The trusted publisher builds the locked helper in `.github/verify-update`. It checks signed updater packages against the public key from the default branch before updating manifests. It reads the actual release bytes and checks the version in the signed comment. For compatibility, signatures without a version are accepted only through 1.4.1. After 1.4.1 the builder also signs the universal first-install DMG. The publisher checks its detached signature and version separately from the macOS updater archive. The Tauri signature does not establish Apple notarization or confirm that Gatekeeper accepts the app.
 
 A GitHub asset in the `starter` state is incomplete. Builders can retry incomplete markers. Invalid completed markers and mismatched signatures stop publication. A publisher run reads each distinct signed updater asset it reconciles, which increases download time for older releases.

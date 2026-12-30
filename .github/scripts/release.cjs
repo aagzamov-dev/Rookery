@@ -106,6 +106,13 @@ async function prepare({ github, context, core, platform }) {
   core.setOutput('version', version);
   core.setOutput('ready', String(ready));
 }
+// Already published builds through 1.4.1 shipped without detached DMG signatures.
+const needsSignedDmg = (version) => compareVersions(version, '1.4.1') > 0;
+function universalDmg(names) {
+  const images = names.filter((name) => name.endsWith('.dmg'));
+  if (images.length !== 1 || !images[0].endsWith('_universal.dmg')) throw new Error('Expected one universal DMG');
+  return images[0];
+}
 function makeMarker(platform, version, sha, uploaded, signatures, repo) {
   const pick = (pattern) => {
     const asset = uploaded.find((a) => pattern.test(a.name));
@@ -117,7 +124,8 @@ function makeMarker(platform, version, sha, uploaded, signatures, repo) {
   let platforms;
   if (platform === 'windows') platforms = { 'windows-x86_64': pick(/_x64-setup\.exe$/) };
   else if (platform === 'macos') {
-    if (!uploaded.some((a) => /_universal\.dmg$/.test(a.name))) throw new Error('Missing universal DMG');
+    const image = universalDmg(uploaded.map(a => a.name));
+    if (needsSignedDmg(version) && !signatures[image + '.sig']?.trim()) throw new Error('Missing signature for DMG');
     const update = pick(/\.app\.tar\.gz$/);
     platforms = { 'darwin-aarch64': update, 'darwin-x86_64': update };
   } else if (platform === 'ubuntu') platforms = {
@@ -167,6 +175,9 @@ function validateMarker(marker, platform, release, repo, assetNames) {
     if (!assetNames.has(name) || !assetNames.has(`${name}.sig`)) throw new Error('Incomplete signed build');
   }
   if (!Array.isArray(marker.assets) || !marker.assets.length || marker.assets.some((name) => !assetNames.has(name))) throw new Error('Incomplete installer assets');
+  if (platform === 'macos' && needsSignedDmg(marker.version) && !assetNames.has(universalDmg(marker.assets) + '.sig')) {
+    throw new Error('Missing DMG signature');
+  }
   const bundle = platform === 'windows' ? /\.exe$/ : platform === 'macos' ? /\.(dmg|app\.tar\.gz)$/ : /\.(deb|AppImage)$/;
   if (marker.assets.some((name) => typeof name !== 'string' || /[\\/]/.test(name) || !bundle.test(name))) throw new Error('Unexpected installer asset name');
 }
@@ -227,6 +238,11 @@ async function completedPlatforms(github, repo, source, verifyAsset) {
   for (const platform of Object.keys(TARGETS)) {
     const marker = await readReadyMarker(github, repo, source, platform, assetsOnRelease);
     if (!marker) continue;
+    if (platform === 'macos' && needsSignedDmg(marker.version)) {
+      const image = universalDmg(marker.assets);
+      const signature = await readBytes(github, repo, list.find(a => a.name === image + '.sig'));
+      await verifyAsset(list.find(a => a.name === image), signature.toString('utf8').trim(), marker.version);
+    }
     for (const entry of Object.values(marker.platforms)) {
       const name = decodeURIComponent(new URL(entry.url).pathname.split('/').pop());
       const signature = await readBytes(github, repo, list.find((a) => a.name === `${name}.sig`));

@@ -270,20 +270,20 @@ impl SqlManager {
 
     // ------------------------------------------------------------- targets
 
-    fn saved_password(&self, conn_id: &str) -> Result<Option<Zeroizing<String>>> {
+    fn saved_connection(&self, conn_id: &str) -> Result<(DbConnection, Option<Zeroizing<String>>)> {
         let v = self.vault.lock();
         if !v.is_unlocked() {
             return Err(Error::VaultLocked);
         }
-        v.get(&db_secret_id(conn_id))
+        let _profile = v.lock_current_file()?;
+        Ok((self.db.get_db_connection(conn_id)?, v.get(&db_secret_id(conn_id))?))
     }
 
     /// Connection settings for a target, how to reach it, and whether it opens protected (read-only).
     fn resolve(&self, target: &SqlTarget) -> Result<(ConnParams, Route, bool)> {
         match target {
             SqlTarget::Saved { id } => {
-                let c = self.db.get_db_connection(id)?;
-                let password = self.saved_password(id)?;
+                let (c, password) = self.saved_connection(id)?;
                 let route = self.route_of(&c)?;
                 Ok((params_of(&c, password), route, c.opens_read_only()))
             }
@@ -354,7 +354,15 @@ impl SqlManager {
         let route = self.route_of(conn)?;
         let password = match password.filter(|p| !p.is_empty()) {
             Some(p) => Some(Zeroizing::new(p)),
-            None if !conn.id.is_empty() => self.saved_password(&conn.id)?,
+            None if !conn.id.is_empty() => {
+                let (saved, password) = self.saved_connection(&conn.id)?;
+                if password.is_some() && (saved.engine != conn.engine || saved.via != conn.via
+                    || saved.host_id != conn.host_id || saved.address != conn.address || saved.port != conn.port
+                    || saved.username != conn.username || saved.ssl_mode != conn.ssl_mode || saved.ca_path != conn.ca_path) {
+                    return Err(Error::SecretRequired("Enter the password to test changed connection settings.".into()));
+                }
+                password
+            }
             None => None,
         };
         let mut params = params_of(conn, password);
@@ -1785,7 +1793,13 @@ mod tests {
         eprintln!("  {}", opened.server_version);
         assert!(opened.read_only, "PROD opens read-only");
         let sid = opened.session_id.clone();
-        let ro_query = if pg { "show transaction_read_only" } else { "select @@transaction_read_only" };
+        let ro_query = if pg {
+            "show transaction_read_only"
+        } else if opened.server_version.starts_with("MariaDB") {
+            "select @@tx_read_only"
+        } else {
+            "select @@transaction_read_only"
+        };
         let ro_on = if pg { "on" } else { "1" };
         let first_cell = |ev: &[CoreEvent]| {
             ev.iter().find_map(|e| match e {
@@ -1853,6 +1867,46 @@ mod tests {
             assert!(first_error(&ev).is_some(), "the table was created in the rolled-back transaction");
         } else {
             assert_eq!(first_cell(&ev).as_deref(), Some("0"), "temporary DDL did not commit pending rows");
+            // A failed non-temporary DDL statement can commit earlier changes before it fails.
+            let name = format!("rookery_{}", crate::new_id().replace('-', ""));
+            let create = format!("create table {name} (n int) ENGINE=InnoDB");
+            raw_exec(&core, &sid, &create).await.unwrap();
+            let ev = run_and_collect(&core, &mut rx, &sid, "insert into t values (10)", None).await;
+            assert_eq!(first_error(&ev), None);
+            assert!(core.sql.session(&sid).unwrap().st.lock().tx_open);
+            let failed = run_and_collect(&core, &mut rx, &sid, &create, None).await;
+            let still_open = core.sql.session(&sid).unwrap().st.lock().tx_open;
+            raw_exec(&core, &sid, "rollback").await.unwrap();
+            let status = run_and_collect(&core, &mut rx, &sid, "select count(*) from t", None).await;
+            // Two InnoDB writers lock rows in opposite order. Only the victim loses its transaction.
+            raw_exec(&core, &sid, &format!("alter table {name} add primary key (n), add column v int default 0")).await.unwrap();
+            raw_exec(&core, &sid, &format!("insert into {name} (n) values (1),(2)")).await.unwrap();
+            let peer = core.sql.open(SqlTarget::Saved { id: conn.id.clone() }).await.unwrap().session_id;
+            core.sql.allow_writes(&peer, 15).await.unwrap();
+            let one = format!("update {name} set v=v+1 where n=1");
+            let two = format!("update {name} set v=v+1 where n=2");
+            let mut other = core.subscribe_events();
+            assert_eq!(first_error(&run_and_collect(&core, &mut rx, &sid, &one, None).await), None);
+            assert_eq!(first_error(&run_and_collect(&core, &mut other, &peer, &two, None).await), None);
+            let (left, right) = tokio::join!(
+                run_and_collect(&core, &mut rx, &sid, &two, None),
+                run_and_collect(&core, &mut other, &peer, &one, None)
+            );
+            let errors = [first_error(&left), first_error(&right)];
+            let mut open = Vec::new();
+            for session in [&sid, &peer] {
+                let pending = core.sql.session(session).unwrap().st.lock().tx_open;
+                open.push(pending);
+                if pending { core.sql.tx(session, TxAction::Rollback).await.unwrap(); }
+            }
+            core.sql.close(&peer).await;
+            raw_exec(&core, &sid, &format!("drop table {name}")).await.unwrap();
+            assert_eq!(errors.iter().flatten().count(), 1, "{errors:?}");
+            assert!(errors.iter().flatten().any(|e| e.to_lowercase().contains("deadlock")), "{errors:?}");
+            assert_eq!(open, errors.map(|error| error.is_none()));
+            assert!(first_error(&failed).is_some());
+            assert!(!still_open, "the failed DDL implicitly committed the earlier insert");
+            assert_eq!(first_cell(&status).as_deref(), Some("1"));
         }
         // writes off again
         core.sql.allow_writes(&sid, 0).await.unwrap();
@@ -2061,6 +2115,7 @@ mod tests {
         assert!(!o2.read_only);
 
         crate::sftp::exercise_staged_uploads(&core, &host.id).await;
+        crate::recovery_checks::exercise_files(&core, tmp.path(), &host.id).await;
         if let Ok(path) = std::env::var("ROOKERY_TEST_DOCKER_ARCHIVE") {
             crate::imageimport::exercise_interrupted_import(&core, &host.id, &path).await;
         }

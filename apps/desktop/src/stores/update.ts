@@ -5,6 +5,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { requestAppShutdown } from "../app/tabActions";
+import { useFinalShutdown } from "../app/finalShutdown";
 import { api } from "../ipc/api";
 import { askConfirm } from "./dialogs";
 import { useFiles } from "./files";
@@ -79,7 +80,7 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
   },
 
   checkNow: async (manual = true) => {
-    if (get().phase === "checking" || updateInProgress(get().phase)) return;
+    if (useFinalShutdown.getState().active || get().phase === "checking" || updateInProgress(get().phase)) return;
     set({ phase: "checking", error: null });
     try {
       const u = await check({ timeout: 15_000 });
@@ -108,7 +109,7 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
 
   install: async () => {
     const update = pending;
-    if (!update || get().phase === "checking" || updateInProgress(get().phase) || uploadInProgress()) return;
+    if (!update || useFinalShutdown.getState().active || get().phase === "checking" || updateInProgress(get().phase) || uploadInProgress()) return;
     try {
       if (!downloaded) {
         set({ phase: "downloading", progress: { done: 0, total: null }, error: null });
@@ -119,13 +120,10 @@ export const useUpdate = create<UpdateStore>((set, get) => ({
         downloaded = true;
       }
       set({ phase: "confirming", error: null });
-      let installed = false;
-      await requestAppShutdown("updating Rookery", async () => {
-        if (uploadInProgress()) return;
+      const installed = await requestAppShutdown("updating Rookery", async () => {
         set({ phase: "installing" });
-        downloaded = false;
         await update.install();
-        installed = true;
+        downloaded = false;
         // Windows exits from the installer. macOS and Linux need an explicit restart.
         await relaunch();
       }, () => confirmRestart(update.version));

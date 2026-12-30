@@ -30,6 +30,8 @@ pub mod local;
 pub mod model;
 pub mod sessionlog;
 pub mod sftp;
+#[cfg(test)]
+mod recovery_checks;
 pub mod sql;
 pub mod ssh;
 pub mod subscriptions;
@@ -76,17 +78,44 @@ pub struct Core {
     pub events: broadcast::Sender<CoreEvent>,
 }
 
+fn prepare_profile_cache(path: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+        builder.mode(0o700).create(path)?;
+        // Older profiles inherited the umask. Never follow a link or change another user's directory.
+        let dir = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(path)?;
+        let meta = dir.metadata()?;
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return Err(Error::Other("The Rookery cache belongs to another user.".into()));
+        }
+        if meta.mode() & 0o077 != 0 {
+            dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    builder.create(path)?;
+    Ok(())
+}
+
 impl Core {
     /// Open (or create) the data directory, database and vault file.
     /// Does **not** unlock the vault and does **not** open any connection.
     pub fn init(data_dir: impl AsRef<Path>) -> Result<Self> {
         let data_dir = data_dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&data_dir)?;
-        std::fs::create_dir_all(data_dir.join("cache"))?;
+        prepare_profile_cache(&data_dir.join("cache"))?;
 
+        let db_path = data_dir.join(DB_FILE);
+        let vault_path = data_dir.join("vault.bin");
+        if !db_path.try_exists()? && vault::journal_path(&vault_path).try_exists()? {
+            return Err(Error::Other("Credential recovery needs the matching Rookery database. Restore it alongside the vault and recovery journal before reopening.".into()));
+        }
         migrate_legacy_db(&data_dir)?;
-        let db = Arc::new(db::Db::open(data_dir.join(DB_FILE))?);
-        let vault = Arc::new(Mutex::new(vault::Vault::load_or_new(data_dir.join("vault.bin"))?));
+        let db = Arc::new(db::Db::open(db_path)?);
+        let vault = Arc::new(Mutex::new(vault::Vault::load_profile(vault_path, &db)?));
         let (events, _) = broadcast::channel(1024);
 
         let connections = Arc::new(ssh::ConnectionManager::new(
@@ -229,15 +258,13 @@ impl Core {
     }
 }
 
-/// Take locks in the same order as backups. Compensate a failed SQLite
-/// commit after writing the vault file. This does not cover process crashes.
-fn update_credentials<T>(
+/// Apply a recoverable credential change to the vault and SQLite together.
+pub(crate) fn update_credentials<T>(
     db: &db::Db,
     vault: &Mutex<vault::Vault>,
     update: impl FnOnce(&mut vault::Vault) -> Result<T>,
 ) -> Result<T> {
-    let mut vault = vault.lock();
-    vault.restore_on_error(|vault| db.atomic(|| vault.atomic(update)))
+    vault.lock().update_credentials(db, update)
 }
 
 fn apply_secret(vault: &mut vault::Vault, id: &str, value: Option<&str>) -> Result<()> {
@@ -411,13 +438,209 @@ mod tests {
     }
 
     #[test]
+    fn credential_restart_reconciles_interrupted_vault_changes() {
+        use sha2::{Digest, Sha256};
+
+        for committed in [false, true] {
+            let (tmp, core) = credential_store();
+            let mut login = core.save_identity(identity("Original"), Some("old password"), None, None, None).unwrap();
+            let path = tmp.path().join("vault.bin");
+            let journal = path.with_extension("bin.credentials");
+            let before: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let previous = core.db.credential_commit().unwrap();
+            let commit = new_id();
+            core.vault.lock().set(&login.secret_id("password"), "new password").unwrap();
+            let after_hash: [u8; 32] = Sha256::digest(std::fs::read(&path).unwrap()).into();
+            std::fs::write(&journal, serde_json::to_vec(&serde_json::json!({
+                "previous_commit": previous,
+                "commit": commit,
+                "before": before,
+                "after_hash": after_hash,
+            })).unwrap()).unwrap();
+            if committed {
+                core.db.atomic(|| {
+                    login.name = "Updated".into();
+                    core.db.save_identity(login.clone())?;
+                    core.db.set_setting(db::CREDENTIAL_COMMIT_KEY, &commit)
+                }).unwrap();
+            }
+            drop(core);
+
+            let reopened = Core::init(tmp.path()).unwrap();
+            assert!(!reopened.vault.lock().is_unlocked());
+            assert_eq!(reopened.db.get_identity(&login.id).unwrap().name, if committed { "Updated" } else { "Original" });
+            let mut vault = reopened.vault.lock();
+            vault.unlock_master("test master password").unwrap();
+            let saved = vault.get(&login.secret_id("password")).unwrap().unwrap();
+            assert_eq!(saved.as_str(), if committed { "new password" } else { "old password" });
+            assert!(!journal.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_profile_can_use_a_legacy_group_writable_cache_safely() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o775)).unwrap();
+        Core::init(tmp.path()).unwrap();
+        assert_eq!(std::fs::metadata(cache).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_profile_rejects_a_redirected_cache_without_changing_its_target() {
+        use std::os::unix::fs::PermissionsExt;
+        let profile = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(target.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(target.path(), profile.path().join("cache")).unwrap();
+        assert!(Core::init(profile.path()).is_err());
+        assert_eq!(target.path().metadata().unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    #[tokio::test]
+    async fn credential_stale_readers_stop_before_connecting() {
+        let (tmp, core) = credential_store();
+        let login = core.save_identity(identity("Login"), Some("old"), None, None, None).unwrap();
+        let mut host = db::tests::host("server", None);
+        host.address = "127.0.0.1".into();
+        host.port = 0;
+        host.identity_id = Some(login.id.clone());
+        let host = core.db.save_host(host).unwrap();
+        let mut conn = core.save_db_connection(db::tests::db_conn("database"), Some("old")).unwrap();
+        let stale = Core::init(tmp.path()).unwrap();
+        stale.vault.lock().unlock_master("test master password").unwrap();
+        conn.port = 1;
+        assert!(matches!(core.sql.test(&conn, None).await, Err(Error::SecretRequired(_))));
+        core.save_db_connection(conn.clone(), Some("new")).unwrap();
+        core.save_identity(login, Some("new"), None, None, None).unwrap();
+        assert!(stale.vault.lock().verify_master("test master password").is_err());
+        let errors = [
+            stale.sudo.password(&host.id).err(),
+            stale.connections.acquire(&host.id).await.err(),
+            stale.sql.open(sql::SqlTarget::Saved { id: conn.id }).await.err(),
+        ];
+        for error in errors {
+            assert!(error.is_some_and(|e| e.to_string().contains("vault changed")));
+        }
+    }
+
+    #[test]
+    fn credential_overlapping_profile_edits_reject_stale_vault() {
+        let (tmp, core) = credential_store();
+        let login = core.save_identity(identity("Original"), Some("old password"), None, None, None).unwrap();
+        let second = Core::init(tmp.path()).unwrap();
+        second.vault.lock().unlock_master("test master password").unwrap();
+        let mut updated = login.clone();
+        updated.name = "Updated".into();
+        core.save_identity(updated, Some("new password"), None, None, None).unwrap();
+        assert!(second.save_identity(login.clone(), Some("stale password"), None, None, None).is_err());
+        assert_eq!(second.db.get_identity(&login.id).unwrap().name, "Updated");
+        assert!(second.vault.lock().set("backup:password", "stale").is_err());
+        assert!(!second.vault.lock().has("backup:password"));
+        let backup = tmp.path().join("stale.rookery");
+        assert!(second.backup.export_file(&backup, Some("test backup password")).is_err());
+        assert!(!backup.exists());
+        let reopened = Core::init(tmp.path()).unwrap();
+        let mut vault = reopened.vault.lock();
+        vault.unlock_master("test master password").unwrap();
+        assert_eq!(vault.get(&login.secret_id("password")).unwrap().unwrap().as_str(), "new password");
+    }
+
+    #[test]
+    fn credential_backup_restart_recovers_both_commit_boundaries() {
+        let tmp = tempfile::Builder::new().prefix("rookery-credential-crash-").tempdir().unwrap();
+        let backup_file = tmp.path().join("replacement.rookery");
+        let source = Core::init(tmp.path().join("source")).unwrap();
+        source.vault.lock().create("test master password").unwrap();
+        let replacement = source.save_identity(identity("Incoming"), Some("replacement fixture password"), None, None, None).unwrap();
+        source.backup.export_file(&backup_file, Some("test backup password")).unwrap();
+
+        for (phase, committed) in [("before", false), ("after", true)] {
+            let target = tmp.path().join(phase);
+            let core = Core::init(&target).unwrap();
+            core.vault.lock().create("test master password").unwrap();
+            let original = core.save_identity(identity("Existing"), Some("original fixture password"), None, None, None).unwrap();
+            drop(core);
+
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::credential_backup_crash_child"])
+                .current_dir(tmp.path())
+                .env("ROOKERY_TEST_CREDENTIAL_CRASH", phase)
+                .output().unwrap();
+            assert_eq!(child.status.code(), Some(83), "{}", String::from_utf8_lossy(&child.stdout));
+            let journal = target.join("vault.bin.credentials");
+            let bytes = std::fs::read(&journal).unwrap();
+            for plaintext in [b"original fixture password".as_slice(), b"replacement fixture password"] {
+                assert!(!bytes.windows(plaintext.len()).any(|window| window == plaintext));
+            }
+
+            if !committed {
+                let foreign = source.data_dir.join("vault.bin.credentials");
+                let source_vault = source.data_dir.join("vault.bin");
+                let original_bytes = std::fs::read(&source_vault).unwrap();
+                std::fs::write(&foreign, &bytes).unwrap();
+                let Err(error) = Core::init(&source.data_dir) else { panic!("foreign journal was accepted") };
+                assert!(error.to_string().contains("does not match"));
+                assert_eq!(std::fs::read(&source_vault).unwrap(), original_bytes);
+                assert_eq!(std::fs::read(&foreign).unwrap(), bytes);
+
+                let missing_db = tmp.path().join("missing-db");
+                std::fs::create_dir(&missing_db).unwrap();
+                std::fs::copy(target.join("vault.bin"), missing_db.join("vault.bin")).unwrap();
+                std::fs::copy(&journal, missing_db.join("vault.bin.credentials")).unwrap();
+                let Err(error) = Core::init(&missing_db) else { panic!("missing recovery database was accepted") };
+                assert!(error.to_string().contains("matching Rookery database"));
+                assert!(!missing_db.join(DB_FILE).exists());
+            }
+
+            let reopened = Core::init(&target).unwrap();
+            assert!(!journal.exists());
+            let (kept, discarded, expected_password) = if committed {
+                (&replacement, &original, "replacement fixture password")
+            } else {
+                (&original, &replacement, "original fixture password")
+            };
+            let identities = reopened.db.list_identities().unwrap();
+            assert_eq!(identities.len(), 1);
+            assert_eq!(identities[0].id, kept.id);
+            assert!(reopened.db.get_identity(&discarded.id).is_err());
+            let mut vault = reopened.vault.lock();
+            vault.unlock_master("test master password").unwrap();
+            assert_eq!(vault.get(&kept.secret_id("password")).unwrap().unwrap().as_str(), expected_password);
+            assert!(!vault.has(&discarded.secret_id("password")));
+            assert!(reopened.db.list_synced_settings().unwrap().iter().all(|setting| setting.key != db::CREDENTIAL_COMMIT_KEY));
+        }
+    }
+
+    #[test]
+    fn credential_backup_crash_child() {
+        let Ok(phase) = std::env::var("ROOKERY_TEST_CREDENTIAL_CRASH") else { return };
+        let boundary = match phase.as_str() {
+            "before" => vault::CredentialTestPhase::BeforeCommit,
+            "after" => vault::CredentialTestPhase::AfterCommit,
+            _ => panic!("unexpected crash boundary"),
+        };
+        let cwd = std::env::current_dir().unwrap();
+        assert!(cwd.file_name().and_then(|name| name.to_str()).unwrap().starts_with("rookery-credential-crash-"));
+        let core = Core::init(cwd.join(phase)).unwrap();
+        core.vault.lock().unlock_master("test master password").unwrap();
+        vault::INTERRUPT_CREDENTIAL_TEST.set(Some(boundary));
+        let result = core.backup.import_file(&cwd.join("replacement.rookery"), Some("test backup password"), model::ImportMode::Replace);
+        panic!("backup returned before reaching the credential interruption: {result:?}");
+    }
+
+    #[test]
     fn credential_save_failure_rolls_back_identity_metadata() {
         let (tmp, core) = credential_store();
         let mut login = core.save_identity(identity("Original"), Some("test login"), None, None, None).unwrap();
         let id = login.id.clone();
         let vault_file = tmp.path().join("vault.bin");
         let original = std::fs::read(&vault_file).unwrap();
-        std::fs::create_dir(vault_file.with_extension("bin.tmp")).unwrap();
+        vault::INTERRUPT_CREDENTIAL_TEST.set(Some(vault::CredentialTestPhase::FailVaultWrite));
         login.name = "Changed".into();
         assert!(core.save_identity(login, Some("new login"), None, None, Some("test sudo")).is_err());
         assert_eq!(core.db.get_identity(&id).unwrap().name, "Original");
@@ -436,7 +659,7 @@ mod tests {
         let secret_id = connection.secret_id();
         let vault_file = tmp.path().join("vault.bin");
         let original = std::fs::read(&vault_file).unwrap();
-        std::fs::create_dir(vault_file.with_extension("bin.tmp")).unwrap();
+        vault::INTERRUPT_CREDENTIAL_TEST.set(Some(vault::CredentialTestPhase::FailVaultWrite));
         connection.name = "Changed".into();
         assert!(core.save_db_connection(connection, Some("")).is_err());
         assert_eq!(core.db.get_db_connection(&id).unwrap().name, "Original");

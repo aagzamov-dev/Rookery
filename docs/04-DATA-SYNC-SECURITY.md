@@ -191,3 +191,11 @@ This computer is not saved/synced as an SSH host. `ui.computer.enabled`, `ui.com
 ## Legacy database recovery
 
 Rookery copies a legacy `rook.db` through SQLite’s backup API so committed write-ahead log records are included. It publishes the staged database only if `rookery.db` is absent and retains the legacy files for recovery. After migration, `.rook.db-migrated` prevents an older copy from silently replacing a missing current database. If startup reports missing database files or orphan logs, keep the database and its matching logs together and restore a known current backup.
+
+## Credential recovery after interruption
+
+Credential changes that span SQLite and the encrypted vault take a per-profile write lock. Rookery saves the previous encrypted vault and a digest of the proposed vault in `vault.bin.credentials`, replaces the vault, then commits a matching identifier in SQLite. On restart, the identifier and vault contents determine whether to restore the previous file or retain the committed update.
+
+If recovery reports a mismatch, keep the database, its logs, the vault and the recovery file together. Reopen a stale instance before making another change. The lock file can remain after a successful exit. Its presence alone does not mean another instance is writing.
+
+Saved SSH, SQL and sudo credentials are checked against the current vault when resolving a login. A stale instance must reopen the profile. When testing an edited SQL endpoint, route, user or TLS configuration, supply the password again. The test connection does not automatically reuse a saved password for changed settings.

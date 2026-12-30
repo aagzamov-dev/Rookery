@@ -1,13 +1,15 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { api } from "../ipc/api";
 import { useDatabaseFiles } from "../stores/databaseFiles";
 import { useDialogs } from "../stores/dialogs";
 import { useEditor } from "../stores/editor";
 import { useSql, type SqlSessionMeta } from "../stores/sql";
 import { useVault } from "../stores/vault";
+import { useFinalShutdown } from "./finalShutdown";
 import { requestWindowClose } from "./tabActions";
 
-const ipc = vi.hoisted(() => ({ sqlTx: vi.fn(async () => {}) }));
-vi.mock("../ipc/api", () => ({ api: ipc }));
+const ipc = vi.hoisted(() => ({ invoke: vi.fn(), sqlTx: vi.fn(async (_id: string, _action: string) => {}) }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: ipc.invoke }));
 vi.mock("../features/server-tab/terminal/registry", () => ({ terminalRegistry: {} }));
 
 const unlocked = { initialised: true, unlocked: true, pin_set: true, pin_disabled: false, pin_length: 4, pin_attempts_left: 5 };
@@ -18,12 +20,17 @@ const tx: SqlSessionMeta = {
 const destroy = vi.fn(async () => {});
 
 beforeEach(() => {
+  ipc.invoke.mockImplementation(async (command, args) => {
+    if (command === "sql_tx") return ipc.sqlTx(args.sessionId, args.action);
+    if (command === "shutdown_has_work") return false;
+  });
   useVault.setState({ status: unlocked, pinSkipped: false });
   useSql.setState({ sessions: {}, runs: {} });
   useDatabaseFiles.setState({ jobs: {} });
 });
 
 afterEach(() => {
+  useFinalShutdown.setState({ active: false });
   useEditor.setState({ byHost: {} });
   useDialogs.setState({ current: null, queue: [] });
   vi.clearAllMocks();
@@ -114,4 +121,57 @@ it("does not commit a different transaction that appeared while the prompt was o
   expect(ipc.sqlTx).not.toHaveBeenCalled();
   await closing;
   expect(destroy).not.toHaveBeenCalled();
+});
+
+it("blocks new work during native close and restores admission if it fails", async () => {
+  let failClose!: (reason: Error) => void;
+  const close = vi.fn(() => new Promise<void>((_, reject) => { failClose = reject; }));
+  const closing = requestWindowClose(close);
+  await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+  try {
+    await expect(api.localTermOpen("shell", 80, 24)).rejects.toThrow(/shutting down/i);
+    await expect(api.sqlRun("session", "SELECT 1")).rejects.toThrow(/shutting down/i);
+    await expect(api.identityDelete("login")).rejects.toThrow(/shutting down/i);
+    await expect(api.vaultChangePin("1234", { kind: "master", value: "fixture" })).rejects.toThrow(/shutting down/i);
+    expect(ipc.invoke).not.toHaveBeenCalledWith("local_term_open", expect.anything());
+    expect(ipc.invoke).not.toHaveBeenCalledWith("sql_run", expect.anything());
+  } finally {
+    const failure = new Error("Window close failed");
+    failClose(failure);
+    await expect(closing).rejects.toBe(failure);
+  }
+  await api.localTermOpen("shell", 80, 24);
+  expect(ipc.invoke).toHaveBeenCalledWith("local_term_open", expect.objectContaining({ shellId: "shell" }));
+});
+
+it("keeps the window open when the native review sees work absent from the frontend", async () => {
+  ipc.invoke.mockResolvedValueOnce(true);
+  const closing = requestWindowClose(destroy);
+  await vi.waitFor(() => expect(useDialogs.getState().current?.title).toBe("Work changed during review"));
+  const dialog = useDialogs.getState().current!;
+  if (dialog.kind !== "confirm") throw new Error("Expected a changed work notice");
+  dialog.resolve(true);
+  useDialogs.getState().done();
+  await closing;
+  expect(destroy).not.toHaveBeenCalled();
+});
+
+it("keeps the window open while a new database command awaits its first response", async () => {
+  let startQuery!: (id: string) => void;
+  ipc.invoke.mockImplementationOnce(() => new Promise<string>((resolve) => { startQuery = resolve; }));
+  const query = api.sqlRun("session", "SELECT 1");
+  try {
+    const closing = requestWindowClose(destroy);
+    await vi.waitFor(() => expect(useDialogs.getState().current?.title).toBe("Work changed during review"));
+    const dialog = useDialogs.getState().current!;
+    if (dialog.kind !== "confirm") throw new Error("Expected a changed work notice");
+    dialog.resolve(true);
+    useDialogs.getState().done();
+    await closing;
+    expect(destroy).not.toHaveBeenCalled();
+    expect(ipc.invoke).not.toHaveBeenCalledWith("shutdown_has_work", expect.anything());
+  } finally {
+    startQuery("query");
+    await query;
+  }
 });

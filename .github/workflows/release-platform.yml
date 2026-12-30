@@ -64,14 +64,20 @@ jobs:
           # Uploading and shared manifests are handled separately, never by parallel builders.
           includeUpdaterJson: false
           args: ${{ inputs.platform == 'windows' && '--bundles nsis' || inputs.platform == 'macos' && '--target universal-apple-darwin' || '--bundles deb,appimage' }}
-      - name: Sign Debian package for the Debian updater target
-        if: inputs.platform == 'ubuntu' && steps.prepare.outputs.ready != 'true'
+      - name: Sign the Debian package or macOS first-install disk image
+        if: (inputs.platform == 'ubuntu' || inputs.platform == 'macos') && steps.prepare.outputs.ready != 'true'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           APP_VERSION: ${{ steps.prepare.outputs.version }}
         run: |
-          for package in target/release/bundle/deb/*.deb; do
+          if [ "$RUNNER_OS" = macOS ]; then
+            set -- target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          else
+            set -- target/release/bundle/deb/*.deb
+          fi
+          for package in "$@"; do
+            test -f "$package"
             npm run tauri -- signer sign --app-version "$APP_VERSION" "$package"
           done
       - name: Upload complete signed platform

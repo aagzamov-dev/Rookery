@@ -408,3 +408,26 @@ test('a valid signed installer cannot be swapped into a different target', () =>
   m.platforms['linux-x86_64-deb'] = m.platforms['linux-x86_64-appimage'];
   assert.throws(() => validateMarker(m, 'ubuntu', r, repo, new Set(r.assets.map(a => a.name))), /target/);
 });
+
+test('new Mac builds require one signed universal disk image before upload', () => {
+  const bundles = [{ name: 'Rookery_universal.dmg' }, { name: 'Rookery.app.tar.gz' }];
+  const signatures = { 'Rookery.app.tar.gz.sig': 'signed' };
+  assert.throws(() => makeMarker('macos', '1.4.2', 'sha', bundles, signatures, repo), /Missing signature/);
+  assert.doesNotThrow(() => makeMarker('macos', '1.4.1', 'sha', bundles, signatures, repo));
+});
+
+test('publication verifies first-install Mac bytes and refuses missing signatures or extra images', async () => {
+  for (const problem of ['missing', 'changed', 'extra']) {
+    const mac = release(1, '1.4.2', ['macos']);
+    if (problem === 'missing') mac.assets = mac.assets.filter(a => !a.name.endsWith('.dmg.sig'));
+    if (problem === 'changed') mac.assets.find(a => a.name.endsWith('.dmg')).data = Buffer.from('changed');
+    if (problem === 'extra') {
+      mac.assets[0].data.assets.push('other_universal.dmg');
+      mac.assets.push({ name: 'other_universal.dmg', data: Buffer.from('other') });
+    }
+    const github = mockApi([mac]);
+    await assert.rejects(publish({ github, context }), /DMG|binary:/);
+    assert.equal(mac.draft, true);
+    assert.deepEqual(github.calls, []);
+  }
+});

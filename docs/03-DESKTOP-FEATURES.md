@@ -150,12 +150,12 @@ Drag the sidebar edge or focus it and use Left/Right to resize. Width is saved o
 - One SFTP channel per server via `russh-sftp`, opened on first use, closed when the tab closes. Listings cached 60 s.
 - Uploads: toolbar button (file picker) or drag files from the OS onto the browser. Folders are skipped for now.
 - Downloads: save dialog, written to `<name>.rookerypart` and renamed when complete.
-- **Edit locally** opens a private working copy for files up to 20 MiB. Reopening the same host and remote path while the editing session is active preserves pending changes. If there is a conflict, **Open local copy** keeps the draft. Use **Download** to compare a separate server copy before deciding whether to overwrite. A new editing session creates a fresh copy and leaves prior copies intact.
+- **Edit locally** opens a private working copy for files up to 20 MiB. Reopening the same host and remote path while the editing session is active preserves pending changes. If there is a conflict, **Open local copy** keeps the draft. Use **Download** to compare a separate server copy before deciding whether to overwrite. After restart, **Edit locally** can reopen one matching pending draft or conflict. The path, server address, port, login and host key must match. Multiple candidates stay on disk for manual review. Older copies without recovery metadata stay untouched.
 - Delete asks first; folders are deleted with `rm -rf` on the server after a red confirmation.
 
 ### 4.4 Edit locally
 - The built-in way is now the **Editor** view (double-click a file in Files): see [08-EDITOR.md](08-EDITOR.md). Edit locally stays for big files and your own programs.
-- Double-click text file → download to a temp dir → open in built-in CodeMirror tab or external editor (setting). A local watcher reports pending saves without contacting the server. Review upload sends changes explicitly; production requires confirmation and conflict checks use the original remote mtime. Locking preserves local drafts and prevents uploading. If a download finishes after lock, reopen the file explicitly after unlocking.
+- Double-click text file → download to a temp dir → open in built-in CodeMirror tab or external editor (setting). A local watcher reports pending saves without contacting the server. Review upload sends changes explicitly; production requires confirmation and conflict checks compare both file contents and modification time. If the destination changes again after a conflict, review it again before overwriting. Locking preserves local drafts and prevents uploading. If a download finishes after lock, reopen the file explicitly after unlocking.
 
 ---
 

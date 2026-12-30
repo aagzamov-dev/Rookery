@@ -34,7 +34,7 @@ import { useHosts } from "../stores/hosts";
 import { pageTabId, serverTabId, useTabs, type PageKind } from "../stores/tabs";
 import { useSessions } from "../stores/sessions";
 import { useVault } from "../stores/vault";
-import { api } from "../ipc/api";
+import { api, asCoreError } from "../ipc/api";
 import { useUi } from "../stores/ui";
 import { HOST_LIST_MAX, HOST_LIST_MIN } from "../ui/panelSize";
 import { useKeys } from "../stores/keys";
@@ -55,6 +55,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ServerTab } from "../features/server-tab/ServerTab";
 import { CommandPalette } from "../features/palette/CommandPalette";
 import { NotificationCenter } from "../ui/NotificationCenter";
+import { notify } from "../stores/notifications";
 import { DialogHost } from "../ui/DialogHost";
 import { LocalTab, useLocalShells } from "../features/local/LocalTab";
 import { restoreSession, useSessionPersistence } from "./session";
@@ -94,7 +95,9 @@ export function Shell() {
     void window
       .onCloseRequested(async (e) => {
         e.preventDefault();
-        if (!disposed) await requestWindowClose(() => window.destroy());
+        if (!disposed) await requestWindowClose(() => window.destroy()).catch((error: unknown) => {
+          notify("Rookery could not close", error instanceof Error ? error.message : asCoreError(error).message);
+        });
       })
       .then((u) => { if (disposed) u(); else unlisten = u; })
       .catch(() => {});
