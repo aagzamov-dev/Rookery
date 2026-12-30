@@ -33,6 +33,7 @@ import { useUi } from "../../stores/ui";
 import { useVault } from "../../stores/vault";
 import { Button } from "../../ui/primitives";
 import { bytes, pct, rate, uptime } from "../../ui/format";
+import { SessionMenu } from "./terminal/SessionMenu";
 import { TerminalPane } from "./terminal/TerminalPane";
 import { SnippetBar } from "../snippets/SnippetBar";
 import { terminalRegistry } from "./terminal/registry";
@@ -86,7 +87,7 @@ export function ServerTab({ hostId, active, onEditHost }: Props) {
   const unlocked = useVault((s) => !!s.status?.unlocked);
   const deferred = useTabs((s) => !!s.deferred[hostId]);
   const disconnected = !local && info?.state !== "connected";
-  const resourceActive = active && windowActive && unlocked && (local ? enabled && !deferred : !disconnected);
+  const resourceActive = active && windowActive && unlocked && !deferred && (local ? enabled : !disconnected);
 
   useEffect(() => {
     if (resourceActive && views) setVisited((current) => current.includes(views.active) ? current : [...current, views.active]);
@@ -94,8 +95,8 @@ export function ServerTab({ hostId, active, onEditHost }: Props) {
 
   // Connect when the tab is shown for the first time (not before). Restored tabs wait for a click.
   useEffect(() => {
-    if (!local && active && !deferred) void attach(hostId);
-  }, [active, deferred, hostId, attach, local]);
+    if (!local && active && unlocked && !deferred) void attach(hostId);
+  }, [active, unlocked, deferred, hostId, attach, local]);
 
   useEffect(() => {
     if (info?.state === "connected") setEverConnected(true);
@@ -279,11 +280,13 @@ function ViewBar({ hostId, current, disconnected, onSelect }: { hostId: string; 
         <div className="flex min-w-0 flex-shrink items-center gap-0.5 overflow-x-auto rounded-[7px] border border-line p-0.5 [scrollbar-width:none]">
           {views.terminals.map((t) => (
             <span key={t.key} className={clsx("group/s flex h-6 flex-none items-center rounded-[5px] font-mono text-[11px] whitespace-nowrap", views.activeTerminal === t.key ? "bg-panel2 text-text" : "text-muted")}>
-              <button className="pl-2.5 pr-1" onClick={() => setActiveTerminal(hostId, t.key)}>
+              <button title={t.tmuxId ? "Persistent tmux session" : t.title} className="max-w-44 truncate pl-2.5 pr-1" onClick={() => setActiveTerminal(hostId, t.key)}>
+                {t.tmuxId && <span className="mr-1 text-accent">tmux</span>}
                 {t.title}
               </button>
               <button
-                aria-label={`Close ${t.title}`}
+                aria-label={`${t.tmuxId ? "Detach" : "Close"} ${t.title}`}
+                title={t.tmuxId ? "Detach and keep running" : "Close terminal"}
                 className="grid h-5 w-5 place-items-center rounded opacity-0 group-hover/s:opacity-100 hover:text-text"
                 onClick={() => {
                   terminalRegistry.dispose(t.key);
@@ -299,6 +302,7 @@ function ViewBar({ hostId, current, disconnected, onSelect }: { hostId: string; 
           </button>
         </div>
       )}
+      {hostId !== COMPUTER_ID && current === "terminal" && <SessionMenu hostId={hostId} />}
       {hostId !== COMPUTER_ID && current === "terminal" && (
         <button
           disabled={disconnected}
@@ -355,7 +359,7 @@ function TerminalView({ hostId, visible, active, disconnected }: { hostId: strin
           </div>
         )}
         {views.terminals.map((t) => (
-          hostId === COMPUTER_ID ? <ComputerTerminal key={t.key} termKey={t.key} visible={visible && views.activeTerminal === t.key} active={active && views.activeTerminal === t.key} cwd={t.cwd} container={t.container} /> : <TerminalPane key={t.key} termKey={t.key} hostId={hostId} visible={visible && views.activeTerminal === t.key} active={active && views.activeTerminal === t.key} disconnected={disconnected} opts={{ cwd: t.cwd, container: t.container }} />
+          hostId === COMPUTER_ID ? <ComputerTerminal key={t.key} termKey={t.key} visible={visible && views.activeTerminal === t.key} active={active && views.activeTerminal === t.key} cwd={t.cwd} container={t.container} /> : <TerminalPane key={t.key} termKey={t.key} hostId={hostId} visible={visible && views.activeTerminal === t.key} active={active && views.activeTerminal === t.key} disconnected={disconnected} opts={{ cwd: t.cwd, container: t.container, mode: t.mode, tmuxId: t.tmuxId }} />
         ))}
         {views.terminals.length === 0 && <div className="grid h-full place-items-center text-muted">No terminals. Use + to open one.</div>}
       </div>

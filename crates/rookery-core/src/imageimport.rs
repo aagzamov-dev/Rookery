@@ -2228,7 +2228,8 @@ mod tests {
             id: String::new(), group_id: None, name: "fixture".into(), address: "test.invalid".into(),
             port: 22, env_label: EnvLabel::Dev, tags: Vec::new(), identity_id: Some(identity.id.clone()), jump_host_id: None,
             theme: None, start_view: Default::default(), start_folder: None, auto_reconnect: false,
-            keepalive_s: 30, log_session: false, refresh: Default::default(), sort: 0, created_at: 0, updated_at: 0,
+            keepalive_s: 30, terminal_mode: Default::default(), restore_terminals: true,
+            log_session: false, refresh: Default::default(), sort: 0, created_at: 0, updated_at: 0,
         }).unwrap();
         let path = write_tmp(dir.path(), "a.tar", &docker_tar(&["a:1"]));
         let preview = imports.inspect(&host.id, path.to_str().unwrap()).await.unwrap();

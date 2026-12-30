@@ -30,7 +30,7 @@ import { ImagesView } from "./ImagesView";
 
 const host: Host = {
   id: "host", name: "Production test", address: "localhost", port: 22, env_label: "prod", group_id: null, tags: [], identity_id: null, jump_host_id: null,
-  theme: null, start_view: "docker", start_folder: "/", auto_reconnect: true, keepalive_s: 30, log_session: false,
+  theme: null, start_view: "docker", start_folder: "/", auto_reconnect: true, keepalive_s: 30, terminal_mode: "standard", restore_terminals: true, log_session: false,
   refresh: { mode: "inherit", interval_s: null, collect: null, desktop: null, mobile: null, wifi_only: null }, sort: 0, created_at: 0, updated_at: 0,
 };
 const used: DockerImage = { id: "1".repeat(64), repository: "app", tag: "1", reference: "app:1", size: 10, created_at: 1, containers: ["stopped-web"] };

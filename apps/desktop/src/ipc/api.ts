@@ -41,6 +41,7 @@ import type { Service } from "./bindings/Service";
 import type { SessionInfo } from "./bindings/SessionInfo";
 import type { SubParams } from "./bindings/SubParams";
 import type { Snippet } from "./bindings/Snippet";
+import type { TmuxSession } from "./bindings/TmuxSession";
 import type { TermOpen } from "./bindings/TermOpen";
 import type { VaultStatus } from "./bindings/VaultStatus";
 import type { DbConnection } from "./bindings/DbConnection";
@@ -231,7 +232,14 @@ export const api = {
   sessionNetworkRestored: (hostIds: string[]) => invoke<void>("session_network_restored", { hostIds }),
 
   // terminals
+  tmuxSessions: (hostId: string, req:
+    | { action: "list" }
+    | { action: "create"; cwd: string | null; cols: number; rows: number }
+    | { action: "rename"; id: string; name: string }
+    | { action: "terminate"; id: string; confirmed: true }
+  ) => invoke<TmuxSession[] | null>("tmux_sessions", { hostId, req }),
   termOpen: (req: TermOpen) => invoke<string>("term_open", { req }),
+  termReady: (termId: string) => invoke<void>("term_ready", { termId }),
   termWrite: (termId: string, data: string) => invoke<void>("term_write", { termId, data }),
   termResize: (termId: string, cols: number, rows: number) => invoke<void>("term_resize", { termId, cols, rows }),
   termClose: (termId: string) => invoke<void>("term_close", { termId }),

@@ -992,6 +992,8 @@ mod tests {
                 start_folder: None,
                 auto_reconnect: false,
                 keepalive_s: 30,
+                terminal_mode: Default::default(),
+                restore_terminals: true,
                 log_session: false,
                 refresh: RefreshSetting::default(),
                 sort: 0,

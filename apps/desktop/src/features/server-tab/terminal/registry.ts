@@ -15,13 +15,16 @@ import { useFiles } from "../../../stores/files";
 import { useGit } from "../../../stores/git";
 import { useHosts } from "../../../stores/hosts";
 import { useKeys } from "../../../stores/keys";
+import { useTabs, type TerminalSlot } from "../../../stores/tabs";
+import { COMPUTER_ID } from "../../local/target";
+import { useSessions } from "../../../stores/sessions";
 import { useTermUi } from "../../../stores/termui";
 import { resolveTheme } from "./themes";
 import { compileTriggers, scanTerminal } from "./triggers";
 
 export const SCROLLBACK = 10_000;
 
-export interface TermOptions {
+export interface TermOptions extends Pick<TerminalSlot, "tmuxId" | "mode"> {
   cwd?: string;
   container?: string;
   /** Local terminal tab: id of a shell from `local_shells`. */
@@ -44,6 +47,8 @@ interface Entry {
   termId: string | null;
   connecting: boolean;
   exited: boolean;
+  lost: boolean;
+  blockInput: boolean;
   visible: boolean;
   /** Input typed since the last Enter; null when unknown (arrows, history, completion). */
   lineBuf: string | null;
@@ -84,15 +89,40 @@ const fmtDuration = (ms: number) => {
   return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
 };
 
+function hostAutoReconnect(id: string) {
+  return useHosts.getState().hostById(id)?.auto_reconnect === true;
+}
+
 class TerminalRegistry {
   private byKey = new Map<string, Entry>();
   private byTermId = new Map<string, Entry>();
   /** Input for terminals whose pane has not mounted yet (e.g. a snippet opening a new terminal). */
-  private queued = new Map<string, string>();
+  private queued = new Map<string, { hostId: string; text: string }>();
   private aliasHandler: AliasHandler | null = null;
   private utf8 = new TextDecoder();
 
   constructor() {
+    // Input queued for a first open belongs to that attempt only. A pane may
+    // still be unmounted when its SSH connection fails.
+    useSessions.subscribe((s, prev) => {
+      if (s.byHost === prev.byHost) return;
+      const interrupted = (hostId: string) => {
+        const state = s.byHost[hostId]?.state;
+        return state === "reconnecting" || state === "error" || (prev.byHost[hostId]?.state === "connected" && state !== "connected");
+      };
+      for (const [key, queued] of this.queued) {
+        if (interrupted(queued.hostId)) {
+          this.queued.delete(key);
+          this.inputRejected();
+        }
+      }
+      for (const entry of this.byKey.values()) {
+        if (!entry.local && entry.pending && interrupted(entry.hostId)) {
+          this.clearInput(entry);
+          this.inputRejected();
+        }
+      }
+    });
     useKeys.subscribe((s, prev) => {
       const a = s.terminal;
       const b = prev.terminal;
@@ -110,6 +140,26 @@ class TerminalRegistry {
     useHosts.subscribe((s, prev) => {
       if (s.hosts !== prev.hosts) this.applyOptions();
     });
+  }
+
+  private inputRejected() {
+    notify("Terminal input discarded", "SSH was interrupted. Reconnect and submit the command again.");
+  }
+
+  private queueBeforeMount(key: string, text: string) {
+    const owner = Object.entries(useTabs.getState().views).find(([, view]) => view.terminals.some((slot) => slot.key === key));
+    if (!owner) return;
+    const [hostId] = owner;
+    const { byHost, attachIds } = useSessions.getState();
+    const state = byHost[hostId]?.state;
+    // A terminal can start reconnecting before the SSH watcher notices loss.
+    // In that case "connecting" belongs to a tab that already has a lease.
+    const firstOpen = !attachIds[hostId] && (!state || state === "idle" || state === "connecting");
+    if (hostId !== COMPUTER_ID && state !== "connected" && !firstOpen) {
+      this.inputRejected();
+      return;
+    }
+    this.queued.set(key, { hostId, text: (this.queued.get(key)?.text ?? "") + text });
   }
 
   setAliasHandler(h: AliasHandler) {
@@ -190,7 +240,8 @@ class TerminalRegistry {
     const entry: Entry = {
       key,
       hostId,
-      opts,
+      // Changing the host default affects future tabs, never a recovering shell.
+      opts: { ...opts, mode: opts.container ? "standard" : opts.mode ?? useHosts.getState().hostById(hostId)?.terminal_mode ?? "standard" },
       local: !!opts.localShell,
       term,
       fit,
@@ -200,9 +251,11 @@ class TerminalRegistry {
       termId: null,
       connecting: false,
       exited: false,
+      lost: false,
+      blockInput: !!opts.tmuxId,
       visible: false,
       lineBuf: "",
-      pending: this.queued.get(key) ?? "",
+      pending: opts.tmuxId ? "" : this.queued.get(key)?.text ?? "",
       cmdStart: null,
       cmdText: null,
       sudoAutoFor: null,
@@ -221,6 +274,8 @@ class TerminalRegistry {
 
     term.onData((data) => {
       if (term.options.disableStdin) return;
+      if (entry.blockInput && (!entry.exited || entry.lost)) return;
+      if (!entry.local && !entry.exited && useSessions.getState().byHost[hostId]?.state !== "connected") return;
       if (entry.exited) {
         if (data === "\r") void this.connect(entry);
         return;
@@ -309,22 +364,36 @@ class TerminalRegistry {
     return entry;
   }
 
+  private canInput(e: Entry) {
+    return !e.term.options.disableStdin && (e.local || useSessions.getState().byHost[e.hostId]?.state === "connected");
+  }
+
   private write(e: Entry, data: string) {
-    if (!e.termId || e.term.options.disableStdin) return;
+    if (!e.termId || !this.canInput(e)) return;
     if (e.local) void api.localTermWrite(e.termId, data);
-    else void api.termWrite(e.termId, data);
+    else {
+      const id = e.termId;
+      void api.termWrite(id, data).catch((error) => {
+        // The backend removes the ID before publishing TermExit. A rejected
+        // write cannot distinguish a clean exit from a dropped transport.
+        if (e.termId === id && asCoreError(error).kind !== "not_found") {
+          notify("Terminal write failed", "Check the terminal before trying again.");
+        }
+      });
+    }
   }
 
   private send(e: Entry, data: string) {
     if (e.term.options.disableStdin) return;
     if (e.termId) this.write(e, data);
-    else e.pending += data;
+    else if (!e.blockInput) e.pending += data;
   }
 
   /** Broadcast: mirror typed input to the other terminals in scope. */
   private broadcastFrom(src: Entry, data: string) {
     const bc = useTermUi.getState().broadcast;
     if (bc.mode === "off") return;
+    if (src.blockInput) return;
     if (bc.mode === "tab" && src.hostId !== bc.hostId) return;
     for (const e of this.byKey.values()) {
       if (e === src || e.exited || !e.termId) continue;
@@ -358,37 +427,70 @@ class TerminalRegistry {
 
   private async connect(e: Entry) {
     if (e.connecting || e.termId) return;
+    const recovering = e.lost;
     e.connecting = true;
     e.exited = false;
     try {
+      const mode = e.opts.mode;
+      if (!e.local && !e.opts.container && !e.opts.tmuxId && mode !== "standard") {
+        const rows = await api.tmuxSessions(e.hostId, {
+          action: "create", cols: e.term.cols, rows: e.term.rows, cwd: e.opts.cwd ?? null,
+        });
+        if (this.byKey.get(e.key) !== e) return;
+        if (rows === null && mode === "automatic") {
+          e.opts.mode = "standard";
+          e.term.write("\r\n[tmux unavailable. Using standard SSH.]\r\n");
+          useTabs.getState().updateTerminal(e.hostId, e.key, { mode: "standard" });
+        } else {
+          if (!rows?.length) throw new Error("Install tmux on this server or open a standard SSH terminal.");
+          const session = rows[0];
+          e.opts.tmuxId = session.id;
+          useTabs.getState().updateTerminal(e.hostId, e.key, { mode: "persistent", tmuxId: session.id, title: session.name });
+        }
+      }
       const termId = e.local
         ? await api.localTermOpen(e.opts.localShell!, e.term.cols, e.term.rows, e.opts.cwd, e.opts.container)
         : await api.termOpen({
             host_id: e.hostId,
+            tmux_id: e.opts.tmuxId ?? null,
             cols: e.term.cols,
             rows: e.term.rows,
             cwd: e.opts.cwd ?? null,
             container: e.opts.container ?? null,
             log: !!useHosts.getState().hostById(e.hostId)?.log_session || useKeys.getState().app.logSessions,
           });
-      if (!this.byKey.has(e.key)) {
+      if (this.byKey.get(e.key) !== e) {
         if (e.local) void api.localTermClose(termId);
         else void api.termClose(termId); // disposed while opening
         return;
       }
       e.termId = termId;
+      e.lost = false;
+      e.blockInput = false;
+      if (recovering && !e.opts.tmuxId) {
+        e.term.write("\r\n[New SSH shell. Previous command outcome unknown.]\r\n");
+      }
       e.lineBuf = "";
       e.openedAt = Date.now();
       this.byTermId.set(termId, e);
+      if (!e.local) {
+        void api.termReady(termId).catch(() => this.onExit(termId, null, "terminal startup failed"));
+        if (e.termId !== termId) return;
+      }
       if (e.pending) {
         const p = e.pending;
         e.pending = "";
         this.write(e, p);
       }
     } catch (err) {
+      if (this.byKey.get(e.key) !== e) return;
       const ce = asCoreError(err);
       e.exited = true;
-      e.term.write(`\r\n\x1b[31m${ce.message}\x1b[0m\r\n\x1b[90mPress Enter to retry\x1b[0m\r\n`);
+      e.lost = !e.local && ce.kind === "ssh" && hostAutoReconnect(e.hostId) &&
+        (!!e.opts.tmuxId || e.opts.mode === "standard");
+      if (!e.local) this.clearInput(e);
+      const action = e.lost ? "Waiting for SSH or tab activation to retry" : "Press Enter to retry";
+      e.term.write(`\r\n\x1b[31m${ce.message}\x1b[0m\r\n\x1b[90m${action}\x1b[0m\r\n`);
     } finally {
       e.connecting = false;
     }
@@ -435,6 +537,24 @@ class TerminalRegistry {
     }
   }
 
+  private clearInput(e: Entry) {
+    e.blockInput = true;
+    e.pending = "";
+    e.queuedCmd = null;
+    e.cmdStart = null;
+    e.cmdText = null;
+    e.lineBuf = null;
+    e.has133 = false;
+    e.sudoAutoFor = null;
+  }
+
+  private recover(e: Entry) {
+    if (e.lost && e.visible && hostAutoReconnect(e.hostId) &&
+        useSessions.getState().byHost[e.hostId]?.state === "connected") {
+      void this.connect(e);
+    }
+  }
+
   onExit(termId: string, code: number | null, reason: string | null) {
     const e = this.byTermId.get(termId);
     if (!e) return;
@@ -442,6 +562,15 @@ class TerminalRegistry {
     e.termId = null;
     e.exited = true;
     useTermUi.getState().setSudo(e.key, false);
+    if (!e.local) {
+      this.clearInput(e);
+      e.lost = code == null && (reason === "connection lost" || reason === "write failed") && hostAutoReconnect(e.hostId);
+      if (e.lost) {
+        e.term.write("\r\n[Connection lost. Waiting to reconnect…]\r\n");
+        this.recover(e);
+        return;
+      }
+    }
     const why = reason ?? (code != null ? `exit ${code}` : "closed");
     e.term.write(`\r\n\x1b[90m[${e.local ? "shell" : "session"} ended: ${why} — press Enter to start again]\x1b[0m\r\n`);
   }
@@ -451,21 +580,21 @@ class TerminalRegistry {
   /** Type text at the prompt without pressing Enter (bracketed paste when the shell supports it). */
   typeText(key: string, text: string) {
     const e = this.byKey.get(key);
-    if (e?.term.options.disableStdin) return;
+    if (e && !this.canInput(e)) return;
     if (e?.termId) {
       e.term.paste(text);
       e.lineBuf = null;
     } else if (e) {
-      e.pending += text;
+      if (!e.blockInput) e.pending += text;
     } else {
-      this.queued.set(key, (this.queued.get(key) ?? "") + text);
+      this.queueBeforeMount(key, text);
     }
   }
 
   /** Send raw input (custom keys / macros). */
   sendRaw(key: string, data: string) {
     const e = this.byKey.get(key);
-    if (!e || e.term.options.disableStdin) return;
+    if (!e || !this.canInput(e) || e.blockInput) return;
     trackLine(e, data);
     this.send(e, data);
     this.broadcastFrom(e, data);
@@ -476,13 +605,13 @@ class TerminalRegistry {
     const raw = command.replace(/\r?\n/g, "\r") + "\r";
     const e = this.byKey.get(key);
     if (e) {
-      if (e.term.options.disableStdin) return;
+      if (!this.canInput(e) || e.blockInput) return;
       e.cmdStart = Date.now();
       e.cmdText = command.split("\n")[0];
       this.send(e, raw);
       e.lineBuf = "";
     } else {
-      this.queued.set(key, (this.queued.get(key) ?? "") + raw);
+      this.queueBeforeMount(key, raw);
     }
   }
 
@@ -544,6 +673,9 @@ class TerminalRegistry {
   }
 
   async pasteFromClipboard(key: string) {
+    const source = this.byKey.get(key);
+    const channel = source?.termId;
+    if (!source || source.blockInput) return;
     let text: string | null = null;
     try {
       text = await readClipboard();
@@ -551,13 +683,14 @@ class TerminalRegistry {
       this.byKey.get(key)?.term.write(`\r\n\x1b[33m${(err as Error).message}\x1b[0m\r\n`);
       text = null;
     }
-    if (text) await this.pasteText(key, text);
+    if (text && this.byKey.get(key) === source && source.termId === channel) await this.pasteText(key, text);
   }
 
   /** Paste with the multi-line warning (docs/03 §3.4). */
   async pasteText(key: string, text: string) {
     const e = this.byKey.get(key);
-    if (!e || !text) return;
+    if (!e || !text || e.blockInput) return;
+    const channel = e.termId;
     const normalized = text.replace(/\r\n?/g, "\n");
     const lines = normalized.replace(/\n+$/, "").split("\n");
     if (lines.length > 1 && useKeys.getState().terminal.warnMultilinePaste) {
@@ -575,6 +708,7 @@ class TerminalRegistry {
         return;
       }
     }
+    if (this.byKey.get(key) !== e || e.termId !== channel || e.blockInput) return;
     e.term.paste(normalized);
     e.lineBuf = null;
     e.term.focus();
@@ -638,7 +772,9 @@ class TerminalRegistry {
 
   setVisible(key: string, v: boolean) {
     const e = this.byKey.get(key);
-    if (e) e.visible = v;
+    if (!e) return;
+    e.visible = v;
+    if (v) this.recover(e);
   }
 
   setInputBlocked(key: string, blocked: boolean) {
@@ -682,6 +818,7 @@ class TerminalRegistry {
   }
 
   disposeHost(hostId: string) {
+    for (const [key, queued] of this.queued) if (queued.hostId === hostId) this.queued.delete(key);
     for (const [k, e] of [...this.byKey]) if (e.hostId === hostId) this.dispose(k);
   }
 }

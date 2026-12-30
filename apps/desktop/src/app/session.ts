@@ -7,7 +7,7 @@ import { api } from "../ipc/api";
 import { useHosts } from "../stores/hosts";
 import { useKeys } from "../stores/keys";
 import { useSql } from "../stores/sql";
-import { useTabs, type ServerViews, type Tab } from "../stores/tabs";
+import { useTabs, type ServerViews, type TerminalSlot, type Tab } from "../stores/tabs";
 import { tabForSave } from "../features/sql/url";
 
 const KEY = "ui.session";
@@ -15,7 +15,7 @@ const KEY = "ui.session";
 interface Saved {
   tabs: Tab[];
   activeTabId: string | null;
-  views: Record<string, Pick<ServerViews, "active"> & { terminals: { title: string; cwd?: string }[] }>;
+  views: Record<string, Pick<ServerViews, "active"> & { selected?: number; terminals: Omit<TerminalSlot, "key" | "container">[] }>;
 }
 
 let restored = false;
@@ -49,9 +49,13 @@ export async function restoreSession() {
     }
     if (t.kind !== "server") continue;
     const v = saved.views[t.hostId];
-    const terminals = (v?.terminals?.length ? v.terminals : [{ title: "shell 1" }]).map((x) => ({ key: `r${Date.now().toString(36)}${n++}`, title: x.title, cwd: x.cwd }));
+    const restore = hosts.find((h) => h.id === t.hostId)?.restore_terminals !== false;
+    const slots = restore ? v?.terminals : undefined;
+    const terminals = (slots ?? [{ title: "shell 1" }]).map((x) => ({
+      key: `r${Date.now().toString(36)}${n++}`, title: x.title, cwd: x.cwd, mode: x.mode, tmuxId: x.tmuxId,
+    }));
     const active = v?.active === "settings" ? "terminal" : (v?.active ?? "terminal");
-    views[t.hostId] = { active, opened: [active, "terminal"].filter((x, i, a) => a.indexOf(x) === i) as ServerViews["opened"], terminals, activeTerminal: terminals[0]?.key ?? null, termCounter: terminals.length };
+    views[t.hostId] = { active, opened: [active, "terminal"].filter((x, i, a) => a.indexOf(x) === i) as ServerViews["opened"], terminals, activeTerminal: terminals[v?.selected ?? 0]?.key ?? terminals[0]?.key ?? null, termCounter: terminals.length };
     if (!auto) deferred[t.hostId] = true;
   }
   const activeTabId = tabs.some((t) => t.id === saved.activeTabId) ? saved.activeTabId : (tabs[0]?.id ?? null);
@@ -66,18 +70,26 @@ export function useSessionPersistence() {
       if (s.tabs === p.tabs && s.activeTabId === p.activeTabId && s.views === p.views) return;
       if (!restored) return; // don't overwrite the saved session before it was restored
       if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
+      // Save newly assigned tmux IDs immediately, even if the app closes just after creation.
+      const assigned = Object.entries(s.views).some(([id, view]) =>
+        view.terminals !== p.views[id]?.terminals && view.terminals.some((slot, i) =>
+          slot.tmuxId && slot.tmuxId !== p.views[id]?.terminals[i]?.tmuxId));
+      const save = () => {
         const views: Saved["views"] = {};
         for (const [id, v] of Object.entries(s.views)) {
+          const saved = v.terminals.filter((t) => !t.container);
           views[id] = {
+            selected: saved.findIndex((t) => t.key === v.activeTerminal),
             // Saved as Files: Rookery 1.0.0 shares this setting and has no Search view.
             active: v.active === "search" ? "files" : v.active,
             // Container shells are not restored (the container may be gone).
-            terminals: v.terminals.filter((t) => !t.container).map((t) => ({ title: t.title, cwd: t.cwd })),
+            terminals: saved.map(({ title, cwd, mode, tmuxId }) => ({ title, cwd, mode, tmuxId })),
           };
         }
         void api.settingSet(KEY, { tabs: s.tabs.map(tabForSave), activeTabId: s.activeTabId, views } satisfies Saved);
-      }, 800);
+      };
+      if (assigned) save();
+      else timer = setTimeout(save, 800);
     });
     return () => {
       off();

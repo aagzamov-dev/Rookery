@@ -101,7 +101,7 @@ Rule: **all logic lives in `rookery-core`**. The React app only renders and send
 
 - `open(server_id) -> SessionId`: connects (via jump host if set), authenticates with the identity from the vault, starts keep-alive. Idempotent: a second `open` for the same server returns the existing session.
 - Reference-counted **leases**: each consumer (terminal, files view, metrics subscription, sync job) holds a lease. When the last lease is dropped the session enters **grace** (default 30 s) and then closes. Reopening inside grace is instant.
-- **Reconnect**: on drop, exponential backoff (1 s → 30 s), re-attaches channels that can be re-attached (metrics, docker events). PTYs are re-created and the UI shows a "reconnected" line.
+- **Reconnect**: on drop, exponential backoff (1 s → 30 s), re-attaches channels that can be re-attached (metrics, docker events). The active terminal opens a fresh standard shell or reattaches its saved tmux session. Background terminals wait for selection. A terminal-ready acknowledgement holds the first screen until the registry knows the channel ID.
 - **Hard caps**: max 32 open sessions; background sync uses a separate pool of max 3–4 (section 4.4).
 
 ### 4.2 Collectors (Rust) — "one exec per tick"

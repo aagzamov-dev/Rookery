@@ -1,3 +1,4 @@
+import type { TerminalMode } from "../ipc/bindings/TerminalMode";
 import { create } from "zustand";
 import { COMPUTER_ID } from "../features/local/target";
 
@@ -17,6 +18,8 @@ export type Tab =
 export interface TerminalSlot {
   key: string;
   title: string;
+  mode?: TerminalMode;
+  tmuxId?: string;
   container?: string;
   cwd?: string;
 }
@@ -52,13 +55,21 @@ interface TabsState {
   move: (tabId: string, dir: -1 | 1) => void;
   setView: (hostId: string, view: View) => void;
   /** Returns the new terminal's key (null if the host has no open tab). */
-  addTerminal: (hostId: string, opts?: { container?: string; cwd?: string; title?: string }) => string | null;
+  addTerminal: (hostId: string, opts?: Partial<Omit<TerminalSlot, "key">>) => string | null;
+  updateTerminal: (hostId: string, key: string, patch: Partial<Pick<TerminalSlot, "title" | "mode" | "tmuxId">>) => void;
   closeTerminal: (hostId: string, key: string) => void;
   setActiveTerminal: (hostId: string, key: string) => void;
 }
 
 export const serverTabId = (hostId: string) => `server:${hostId}`;
 export const pageTabId = (page: PageKind) => `page:${page}`;
+
+function activateRemote(deferred: Record<string, boolean>, hostId: string) {
+  if (hostId === COMPUTER_ID || !deferred[hostId]) return deferred;
+  const next = { ...deferred };
+  delete next[hostId];
+  return next;
+}
 
 let seq = 0;
 const newKey = () => `t${Date.now().toString(36)}${(seq++).toString(36)}`;
@@ -153,7 +164,7 @@ export const useTabs = create<TabsState>((set, get) => ({
 
   activate: (tabId) => {
     const tab=get().tabs.find((t)=>t.id===tabId);
-    if(tab?.kind==="computer") get().setDeferred(COMPUTER_ID,false);
+    if (tab?.kind === "computer" || tab?.kind === "server") get().setDeferred(tab.hostId, false);
     set({ activeTabId: tabId });
   },
 
@@ -182,7 +193,10 @@ export const useTabs = create<TabsState>((set, get) => ({
         terminals = [slot];
         activeTerminal = slot.key;
       }
-      return { views: { ...s.views, [hostId]: { ...v, active: view, opened, terminals, activeTerminal, termCounter } } };
+      return {
+        deferred: view === "terminal" ? activateRemote(s.deferred, hostId) : s.deferred,
+        views: { ...s.views, [hostId]: { ...v, active: view, opened, terminals, activeTerminal, termCounter } },
+      };
     }),
 
   addTerminal: (hostId, opts) => {
@@ -192,11 +206,14 @@ export const useTabs = create<TabsState>((set, get) => ({
     const slot: TerminalSlot = {
       key: newKey(),
       title: opts?.title ?? opts?.container ?? `shell ${termCounter}`,
+      mode: opts?.mode,
+      tmuxId: opts?.tmuxId,
       container: opts?.container,
       cwd: opts?.cwd,
     };
     const opened: View[] = v.opened.includes("terminal") ? v.opened : [...v.opened, "terminal"];
     set((s) => ({
+      deferred: activateRemote(s.deferred, hostId),
       views: {
         ...s.views,
         [hostId]: { ...v, active: "terminal", opened, terminals: [...v.terminals, slot], activeTerminal: slot.key, termCounter },
@@ -204,6 +221,13 @@ export const useTabs = create<TabsState>((set, get) => ({
     }));
     return slot.key;
   },
+
+  updateTerminal: (hostId, key, patch) => set((s) => {
+    const v = s.views[hostId];
+    if (!v || !v.terminals.some((t) => t.key === key)) return s;
+    const terminals = v.terminals.map((t) => t.key === key ? { ...t, ...patch } : t);
+    return { views: { ...s.views, [hostId]: { ...v, terminals } } };
+  }),
 
   closeTerminal: (hostId, key) =>
     set((s) => {
@@ -218,6 +242,9 @@ export const useTabs = create<TabsState>((set, get) => ({
     set((s) => {
       const v = s.views[hostId];
       if (!v) return s;
-      return { views: { ...s.views, [hostId]: { ...v, activeTerminal: key } } };
+      return {
+        deferred: activateRemote(s.deferred, hostId),
+        views: { ...s.views, [hostId]: { ...v, activeTerminal: key } },
+      };
     }),
 }));

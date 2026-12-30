@@ -275,34 +275,41 @@ impl Entry {
             let mut backoff = Duration::from_secs(1);
             let mut attempt = 0u32;
             loop {
-                tokio::select! {
-                    _ = tokio::time::sleep(WATCH_EVERY) => {}
-                    _ = entry.network_restored.notified() => {}
-                }
+                let woke = tokio::select! {
+                    _ = tokio::time::sleep(WATCH_EVERY) => false,
+                    _ = entry.network_restored.notified() => true,
+                };
                 if entry.leases.load(Ordering::SeqCst) == 0 {
                     // A new lease can reuse this transport until the grace period closes it.
                     backoff = Duration::from_secs(1);
                     attempt = 0;
                     continue;
                 }
-                let closed = entry.handle.lock().await.as_ref().map(|h| h.is_closed()).unwrap_or(true);
-                if !closed {
+                let mut guard = entry.handle.lock().await;
+                if let Some(handle) = guard.as_ref().filter(|h| !h.is_closed()).cloned() {
+                    drop(guard);
+                    if woke {
+                        let _ = tokio::time::timeout(WATCH_EVERY, handle.send_keepalive(true)).await;
+                    }
                     backoff = Duration::from_secs(1);
                     attempt = 0;
                     continue;
                 }
                 let auto = entry.connector.db.get_host(&entry.host_id).map(|h| h.auto_reconnect).unwrap_or(false);
                 if !auto {
-                    *entry.handle.lock().await = None;
+                    *guard = None;
                     entry.reconnect_requires_action.store(false, Ordering::SeqCst);
                     entry.set_state(SessionState::Error, None, Some("connection lost".into()));
                     return;
                 }
                 attempt = attempt.saturating_add(1);
                 entry.report_state(SessionState::Reconnecting, None, Some("connection lost".into()), Some(attempt));
-                tokio::select! {
-                    _ = tokio::time::sleep(backoff) => {}
-                    _ = entry.network_restored.notified() => {}
+                drop(guard);
+                if !woke {
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => {}
+                        _ = entry.network_restored.notified() => {}
+                    }
                 }
                 backoff = (backoff * 2).min(BACKOFF_MAX);
                 let mut guard = entry.handle.lock().await;

@@ -33,6 +33,8 @@ import { duplicateHost } from "../features/hosts/HostsTable";
 import { useHosts } from "../stores/hosts";
 import { pageTabId, serverTabId, useTabs, type PageKind } from "../stores/tabs";
 import { useSessions } from "../stores/sessions";
+import { useVault } from "../stores/vault";
+import { api } from "../ipc/api";
 import { useUi } from "../stores/ui";
 import { HOST_LIST_MAX, HOST_LIST_MIN } from "../ui/panelSize";
 import { useKeys } from "../stores/keys";
@@ -179,9 +181,16 @@ function NetworkBanner() {
       // The network signal never substitutes for the SSH session's own state.
       void useSessions.getState().refreshAttached().catch(() => {});
     };
+    const onFocus = () => {
+      if (!useVault.getState().status?.unlocked) return;
+      const hosts = Object.keys(useSessions.getState().attachIds);
+      if (hosts.length) void api.sessionNetworkRestored(hosts).catch(() => {});
+    };
+    window.addEventListener("focus", onFocus);
     window.addEventListener("offline", onOffline);
     window.addEventListener("online", onOnline);
     return () => {
+      window.removeEventListener("focus", onFocus);
       window.removeEventListener("offline", onOffline);
       window.removeEventListener("online", onOnline);
     };

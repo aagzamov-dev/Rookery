@@ -1044,7 +1044,7 @@ mod guard_tests {
         let mut host = core.db.save_host(Host {
             id: String::new(), group_id: None, name: "server".into(), address: "unreachable.invalid".into(), port: 22,
             env_label: EnvLabel::Dev, tags: vec![], identity_id: None, jump_host_id: None, theme: None,
-            start_view: StartView::Terminal, start_folder: None, auto_reconnect: false, keepalive_s: 30,
+            start_view: StartView::Terminal, start_folder: None, auto_reconnect: false, keepalive_s: 30, terminal_mode: Default::default(), restore_terminals: true,
             log_session: false, refresh: RefreshSetting::default(), sort: 0, created_at: 0, updated_at: 0,
         }).unwrap();
         let local = dir.path().join("draft.txt");

@@ -420,6 +420,8 @@ async fn connect(core: &Core, remote: Shared) -> String {
             start_folder: None,
             auto_reconnect: true,
             keepalive_s: 30,
+            terminal_mode: Default::default(),
+            restore_terminals: true,
             log_session: false,
             refresh: Default::default(),
             sort: 0,

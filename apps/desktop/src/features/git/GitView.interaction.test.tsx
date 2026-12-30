@@ -20,7 +20,7 @@ import { useHosts } from "../../stores/hosts";
 import { useEditor } from "../../stores/editor";
 import { forgetHost, noteChange, replaceText, textOf } from "../editor/actions";
 
-const host: Host = { id: "host", name: "Test server", address: "127.0.0.1", port: 22, env_label: "dev", group_id: null, tags: [], identity_id: null, jump_host_id: null, theme: null, start_view: "terminal", start_folder: "/repo", auto_reconnect: false, keepalive_s: 30, log_session: false, refresh: { mode: "inherit", interval_s: null, collect: null, desktop: null, mobile: null, wifi_only: null }, sort: 0, created_at: 0, updated_at: 0 };
+const host: Host = { id: "host", name: "Test server", address: "127.0.0.1", port: 22, env_label: "dev", group_id: null, tags: [], identity_id: null, jump_host_id: null, theme: null, start_view: "terminal", start_folder: "/repo", auto_reconnect: false, keepalive_s: 30, terminal_mode: "standard", restore_terminals: true, log_session: false, refresh: { mode: "inherit", interval_s: null, collect: null, desktop: null, mobile: null, wifi_only: null }, sort: 0, created_at: 0, updated_at: 0 };
 const file = (path: string, index = ".", worktree = "M", original: string | null = null): GitFile => ({ path, index, worktree, original_path: original, conflicted: false });
 const snapshot = (files: GitFile[]): GitStatus => ({ root: "/repo", branch: "main", upstream: "origin/main", ahead: 0, behind: 0, operation: null, files, branches: ["main"], remotes: ["origin"], stashes: [] });
 let container: HTMLDivElement;

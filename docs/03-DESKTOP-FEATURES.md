@@ -79,6 +79,14 @@ Drag the sidebar edge or focus it and use Left/Right to resize. Width is saved o
 - Scrollback 10 000 lines (configurable). Output flow control to keep the UI responsive under `cat bigfile`.
 - Terminal instances are created once and kept alive while the tab exists; on view/tab re-show `fit()` + resize is sent to the PTY.
 
+### SSH recovery and persistent terminals
+
+- Choose **New terminals** in the host editor. Existing hosts keep standard SSH. New hosts use Automatic, which prefers tmux and falls back to standard SSH when tmux is unavailable. Persistent requires tmux. Install tmux with the remote server’s package manager if needed. Rookery never installs it. Local and Docker shells keep their existing paths.
+- **+** uses the host preference. The arrow next to it opens a standard or persistent terminal explicitly. **tmux** lists the remote account’s default tmux server, including sessions started outside Rookery. Open or attach, rename, detach this tab, or confirm termination of a whole session. Other clients may be connected to that same session.
+- Closing a tmux tab detaches the client. Commands and shells keep using server resources until they exit or the session ends. Rookery hides the tmux status line only for sessions it creates. A reboot, server cleanup or a stopped tmux server can end them.
+- With **Auto-reconnect** on, an unexpected disconnect reopens the selected remote terminal when SSH is available. Hidden terminals wait until selected. A standard SSH terminal gets a new shell and cannot establish whether the old command finished. Check the outcome before running it again. Persistent terminals reattach by identity. A missing session is reported without creating a replacement. Intentional exits stay closed.
+- **Restore terminals with server tabs** saves the selected terminal and session references locally with normal tab restore. With automatic startup connections off, select the restored server or Terminal to connect. A detached session can always be found through **tmux** while it is still running.
+
 ### 3.2 Snippet bar + alias expansion
 - Bar above the terminal shows snippets whose scope matches this server (all / tag / group / server), grouped by pack. Click → run (or paste only, per snippet setting). Hover shows the full command.
 - Alias expansion: typing an alias followed by **Tab** (configurable: Tab or `;` prefix) replaces it with the command locally **before** sending to the server. Implementation: a local input buffer mirrors the current line (from keystrokes since last Enter); on Tab, if the buffer equals an alias, send backspaces + command. Never intercept anything else.

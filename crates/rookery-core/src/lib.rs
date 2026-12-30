@@ -36,6 +36,7 @@ pub mod subscriptions;
 pub mod sudo;
 pub mod sync;
 pub mod terminal;
+pub mod tmux;
 pub mod vault;
 
 use std::path::{Path, PathBuf};

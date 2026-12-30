@@ -162,6 +162,8 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX sql_history_conn ON sql_history(conn_key, ran_at DESC);
     "#,
+    "ALTER TABLE hosts ADD COLUMN terminal_mode TEXT NOT NULL DEFAULT 'standard';
+     ALTER TABLE hosts ADD COLUMN restore_terminals INTEGER NOT NULL DEFAULT 1;",
 ];
 
 /// Query history entries kept per connection.
@@ -334,13 +336,14 @@ impl Db {
         c.execute(
             "INSERT INTO hosts (id, group_id, name, address, port, env_label, tags_json, identity_id,
                                 jump_host_id, theme, start_view, start_folder, auto_reconnect, keepalive_s,
-                                log_session, refresh_json, sort, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                                log_session, refresh_json, sort, created_at, updated_at, terminal_mode, restore_terminals)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
              ON CONFLICT(id) DO UPDATE SET
                 group_id=excluded.group_id, name=excluded.name, address=excluded.address, port=excluded.port,
                 env_label=excluded.env_label, tags_json=excluded.tags_json, identity_id=excluded.identity_id,
                 jump_host_id=excluded.jump_host_id, theme=excluded.theme, start_view=excluded.start_view,
                 start_folder=excluded.start_folder, auto_reconnect=excluded.auto_reconnect,
+                terminal_mode=excluded.terminal_mode, restore_terminals=excluded.restore_terminals,
                 keepalive_s=excluded.keepalive_s, log_session=excluded.log_session,
                 refresh_json=excluded.refresh_json, sort=excluded.sort, updated_at=excluded.updated_at",
             params![
@@ -363,6 +366,8 @@ impl Db {
                 h.sort,
                 h.created_at,
                 h.updated_at,
+                enum_str(&h.terminal_mode)?,
+                h.restore_terminals,
             ],
         )?;
         Ok(())
@@ -996,7 +1001,7 @@ pub fn resolve_refresh(chain: &[(String, RefreshSetting)]) -> EffectiveRefresh {
 
 const HOST_SELECT: &str = "SELECT id, group_id, name, address, port, env_label, tags_json, identity_id, jump_host_id,
     theme, start_view, start_folder, auto_reconnect, keepalive_s, log_session, refresh_json, sort,
-    created_at, updated_at FROM hosts";
+    created_at, updated_at, terminal_mode, restore_terminals FROM hosts";
 
 /// Settings that stay on this device (open tabs, dashboard tab, sync / backup config, SQL editor text).
 pub const LOCAL_SETTING_KEYS: &[&str] = &["ui.session", "ui.dashboard.tab", "sync.settings", "ui.sql.drafts", "ui.sql.tables", "ui.computer.enabled", "ui.computer.editor", "ui.git.folders.__computer__", crate::sudo::AUTO_HOSTS_KEY];
@@ -1095,6 +1100,8 @@ fn row_host(r: &Row) -> rusqlite::Result<Host> {
         start_folder: r.get(11)?,
         auto_reconnect: r.get::<_, i64>(12)? != 0,
         keepalive_s: r.get(13)?,
+        terminal_mode: enum_parse(r.get(19)?),
+        restore_terminals: r.get(20)?,
         log_session: r.get::<_, i64>(14)? != 0,
         refresh: json_or_default(r.get(15)?),
         sort: r.get(16)?,
@@ -1150,7 +1157,7 @@ fn row_identity(r: &Row) -> rusqlite::Result<Identity> {
 pub(crate) mod tests {
     use super::*;
 
-    fn host(name: &str, group: Option<&str>) -> Host {
+    pub(crate) fn host(name: &str, group: Option<&str>) -> Host {
         Host {
             id: String::new(),
             group_id: group.map(String::from),
@@ -1166,6 +1173,8 @@ pub(crate) mod tests {
             start_folder: Some("/var/www".into()),
             auto_reconnect: true,
             keepalive_s: 30,
+            terminal_mode: Default::default(),
+            restore_terminals: true,
             log_session: false,
             refresh: RefreshSetting::default(),
             sort: 0,
@@ -1192,11 +1201,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn existing_hosts_keep_standard_ssh_after_migration() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let previous = &MIGRATIONS[..MIGRATIONS.len() - 1];
+        Migrations::new(previous.iter().map(|s| M::up(s)).collect()).to_latest(&mut conn).unwrap();
+        conn.execute_batch("INSERT INTO hosts (id, name, address, created_at, updated_at)
+                            VALUES ('old', 'old', 'example.org', 1, 1)").unwrap();
+        Db::configure(&mut conn).unwrap();
+        let old = conn.query_row(HOST_SELECT, [], row_host).unwrap();
+        assert_eq!(old.terminal_mode, TerminalMode::Standard);
+        assert_eq!(old.keepalive_s, 30);
+        assert!(old.restore_terminals);
+    }
+
+    #[test]
     fn host_roundtrip() {
         let db = Db::open_in_memory().unwrap();
         let g = db.save_group(group("Production", None)).unwrap();
         let h = db.save_host(host("prod-api-01", Some(&g.id))).unwrap();
         let loaded = db.get_host(&h.id).unwrap();
+        assert_eq!(loaded.terminal_mode, TerminalMode::Standard);
+        assert!(loaded.restore_terminals);
+        let mut changed = loaded.clone();
+        changed.terminal_mode = TerminalMode::Persistent;
+        changed.restore_terminals = false;
+        db.save_host(changed).unwrap();
+        let updated = db.get_host(&h.id).unwrap();
+        assert_eq!(updated.terminal_mode, TerminalMode::Persistent);
+        assert!(!updated.restore_terminals);
         assert_eq!(loaded.name, "prod-api-01");
         assert_eq!(loaded.env_label, EnvLabel::Prod);
         assert_eq!(loaded.tags, vec!["laravel".to_string()]);

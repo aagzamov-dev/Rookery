@@ -16,6 +16,7 @@ use crate::ssh::ConnectionManager;
 use crate::{new_id, CoreEvent, Error, Result};
 
 enum TermCmd {
+    Ready,
     Write(Vec<u8>),
     Resize(u16, u16),
     Close,
@@ -43,11 +44,18 @@ impl Terminals {
     pub async fn open(&self, req: TermOpen) -> Result<String> {
         let lease = self.conns.acquire(&req.host_id).await?;
         let handle = lease.handle().await?;
+        let attach = match &req.tmux_id {
+            Some(_) if req.container.is_some() => return Err(Error::Other("Container shells use standard SSH".into())),
+            Some(id) => Some(crate::tmux::attach(&handle, id).await?),
+            None => None,
+        };
         let mut ch = handle.channel_open_session().await?;
         ch.request_pty(false, "xterm-256color", req.cols.max(2) as u32, req.rows.max(2) as u32, 0, 0, &[])
             .await?;
 
-        if let Some(container) = &req.container {
+        if let Some(cmd) = attach {
+            ch.exec(true, cmd).await?;
+        } else if let Some(container) = &req.container {
             if !container.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) {
                 return Err(Error::Other("invalid container name".into()));
             }
@@ -86,12 +94,22 @@ impl Terminals {
         let id = term_id.clone();
         tokio::spawn(async move {
             let _lease = lease; // keeps the session alive for the terminal's lifetime
+            // Tauri can deliver events before the open response. Keep initial screen data
+            // in the SSH channel until the desktop has registered this terminal ID.
+            let mut ready = false;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
             let mut code = None;
             let mut reason = None;
             let mut flushed = std::time::Instant::now();
             loop {
                 tokio::select! {
+                    _ = tokio::time::sleep_until(deadline), if !ready => {
+                        let _ = ch.close().await;
+                        reason = Some("terminal startup timed out".into());
+                        break;
+                    }
                     cmd = rx.recv() => match cmd {
+                        Some(TermCmd::Ready) => ready = true,
                         Some(TermCmd::Write(bytes)) => {
                             if ch.data(&bytes[..]).await.is_err() {
                                 reason = Some("write failed".to_string());
@@ -107,7 +125,7 @@ impl Terminals {
                             break;
                         }
                     },
-                    msg = ch.wait() => match msg {
+                    msg = ch.wait(), if ready => match msg {
                         Some(ChannelMsg::Data { ref data }) | Some(ChannelMsg::ExtendedData { ref data, .. }) => {
                             let _ = events.send(CoreEvent::TermData { term_id: id.clone(), data: B64.encode(&data[..]) });
                             if let Some(l) = log.as_mut() {
@@ -119,9 +137,18 @@ impl Terminals {
                             }
                         }
                         Some(ChannelMsg::ExitStatus { exit_status }) => code = Some(exit_status),
-                        Some(ChannelMsg::Close) => break,
-                        None => {
-                            reason = Some("connection lost".to_string());
+                        Some(ChannelMsg::ExitSignal { .. }) => reason = Some("shell stopped by signal".into()),
+                        Some(ChannelMsg::Failure | ChannelMsg::OpenFailure(_)) => {
+                            reason = Some("server refused terminal".into());
+                            let _ = ch.close().await;
+                            break;
+                        }
+                        Some(ChannelMsg::Close) | None => {
+                            // russh ends the channel stream for both a shell exit and transport loss.
+                            if code.is_none() && reason.is_none() {
+                                tokio::task::yield_now().await;
+                                if handle.is_closed() { reason = Some("connection lost".into()); }
+                            }
                             break;
                         }
                         _ => {}
@@ -142,6 +169,10 @@ impl Terminals {
         let map = self.map.lock();
         let t = map.get(term_id).ok_or_else(|| Error::NotFound(format!("terminal {term_id}")))?;
         t.tx.send(cmd).map_err(|_| Error::Other("terminal closed".into()))
+    }
+
+    pub fn ready(&self, term_id: &str) -> Result<()> {
+        self.send(term_id, TermCmd::Ready)
     }
 
     pub fn write(&self, term_id: &str, bytes: Vec<u8>) -> Result<()> {
@@ -188,3 +219,6 @@ mod tests {
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
     }
 }
+
+#[cfg(test)]
+mod recovery;

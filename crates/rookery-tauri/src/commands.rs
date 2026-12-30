@@ -277,8 +277,19 @@ pub fn session_network_restored(s: State<'_, AppState>, host_ids: Vec<String>) {
 // --------------------------------------------------------------- terminals
 
 #[tauri::command]
+pub async fn tmux_sessions(s: State<'_, AppState>, host_id: String, req: rookery_core::tmux::Request) -> Result<Option<Vec<TmuxSession>>> {
+    if !s.core.vault.lock().is_unlocked() { return Err(Error::VaultLocked); }
+    rookery_core::tmux::execute(&s.core.connections, &host_id, req).await
+}
+
+#[tauri::command]
 pub async fn term_open(s: State<'_, AppState>, req: TermOpen) -> Result<String> {
     s.core.terminals.open(req).await
+}
+
+#[tauri::command]
+pub fn term_ready(s: State<'_, AppState>, term_id: String) -> Result<()> {
+    s.core.terminals.ready(&term_id)
 }
 
 #[tauri::command]
