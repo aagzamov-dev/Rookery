@@ -1,11 +1,36 @@
 """Cargo test runner for isolated Linux keychain and last-window tests."""
 
+import errno
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
-with tempfile.TemporaryDirectory(prefix="rookery-desktop-") as home:
+
+def cleanup_profile(home):
+    # The document portal can outlive the private session bus. Never walk
+    # into its FUSE mount, even while the endpoint is disconnecting.
+    doc = os.path.join(home, "doc")
+    device = os.stat(home).st_dev
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            if os.stat(doc, follow_symlinks=False).st_dev == device:
+                break
+        except FileNotFoundError:
+            break
+        except OSError as error:
+            if error.errno != errno.ENOTCONN:
+                raise
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Document portal still mounted at {doc}")
+        time.sleep(0.05)
+    shutil.rmtree(home)
+
+
+def run(home, args):
     env = {
         "PATH": os.environ["PATH"],
         "HOME": home,
@@ -22,7 +47,15 @@ with tempfile.TemporaryDirectory(prefix="rookery-desktop-") as home:
         ["xvfb-run", "-a", "dbus-run-session", "--", "bash", "-ec", """
         printf '%s' fixture | gnome-keyring-daemon --unlock --components=secrets --control-directory="$HOME/keyring"
         exec timeout 60s "$@"
-        """, "desktop-test", *sys.argv[1:]],
+        """, "desktop-test", *args],
         env=env,
         check=True,
     )
+
+
+if __name__ == "__main__":
+    profile = tempfile.mkdtemp(prefix="rookery-desktop-")
+    try:
+        run(profile, sys.argv[1:])
+    finally:
+        cleanup_profile(profile)

@@ -48,6 +48,7 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: python3 -B ${{ github.workspace }}/scripts/test_linux_desktop.py
         run: |
+          python3 -B scripts/test_desktop_cleanup.py
           cargo test --locked -p rookery-core --lib native_keychain_pin -- --ignored
           cargo test --locked -p rookery-tauri --lib last_window_close_drains -- --ignored
       - name: Exercise a disposable PIN in the hosted runner's native credential store
