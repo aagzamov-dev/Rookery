@@ -5,21 +5,27 @@ use rookery_core::{
     Core,
 };
 use russh::{
-    keys::{Algorithm, HashAlg, PrivateKey, PublicKeyBase64},
+    keys::{Algorithm, HashAlg, PrivateKey, PublicKey, PublicKeyBase64},
     server::{self, Server, Session},
     Channel, ChannelId,
 };
 use std::{
+    path::Path,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         Arc,
     },
     time::Duration,
 };
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixListener,
+};
 
 #[derive(Clone, Default)]
 struct Fixture {
     allow: Arc<AtomicBool>,
+    slow_offer: Arc<AtomicBool>,
     installs: Arc<AtomicUsize>,
     installed: Arc<std::sync::Mutex<String>>,
 }
@@ -33,6 +39,15 @@ impl Server for Fixture {
 
 impl server::Handler for Fixture {
     type Error = russh::Error;
+
+    async fn auth_publickey_offered(
+        &mut self, _: &str, _: server::PublicKeyOffer<'_>,
+    ) -> Result<server::Auth, Self::Error> {
+        if self.slow_offer.swap(false, SeqCst) {
+            tokio::time::sleep(Duration::from_secs(11)).await;
+        }
+        Ok(server::Auth::Accept)
+    }
 
     async fn auth_publickey(&mut self, user: &str, key: server::VerifiedPublicKey<'_>) -> Result<server::Auth, Self::Error> {
         Ok(
@@ -79,16 +94,18 @@ async fn passwordless_only_switches_the_verified_host() {
     if std::env::var_os("ROOKERY_FIXTURE_HOME").is_none() {
         let dir = tempfile::tempdir().unwrap();
         let executable = std::env::current_exe().unwrap();
+        let socket = dir.path().join("agent.sock");
         let mut child = if std::path::Path::new("/usr/bin/ssh-agent").exists() {
             // Agent exits with this child. Never add a fixture key to a user's agent.
             let mut agent = std::process::Command::new("/usr/bin/ssh-agent");
-            agent.arg("-a").arg(dir.path().join("agent.sock")).arg(executable);
+            agent.arg("-a").arg(&socket).arg(executable);
             agent
         } else {
-            std::process::Command::new(executable)
+            let mut command = std::process::Command::new(executable);
+            command.env("SSH_AUTH_SOCK", &socket);
+            command
         };
         let status = child
-            .env_remove("SSH_AUTH_SOCK")
             .env_remove("SSH_AGENT_PID")
             .env("HOME", dir.path())
             .env("ROOKERY_FIXTURE_HOME", dir.path())
@@ -198,15 +215,15 @@ async fn passwordless_only_switches_the_verified_host() {
     }
 
     drop(initial_lease);
-    if std::path::Path::new("/usr/bin/ssh-agent").exists() {
-        use russh::keys::{agent::client::AgentClient, ssh_key::LineEnding};
+    let socket = home.join("agent.sock");
+    assert_eq!(std::env::var_os("SSH_AUTH_SOCK").unwrap(), socket.as_os_str());
+    core.connections.close("target").await;
+    let key = PrivateKey::read_openssh_file(&path).unwrap();
+    let encrypted = key.encrypt(&mut ssh_rand::rng(), "fixture passphrase").unwrap();
+    std::fs::write(&path, encrypted.to_openssh(russh::keys::ssh_key::LineEnding::LF).unwrap().as_bytes()).unwrap();
 
-        assert_eq!(std::env::var_os("SSH_AUTH_SOCK").unwrap(), home.join("agent.sock").as_os_str());
-        core.connections.close("target").await;
-        let key = PrivateKey::read_openssh_file(&path).unwrap();
-        let encrypted = key.encrypt(&mut ssh_rand::rng(), "fixture passphrase").unwrap();
-        std::fs::write(&path, encrypted.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
-        let mut agent = AgentClient::connect_env().await.unwrap();
+    if std::path::Path::new("/usr/bin/ssh-agent").exists() {
+        let mut agent = russh::keys::agent::client::AgentClient::connect_env().await.unwrap();
         assert!(agent.request_identities().await.unwrap().is_empty());
         assert!(matches!(core.connections.acquire("target").await, Err(rookery_core::Error::SecretRequired(_))));
         agent.add_identity(&key, &[]).await.unwrap();
@@ -215,5 +232,64 @@ async fn passwordless_only_switches_the_verified_host() {
         core.connections.close("target").await;
         agent.remove_identity(key.public_key()).await.unwrap();
         assert!(matches!(core.connections.acquire("target").await, Err(rookery_core::Error::SecretRequired(_))));
+        drop(agent);
+        std::fs::rename(&socket, home.join("original-agent.sock")).unwrap();
     }
+
+    assert_agent_unavailable(&core, Duration::from_secs(2), "load this key").await;
+    drop(UnixListener::bind(&socket).unwrap());
+    assert_agent_unavailable(&core, Duration::from_secs(2), "load this key").await;
+    std::fs::remove_file(&socket).unwrap();
+
+    // Stop an agent that accepts the connection but never answers an identity list request.
+    let listening = stalled_agent(&socket, None);
+    assert_agent_unavailable(&core, Duration::from_secs(8), "load this key").await;
+    listening.abort();
+    assert!(listening.await.unwrap_err().is_cancelled());
+    std::fs::remove_file(&socket).unwrap();
+
+    // If the agent lists the key but never signs, credential guidance still wins over the SSH timeout.
+    // Leave less than the normal 15-second signing budget on the 25-second login.
+    state.slow_offer.store(true, SeqCst);
+    let signing = stalled_agent(&socket, Some(key.public_key()));
+    assert_agent_unavailable(&core, Duration::from_secs(28), "could not sign").await;
+    signing.abort();
+    assert!(signing.await.unwrap_err().is_cancelled());
+    std::fs::remove_file(&socket).unwrap();
+
+    core.vault.lock().set(&login.secret_id("passphrase"), "fixture passphrase").unwrap();
+    core.connections.acquire("target").await.unwrap();
+}
+
+async fn assert_agent_unavailable(core: &Core, deadline: Duration, guidance: &str) {
+    let result = tokio::time::timeout(deadline, core.connections.acquire("target")).await;
+    assert!(
+        matches!(&result, Ok(Err(rookery_core::Error::SecretRequired(message))) if message.contains(guidance)),
+        "expected local SSH agent guidance, received {:?}",
+        result.map(|result| result.err()),
+    );
+}
+
+fn stalled_agent(path: &Path, listed_key: Option<&PublicKey>) -> tokio::task::JoinHandle<()> {
+    let listener = UnixListener::bind(path).unwrap();
+    let listed_key = listed_key.map(|key| key.to_bytes().unwrap());
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0; 5];
+        stream.read_exact(&mut request).await.unwrap();
+        // SSH agent identity list request and one identity reply.
+        assert_eq!(request, [0, 0, 0, 1, 11]);
+        if let Some(key) = listed_key {
+            let len = u32::try_from(key.len()).unwrap();
+            stream.write_u32(13 + len).await.unwrap();
+            stream.write_u8(12).await.unwrap();
+            stream.write_u32(1).await.unwrap();
+            stream.write_u32(len).await.unwrap();
+            stream.write_all(&key).await.unwrap();
+            stream.write_u32(0).await.unwrap();
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[4], 13, "expected signature request");
+        }
+        std::future::pending::<()>().await;
+    })
 }

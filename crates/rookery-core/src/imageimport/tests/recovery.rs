@@ -12,13 +12,23 @@ use russh::{
 };
 use russh_sftp::protocol::{Attrs, FileAttributes, Handle, OpenFlags, Status, StatusCode};
 use std::{collections::HashMap, sync::Arc, time::Duration};
+use tokio::sync::Notify;
 
 const MIB: usize = 1024 * 1024;
 const CONFIG: &[u8] = br#"{"architecture":"amd64","os":"linux"}"#;
 const TARGET: &str = "/tmp/demo.tar";
 
 #[derive(Default)]
+struct ImportShutdownGates {
+    write_started: Notify,
+    release_write: Notify,
+    cleanup_started: Notify,
+    release_cleanup: Notify,
+}
+
+#[derive(Default)]
 struct Remote {
+    shutdown_gates: Option<Arc<ImportShutdownGates>>,
     logins: usize,
     data: Vec<u8>,
     stage: Option<String>,
@@ -322,6 +332,11 @@ impl russh_sftp::server::Handler for Files {
         Ok(ok(id))
     }
     async fn remove(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+        let gates = self.remote.lock().shutdown_gates.clone();
+        if let Some(gates) = gates {
+            gates.cleanup_started.notify_one();
+            gates.release_cleanup.notified().await;
+        }
         let mut remote = self.remote.lock();
         if remote.stage.as_deref() == Some(path.as_str()) {
             remote.stage = None;
@@ -332,6 +347,11 @@ impl russh_sftp::server::Handler for Files {
     async fn write(&mut self, id: u32, _: String, offset: u64, data: Vec<u8>) -> Result<Status, StatusCode> {
         if self.dropped {
             return Err(StatusCode::ConnectionLost);
+        }
+        let gates = self.remote.lock().shutdown_gates.clone();
+        if let Some(gates) = gates.filter(|_| offset == 0) {
+            gates.write_started.notify_one();
+            gates.release_write.notified().await;
         }
         if offset == 0 && self.remote.lock().scenario == Scenario::Resume {
             // Let the client queue data before it gets the first acknowledgement.
@@ -496,6 +516,53 @@ async fn changed_partial_file_is_neither_published_nor_removed() {
 #[tokio::test]
 async fn file_changed_during_final_verification_is_neither_published_nor_removed() {
     exercise(false, Scenario::VerifyCorrupt).await;
+}
+
+#[tokio::test]
+async fn locking_and_repeated_exit_drain_a_live_import_before_closing_ssh() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let gates = Arc::new(ImportShutdownGates::default());
+        let remote = Arc::new(Mutex::new(Remote {
+            shutdown_gates: Some(gates.clone()),
+            ..Default::default()
+        }));
+        let tmp = tempfile::tempdir().unwrap();
+        let core = Arc::new(Core::init(tmp.path()).unwrap());
+        let host = connect(&core, remote.clone()).await;
+        let archive = tmp.path().join("demo.tar");
+        std::fs::write(&archive, super::docker_tar(&["demo:latest"])).unwrap();
+        let imports = &core.image_imports;
+        let preview = imports.inspect(&host, archive.to_str().unwrap()).await.unwrap();
+        imports.preflight(&host, &preview.id).await.unwrap();
+        let request = || ImageImportRequest { host_id: host.clone(), preview_id: preview.id.clone() };
+        let id = imports.start(request()).unwrap();
+        gates.write_started.notified().await;
+        assert!(remote.lock().stage.is_some());
+
+        let locking = core.clone();
+        let lock = tokio::spawn(async move { locking.lock(true).await });
+        while core.vault.lock().is_unlocked() {
+            tokio::task::yield_now().await;
+        }
+        imports.begin_exit();
+        imports.begin_exit();
+        assert!(imports.start(request()).unwrap_err().to_string().contains("closing"));
+        gates.release_write.notify_one();
+        gates.cleanup_started.notified().await;
+        assert!(imports.has_running());
+        assert!(!lock.is_finished());
+        assert!(core.connections.has_live_transport(&host));
+
+        gates.release_cleanup.notify_one();
+        lock.await.unwrap();
+        assert!(!imports.has_running());
+        assert!(!core.connections.has_live_transport(&host));
+        assert_eq!(imports.status(&[id])[0].state, "cancelled");
+        assert!(imports.start(request()).unwrap_err().to_string().contains("closing"));
+        let remote = remote.lock();
+        assert_eq!(remote.loads, 0);
+        assert!(remote.stage.is_none());
+    }).await.expect("live import failed to drain");
 }
 
 #[tokio::test]

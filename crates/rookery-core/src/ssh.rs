@@ -80,7 +80,8 @@ struct Connector {
 
 impl Connector {
     async fn connect(&self, host_id: &str) -> Result<(ConnectedSsh, u32)> {
-        tokio::time::timeout(Duration::from_secs(25), self.connect_inner(host_id)).await
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        tokio::time::timeout_at(deadline, self.connect_inner(host_id, deadline)).await
             .map_err(|_| Error::Ssh("Connection or authentication timed out; check the network and retry".into()))?
     }
 
@@ -144,7 +145,7 @@ impl Connector {
         Ok((handle, latency))
     }
 
-    async fn connect_inner(&self, host_id: &str) -> Result<(ConnectedSsh, u32)> {
+    async fn connect_inner(&self, host_id: &str, deadline: tokio::time::Instant) -> Result<(ConnectedSsh, u32)> {
         // Resolve one coherent profile snapshot and release both locks before network I/O.
         let (host, ident, known, password, key_text, passphrase) = {
             let v = self.vault.lock();
@@ -183,7 +184,7 @@ impl Connector {
                         Error::Ssh(reason) => Error::SecretRequired(format!("Could not load the private key. Check the key file and passphrase ({reason})")),
                         other => other,
                     })?;
-                key.authenticate(&mut handle, user).await?
+                key.authenticate(&mut handle, user, deadline).await?
             }
             AuthKind::KeyInVault => {
                 let text = key_text.ok_or_else(|| Error::SecretRequired(format!("private key for {}", ident.name)))?;
@@ -192,7 +193,7 @@ impl Connector {
                         russh::keys::Error::KeyIsEncrypted => Error::SecretRequired(format!("key passphrase for {}", ident.name)),
                         other => Error::SecretRequired(format!("Could not decode the saved private key ({other})")),
                     })?;
-                passwordless::FileKey::Local(Arc::new(key)).authenticate(&mut handle, user).await?
+                passwordless::FileKey::Local(Arc::new(key)).authenticate(&mut handle, user, deadline).await?
             }
             AuthKind::Agent => {
                 return Err(Error::Other("SSH agent login arrives in a later version; use a key file or password".into()))

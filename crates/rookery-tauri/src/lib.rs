@@ -397,3 +397,6 @@ mod tests {
         assert!(matches!(exit.request(Some(tauri::RESTART_EXIT_CODE), || panic!("restart cannot wait")), ExitAction::Allow));
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod desktop_checks;

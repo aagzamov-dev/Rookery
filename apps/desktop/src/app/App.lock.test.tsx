@@ -161,6 +161,21 @@ it("blocks input queued behind a wake event while the workspace is locking", asy
   expect(document.activeElement).toBe(container.querySelector('[aria-label="PIN"]'));
 });
 
+it("blocks the first input after an idle interval even if the wall clock moved backwards", async () => {
+  const timeout = useKeys.getState().app.autoLockMin * 60_000;
+  expect(timeout).toBeGreaterThan(0);
+  vi.spyOn(Date, "now").mockReturnValue(Date.now() - 60_000);
+  vi.spyOn(performance, "now").mockReturnValue(performance.now() + timeout + 1);
+  ipc.vaultLock.mockResolvedValueOnce(locked);
+  const key = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+
+  await act(async () => { window.dispatchEvent(key); });
+
+  expect(ipc.vaultLock).toHaveBeenCalledOnce();
+  expect(key.defaultPrevented).toBe(true);
+  expect(document.activeElement).toBe(container.querySelector('[aria-label="PIN"]'));
+});
+
 it("starts a fresh idle interval after PIN unlock and respects Never", async () => {
   const app = useKeys.getState().app;
   const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 3_600_000);

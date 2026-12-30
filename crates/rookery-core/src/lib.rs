@@ -344,6 +344,8 @@ fn migrate_legacy_db(dir: &Path) -> Result<()> {
     // goes missing. The retained legacy database is only a recovery copy.
     #[cfg(unix)]
     std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(all(test, unix))]
+    interrupt_legacy_migration_at(LegacyMigrationTestPhase::AfterDirectorySync);
     match std::fs::File::create_new(&marker) {
         Ok(file) => {
             file.sync_all()?;
@@ -408,16 +410,29 @@ fn copy_legacy_database(dir: &Path, legacy: &Path, current: &Path) -> Result<()>
 enum LegacyMigrationTestPhase {
     BeforePublication,
     AfterPublication,
+    AfterDirectorySync,
 }
 
 #[cfg(test)]
 thread_local! {
+    static PAUSE_LEGACY_MIGRATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static INTERRUPT_LEGACY_MIGRATION: std::cell::Cell<Option<LegacyMigrationTestPhase>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
 fn interrupt_legacy_migration_at(phase: LegacyMigrationTestPhase) {
     if INTERRUPT_LEGACY_MIGRATION.get() == Some(phase) {
+        if PAUSE_LEGACY_MIGRATION.get() {
+            let phase = match phase {
+                LegacyMigrationTestPhase::BeforePublication => "before",
+                LegacyMigrationTestPhase::AfterPublication => "after",
+                LegacyMigrationTestPhase::AfterDirectorySync => "durable",
+            };
+            println!("ROOKERY_MIGRATION_POWER_CUT {phase}");
+            loop {
+                std::thread::park();
+            }
+        }
         std::process::exit(84);
     }
 }
@@ -864,6 +879,67 @@ mod tests {
                 assert!(stage.path().join(DB_FILE).is_file());
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a disposable QEMU guest"]
+    fn legacy_db_migration_vm_fixture() {
+        let mode = std::env::var("ROOKERY_MIGRATION_VM").unwrap();
+        let profile = Path::new("/mnt/rookery-migration-crash-vm");
+        let legacy = profile.join(LEGACY_DB_FILE);
+        let wal = profile.join("rook.db-wal");
+        let current = profile.join(DB_FILE);
+        let marker = profile.join(LEGACY_DB_MIGRATED);
+        let main_copy = profile.join("expected-main");
+        let wal_copy = profile.join("expected-wal");
+        if mode == "recover" {
+            assert!(!marker.exists(), "power cut must precede the migration marker");
+            let was_published = current.exists();
+            let expected_main = std::fs::read(main_copy).unwrap();
+            let expected_wal = std::fs::read(wal_copy).unwrap();
+            assert_eq!(std::fs::read(&legacy).unwrap(), expected_main);
+            assert_eq!(std::fs::read(&wal).unwrap(), expected_wal);
+
+            let core = Core::init(profile).unwrap();
+            assert_eq!(core.db.get_setting::<String>("migration.test").unwrap().as_deref(), Some("committed in WAL"));
+            assert_eq!(std::fs::read(&legacy).unwrap(), expected_main);
+            assert_eq!(std::fs::read(&wal).unwrap(), expected_wal);
+            assert!(marker.is_file());
+            let check = rusqlite::Connection::open(&current).unwrap();
+            let integrity: String = check.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
+            assert_eq!(integrity, "ok");
+            println!("ROOKERY_MIGRATION_RECOVERED published={was_published}");
+            return;
+        }
+
+        let boundary = match mode.as_str() {
+            "before" => LegacyMigrationTestPhase::BeforePublication,
+            "after" => LegacyMigrationTestPhase::AfterPublication,
+            "durable" => LegacyMigrationTestPhase::AfterDirectorySync,
+            _ => panic!("unexpected migration crash boundary"),
+        };
+        std::fs::create_dir(profile).unwrap();
+        db::Db::open(&legacy).unwrap().set_setting("migration.test", &"checkpointed").unwrap();
+        let writer = rusqlite::Connection::open(&legacy).unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        writer.pragma_update(None, "synchronous", "FULL").unwrap();
+        writer.execute(
+            "UPDATE settings SET value_json = ?1 WHERE key = 'migration.test'",
+            [r#""committed in WAL""#],
+        ).unwrap();
+        for (path, copy) in [(&legacy, main_copy), (&wal, wal_copy)] {
+            std::fs::copy(path, &copy).unwrap();
+            std::fs::File::open(&copy).unwrap().sync_all().unwrap();
+        }
+        assert!(std::fs::metadata(&wal).unwrap().len() > 32);
+        std::fs::File::open(profile).unwrap().sync_all().unwrap();
+        std::fs::File::open(profile.parent().unwrap()).unwrap().sync_all().unwrap();
+
+        PAUSE_LEGACY_MIGRATION.set(true);
+        INTERRUPT_LEGACY_MIGRATION.set(Some(boundary));
+        let result = migrate_legacy_db(profile);
+        panic!("migration returned before reaching the VM interruption: {result:?}");
     }
 
     #[test]

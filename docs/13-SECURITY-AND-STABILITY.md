@@ -42,15 +42,16 @@ Preserve standard SSH and tmux, existing identities and user settings. Never aut
 
 [CI for d874d79](https://github.com/aagzamov-dev/Rookery/actions/runs/52717463225) passed on Linux, Windows and macOS, including a separate database and OpenSSH job. GitHub marked GLib alerts [#1](https://github.com/aagzamov-dev/Rookery/security/dependabot/1) and [#58](https://github.com/aagzamov-dev/Rookery/security/dependabot/58) fixed by that commit. The repository showed zero open Dependabot alerts at the check. Keep the backport while GTK requires GLib 0.18. These results predate the additional checks below.
 
-| Remaining check | Pass condition |
-|---|---|
-| Physical sleep, OS lock and wake | On Linux, macOS and Windows, expire the idle deadline while suspended. The workspace stays hidden, PIN focus returns, and the first queued input cannot execute a command. |
-| Native credential storage and agents | Verify encrypted-key login on each desktop with the intended key loaded, missing and removed. Check agent unavailability without changing personal keys. |
-| Native shutdown and cancellation | During a real folder upload, file publication and image import, request close twice. Reject new work, respect the bounded cleanup wait, preserve unrelated files and reconcile an unknown result before retrying. Repeat during lock. |
-| Sync and storage failures | With two isolated cloud clients, verify delayed and conflicting changes, preservation of foreign copies and a successful retry. Use a disposable power-loss environment to check SQLite migration before and after publication, including committed WAL data. Never interrupt a user's machine. |
-| Signed install and upgrade | On disposable machines, check signatures, Gatekeeper and Windows replacement. Exercise the installer with outstanding work and verify cancellation preserves it. Keep this as a release gate. |
+| Check | Verified locally | Still needs a separate environment |
+|---|---|---|
+| Sleep and lock | Capture-phase input tests cover overdue wake, PIN focus and a backward clock correction. Either wall time or elapsed time can now trigger the lock. | Physical sleep, OS lock and wake on Linux, Windows and macOS. Check the first real queued keystroke and workspace visibility. |
+| Credentials | Linux private OpenSSH agent with the intended key added and removed, missing and stale sockets, stalled discovery and signing, and passphrase recovery. | Windows OpenSSH service and macOS agent integration with disposable keys. |
+| Shutdown | During real OpenSSH publication, the last Linux Tauri window closed and a second exit request arrived before cleanup finished. A separate lock waited for publication. Scripted SSH image import held cleanup across lock and two exit requests. New work stayed blocked. | Repeat with a live Docker load and native window events on each desktop. |
+| Cloud conflicts | Independent rclone clients via private WebDAV preserved both numbered conflicts and a foreign destination. Sync recovered after the foreign file moved aside. | Provider-specific behavior outside the tested rclone configuration. |
+| SQLite migration | A disposable QEMU guest rebooted after abrupt cuts before rename, after rename and after directory sync. All recovered committed WAL data, passed integrity checks and preserved the source DB and WAL. | Evidence covers ext4 on a RAM-backed virtual disk only. |
+| Signed upgrade | No release attempted. | Before release, exercise signed installers, Gatekeeper, Windows replacement and cancellation with outstanding work on disposable machines. |
 
-Keep Git stash deletion disabled. Apply by object ID remains available. No release or Phase 3 work is implied by a successful test run.
+Keep Git stash deletion disabled. Apply by object ID remains available. Run the new changes through three-platform CI before treating cross-platform checks as complete.
 
 ## Phase 3 — Performance and connection lifecycle
 
@@ -59,6 +60,31 @@ Measure a baseline on the same machine before optimizing. Record idle CPU, memor
 - Reconcile closed tabs with late SSH attachments and recover missing terminal exit events without replaying input. Isolate refresh failures by subsystem.
 - Reduce unchanged backup reads. Expire local Docker statistics and batch updates. Bound terminal input and search output without losing cancellation.
 - Report unknown command results accurately. Revalidate local image replacements before loading. Preserve unterminated log lines and discard stale search or workspace replies.
+
+### First Linux baseline
+
+The local debug build used four Tokio workers, one loopback OpenSSH server and one or four independent SSH profiles. Each profile held one terminal. Each sample ran for five seconds after one second of settling. Polling requested one metrics sample per second per profile. These runs measure the Rust test process. Actual foreground and background WebView behavior still needs measurement.
+
+| Profiles | Polling | CPU, one core | RSS KiB | Events | JSON bytes | Largest queue sample |
+|---:|:---|---:|---:|---:|---:|---:|
+| 1 | Off | 0.0% | 55,648 | 0 | 0 | 0 |
+| 1 | On | 0.2% | 56,644 | 5 | 1,595 | 1 |
+| 4 | Off | 0.4% | 57,152 | 0 | 0 | 0 |
+| 4 | On | 0.4% | 57,376 | 20 | 6,424 | 3 |
+
+- CPU resolution was about 0.2 percentage points. Queue samples include the event being consumed. No receiver lag occurred. JSON totals exclude Tauri framing. Linux `rchar` increased by 104 bytes per interval, consistent with reading the measurement counters themselves. Measure backup file reads separately. This counter cannot establish network traffic.
+- With four sessions retained and polling stopped, 30 extra terminal opens and closes took RSS from 57,380 to 57,492 KiB after a one-second settling period. Repeat longer runs before drawing conclusions about memory growth.
+- Three empty-profile launches took 590.3, 441.5 and 412.4 ms from process start to a visible, enabled and focused master-password field plus two animation frames. The debug Tauri binary ran in private Xvfb with software rendering and Vite production assets served on loopback. A temporary page probe signalled the local server at that point. This excludes vault unlock and workspace restore.
+- Next, measure unchanged backup reads and compare actual hidden and visible windows. Repeat the same workloads before and after any optimization.
+
+For the core benchmark, build the Linux test binary with `cargo test --locked -p rookery-tauri --lib --no-run`. Use an isolated loopback OpenSSH server with a disposable password account named `fixture`. Put the port, password and pinned Ed25519 SHA256 fingerprint on separate lines in a private mode-0600 file. Run each check in a fresh profile.
+
+```sh
+python3 scripts/test_linux_desktop.py /usr/bin/env ROOKERY_LOOPBACK="$config" \
+  "$test_binary" --ignored --exact desktop_checks::performance::baseline --nocapture
+```
+
+For `desktop_checks::close_while_publishing`, use the same command with that test name. On the disposable server only, wrap `ln` so it runs the real command and delays its successful reply by three seconds for paths containing `rookery-close-`. Discard the fixture after the test.
 
 ## Phase 4 — Maintainability and delivery
 

@@ -2,18 +2,30 @@ import { useLayoutEffect } from "react";
 import { useKeys } from "../stores/keys";
 import { useVault } from "../stores/vault";
 
-/** Check the wall-clock deadline before handling input. Timers can pause during sleep. */
+/** Check both clocks before handling input. Timers can pause during sleep. */
 export function useAutoLock() {
   useLayoutEffect(() => {
-    let last = Date.now();
+    let lastWallTime = Date.now();
+    let lastMonotonicTime = performance.now();
+
+    function recordActivity() {
+      lastWallTime = Date.now();
+      lastMonotonicTime = performance.now();
+    }
+
     const unsubscribe = useVault.subscribe((current, previous) => {
-      if (current.status?.unlocked && !previous.status?.unlocked) last = Date.now();
+      if (current.status?.unlocked && !previous.status?.unlocked) recordActivity();
     });
 
     function checkDeadline() {
       const vault = useVault.getState();
       const minutes = useKeys.getState().app.autoLockMin;
-      if (minutes > 0 && vault.status?.unlocked && Date.now() - last >= minutes * 60_000) {
+      const timeout = minutes * 60_000;
+      if (
+        minutes > 0 && vault.status?.unlocked
+        // Wall time includes sleep. The monotonic clock keeps ticking through wall-clock corrections.
+        && (Date.now() - lastWallTime >= timeout || performance.now() - lastMonotonicTime >= timeout)
+      ) {
         void vault.lock();
         return true;
       }
@@ -28,7 +40,7 @@ export function useAutoLock() {
         event.stopImmediatePropagation();
         return;
       }
-      last = Date.now();
+      recordActivity();
     }
 
     const timer = setInterval(checkDeadline, 15_000);

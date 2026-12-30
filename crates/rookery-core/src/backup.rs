@@ -512,6 +512,21 @@ fn publish_sync_backup(stage: &Path, path: &Path, device_id: &str) -> Result<()>
     )))
 }
 
+fn is_sync_backup_name(name: &str) -> bool {
+    if !name.starts_with("rookery-") {
+        return false;
+    }
+    let Some((stem, suffix)) = name.rsplit_once('.') else { return false };
+    if suffix == EXTENSION {
+        return true;
+    }
+    // rclone bisync appends its default numbered conflict suffix after the extension.
+    stem.rsplit_once('.').is_some_and(|(_, ext)| ext == EXTENSION)
+        && suffix.strip_prefix("conflict").is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit())
+        })
+}
+
 fn slug(s: &str) -> String {
     let out: String = s.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
     let out = out.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
@@ -807,8 +822,8 @@ impl Backup {
         let mut seen_paths = HashSet::new();
         for entry in std::fs::read_dir(folder)? {
             let path = entry?.path();
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
-            if !(name.starts_with("rookery-") && name.ends_with(&format!(".{EXTENSION}"))) || path == own_path {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if !is_sync_backup_name(name) || path == own_path {
                 continue;
             }
             let Ok(bytes) = read_limited(&path) else { continue };
@@ -1477,6 +1492,158 @@ mod tests {
         assert_eq!(std::fs::read(&pc_conflict).unwrap(), initial);
         assert_eq!(std::fs::read(&peer_file).unwrap(), replacement);
         assert_eq!(std::fs::read(&laptop_on_pc).unwrap(), laptop_publication);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires a disposable loopback rclone fixture"]
+    async fn sync_recovers_rclone_conflict_copies_and_retries_a_foreign_destination() {
+        use std::process::{Child, Command, Stdio};
+        use std::time::UNIX_EPOCH;
+
+        struct Server(Child);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let rclone = PathBuf::from(std::env::var_os("ROOKERY_TEST_RCLONE").expect("set ROOKERY_TEST_RCLONE"));
+        assert!(rclone.is_absolute());
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = tmp.path().join("cloud.sock");
+        let command = |name: &str| {
+            let mut cmd = Command::new(&rclone);
+            cmd.env_clear()
+                .env("TMPDIR", tmp.path())
+                .arg("--cache-dir").arg(tmp.path().join(name));
+            cmd
+        };
+        let storage = tmp.path().join("storage");
+        std::fs::create_dir(&storage).unwrap();
+        let mut server = Server(command("server-cache").args([
+            "--config", "/dev/null", "serve", "webdav",
+        ]).arg(&storage).args([
+            "--addr", &format!("unix://{}", socket.display()), "--dir-cache-time", "0", "--poll-interval", "0",
+        ]).stdout(Stdio::null()).spawn().unwrap());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !socket.exists() {
+            assert!(server.0.try_wait().unwrap().is_none(), "WebDAV fixture exited");
+            assert!(std::time::Instant::now() < deadline, "WebDAV fixture did not start");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let config = tmp.path().join("rclone.conf");
+        std::fs::write(&config, format!(
+            "[fixture]\ntype = webdav\nurl = http://localhost/\nunix_socket = {}\nvendor = rclone\n",
+            socket.display(),
+        )).unwrap();
+        let device = |name: &str| {
+            let folder = tmp.path().join(format!("{name}-sync"));
+            std::fs::create_dir(&folder).unwrap();
+            let core = crate::Core::init(tmp.path().join(name)).unwrap();
+            core.vault.lock().create("test master password").unwrap();
+            core.backup.set_password("test sync password").unwrap();
+            core.backup.set_config(Some(folder.to_string_lossy().into()), false, name.into()).unwrap();
+            (core, folder)
+        };
+        let bisync = |folder: &Path, name: &str, first: bool| {
+            let mut client = command(&format!("{name}-cache"));
+            client.arg("--config").arg(&config).arg("bisync").arg(folder)
+                .args(["fixture:", "--workdir"]).arg(tmp.path().join(format!("{name}-state")))
+                .args(["--compare", "size,modtime", "--contimeout", "2s", "--timeout", "3s", "--retries", "1", "--low-level-retries", "1"]);
+            if first {
+                client.arg("--resync");
+            }
+            let result = client.output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        };
+        let set_modified = |path: &Path, seconds: u64| {
+            File::options().write(true).open(path).unwrap().set_times(
+                std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + seconds)),
+            ).unwrap();
+        };
+        let (left, left_folder) = device("Left");
+        let (right, right_folder) = device("Right");
+        let theme = "sync.test.theme";
+        let set_theme = |value: &str, updated_at| {
+            left.db.put_setting(&SettingRecord { key: theme.into(), value: value.into(), updated_at }).unwrap();
+        };
+
+        set_theme("blue", 10);
+        left.backup.sync_now(false).await.unwrap();
+        let canonical = std::fs::read_dir(&left_folder).unwrap().next().unwrap().unwrap().path();
+        let peer = right_folder.join(canonical.file_name().unwrap());
+        set_modified(&canonical, 0);
+        // A stable entry keeps rclone's all-files-changed safety check active.
+        std::fs::write(left_folder.join("fixture-marker"), b"disposable").unwrap();
+        bisync(&left_folder, "left", true);
+        bisync(&right_folder, "right", true);
+
+        right.backup.sync_now(false).await.unwrap();
+        assert_eq!(right.db.get_setting::<String>(theme).unwrap().as_deref(), Some("blue"));
+        let foreign = tmp.path().join("foreign.rookerybackup");
+        right.backup.export_file(&foreign, None).unwrap();
+        let foreign_bytes = std::fs::read(&foreign).unwrap();
+
+        // Right is offline when left publishes. Right receives a foreign copy
+        // under the same name and both clients later deliver their changes.
+        set_theme("pink", 20);
+        left.backup.sync_now(false).await.unwrap();
+        set_modified(&canonical, 5);
+        let newest = std::fs::read(&canonical).unwrap();
+        std::fs::copy(&foreign, &peer).unwrap();
+        set_modified(&peer, 10);
+        bisync(&left_folder, "left", false);
+        bisync(&right_folder, "right", false);
+        assert!(!peer.exists(), "rclone should preserve both conflicts under new names");
+        let conflict = |suffix| peer.with_extension(format!("{EXTENSION}.{suffix}"));
+        assert_eq!(std::fs::read(conflict("conflict1")).unwrap(), foreign_bytes);
+        assert_eq!(std::fs::read(conflict("conflict2")).unwrap(), newest);
+
+        right.backup.sync_now(false).await.unwrap();
+        assert_eq!(right.db.get_setting::<String>(theme).unwrap().as_deref(), Some("pink"));
+        assert_eq!(std::fs::read(conflict("conflict2")).unwrap(), newest);
+
+        // Recreate the original name with the foreign file and deliver it.
+        std::fs::copy(&foreign, &peer).unwrap();
+        set_modified(&peer, 15);
+        bisync(&right_folder, "right", false);
+        bisync(&left_folder, "left", false);
+        assert_eq!(std::fs::read(&canonical).unwrap(), foreign_bytes);
+        let error = left.backup.sync_now(true).await.unwrap_err();
+        assert!(error.to_string().contains("nothing was replaced"), "{error}");
+        assert_eq!(std::fs::read(&canonical).unwrap(), foreign_bytes);
+
+        let preserved = left_folder.join(format!("rookery-preserved.{EXTENSION}"));
+        std::fs::rename(&canonical, &preserved).unwrap();
+        left.backup.sync_now(true).await.unwrap();
+        assert_ne!(std::fs::read(&canonical).unwrap(), foreign_bytes);
+        assert_eq!(std::fs::read(&preserved).unwrap(), foreign_bytes);
+        bisync(&left_folder, "left", false);
+        bisync(&right_folder, "right", false);
+        assert_eq!(std::fs::read(&peer).unwrap(), std::fs::read(&canonical).unwrap());
+        assert_eq!(std::fs::read(right_folder.join(preserved.file_name().unwrap())).unwrap(), foreign_bytes);
+    }
+
+    #[test]
+    fn sync_backup_names_accept_numbered_rclone_conflict_copies() {
+        for valid in [
+            "rookery-device.rookerybackup",
+            "rookery-device (conflicted copy).rookerybackup",
+            "rookery-device.rookerybackup.conflict12",
+        ] {
+            assert!(is_sync_backup_name(valid), "{valid}");
+        }
+        for unrelated in [
+            "other-device.rookerybackup.conflict1",
+            "rookery-device.rookerybackup.conflict",
+            "rookery-device.rookerybackup.conflict-notes",
+            "rookery-device.rookerybackup.tmp",
+        ] {
+            assert!(!is_sync_backup_name(unrelated), "{unrelated}");
+        }
     }
 
     #[test]
