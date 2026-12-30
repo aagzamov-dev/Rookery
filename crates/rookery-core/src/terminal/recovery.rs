@@ -5,7 +5,15 @@ use russh::{server, Channel, ChannelId};
 use std::time::Duration;
 use tokio::net::TcpListener;
 
+#[derive(Default)]
+struct OpenGate {
+    delay: std::sync::atomic::AtomicBool,
+    requested: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
 struct Prompt {
+    gate: Arc<OpenGate>,
     input: mpsc::UnboundedSender<Vec<u8>>,
     sizes: mpsc::UnboundedSender<(u32, u32)>,
     closed: mpsc::UnboundedSender<()>,
@@ -30,12 +38,30 @@ impl server::Handler for Prompt {
         reply: server::ChannelOpenHandle,
         _: &mut server::Session,
     ) -> std::result::Result<(), Self::Error> {
+        if self.gate.delay.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.gate.requested.notify_one();
+            self.gate.release.notified().await;
+        }
         if self.stall {
             // Without a reader, russh never replenishes this channel's input window.
             self.unread_channel = Some(channel);
         }
         reply.accept().await;
         Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        id: ChannelId,
+        command: &[u8],
+        session: &mut server::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        let _ = self.input.send(command.to_vec());
+        session.channel_success(id)?;
+        session.data(id, b"/tmp/example\0".to_vec())?;
+        session.exit_status_request(id, 0)?;
+        session.eof(id)?;
+        session.close(id)
     }
 
     async fn shell_request(
@@ -81,6 +107,7 @@ impl server::Handler for Prompt {
 }
 
 struct Fixture {
+    gate: Arc<OpenGate>,
     core: crate::Core,
     req: TermOpen,
     sockets: mpsc::UnboundedReceiver<std::net::TcpStream>,
@@ -249,6 +276,8 @@ async fn fixture(stall: bool) -> Fixture {
     let (input_tx, input) = mpsc::unbounded_channel();
     let (sizes_tx, sizes) = mpsc::unbounded_channel();
     let (close_tx, closed) = mpsc::unbounded_channel();
+    let gate = Arc::new(OpenGate::default());
+    let server_gate = gate.clone();
     let task = tokio::spawn(async move {
         loop {
             let (socket, _) = listener.accept().await.unwrap();
@@ -258,6 +287,7 @@ async fn fixture(stall: bool) -> Fixture {
             let config = config.clone();
             let tx = tx.clone();
             let prompt = Prompt {
+                gate: server_gate.clone(),
                 input: input_tx.clone(),
                 sizes: sizes_tx.clone(),
                 closed: close_tx.clone(),
@@ -324,5 +354,102 @@ async fn fixture(stall: bool) -> Fixture {
         log: false,
         tmux_id: None,
     };
-    Fixture { core, req, sockets, input, sizes, closed, task, _tmp: tmp }
+    Fixture { gate, core, req, sockets, input, sizes, closed, task, _tmp: tmp }
+}
+
+#[tokio::test]
+#[ignore = "requires loopback sockets"]
+async fn cancel_search_during_ssh_setup_releases_only_its_lease() {
+    use crate::search::SearchRequest;
+
+    let fixture = fixture(false).await;
+    let core = &fixture.core;
+    let tab = core.connections.acquire(&fixture.req.host_id).await.unwrap();
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut host = crate::db::tests::host("silent", None);
+    host.address = "127.0.0.1".into();
+    host.port = silent.local_addr().unwrap().port();
+    host.identity_id = core.db.get_host(&fixture.req.host_id).unwrap().identity_id;
+    let host = core.db.save_host(host).unwrap();
+    let request = search_request(&host.id);
+    let other = SearchRequest { slot: "quick".into(), ..request.clone() };
+    let search = core.search.clone();
+    let task = tokio::spawn(async move { search.run(&request).await });
+    let (_socket, _) = tokio::time::timeout(Duration::from_secs(5), silent.accept())
+        .await.unwrap().unwrap();
+    // A second search queues behind the pending handshake on the same host.
+    // Cancelling the waiter must not reset the first search or its state.
+    let waiter = core.search.run(&other);
+    tokio::pin!(waiter);
+    tokio::select! {
+        biased;
+        _ = &mut waiter => panic!("expected search to wait for the existing handshake"),
+        _ = tokio::task::yield_now() => {}
+    }
+    assert_eq!(core.connections.info(&host.id).leases, 2);
+    core.search.cancel(&host.id, "quick");
+    let result = tokio::time::timeout(Duration::from_millis(500), waiter).await.unwrap();
+    assert!(matches!(result, Err(Error::Other(s)) if s.contains("cancelled")));
+    assert_eq!(core.connections.info(&host.id).leases, 1);
+    assert_eq!(core.connections.info(&host.id).state, SessionState::Connecting);
+
+    let start = std::time::Instant::now();
+    core.search.cancel(&host.id, "search");
+    let result = tokio::time::timeout(Duration::from_millis(500), task)
+        .await.expect("cancellation waited for the SSH greeting").unwrap();
+    eprintln!("cancel during SSH greeting: {:?}", start.elapsed());
+    assert!(matches!(result, Err(Error::Other(s)) if s.contains("cancelled")));
+    let info = core.connections.info(&host.id);
+    assert_eq!(info.leases, 0);
+    assert_eq!(info.state, SessionState::Idle);
+    assert!(tab.handle().await.is_ok());
+}
+
+fn search_request(host_id: &str) -> crate::search::SearchRequest {
+    use crate::search::{SearchMode, SearchRequest};
+    SearchRequest {
+        host_id: host_id.to_owned(),
+        slot: "search".into(),
+        folder: "/tmp".into(),
+        query: "example".into(),
+        mode: SearchMode::Names,
+        regex: false,
+        case_sensitive: false,
+        whole_word: false,
+        include: vec![],
+        exclude: vec![],
+        exclude_dirs: vec![],
+        hidden: false,
+        follow_links: false,
+        folders: false,
+        max_depth: None,
+        max_results: 10,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires loopback sockets"]
+async fn cancelled_search_closes_late_channel_without_running_the_command() {
+    let mut fixture = fixture(false).await;
+    let host = &fixture.req.host_id;
+    let tab = fixture.core.connections.acquire(host).await.unwrap();
+    let handle = tab.handle().await.unwrap();
+    fixture.gate.delay.store(true, std::sync::atomic::Ordering::SeqCst);
+    let request = search_request(host);
+    let search = fixture.core.search.clone();
+    let task = tokio::spawn(async move { search.run(&request).await });
+    tokio::time::timeout(Duration::from_secs(3), fixture.gate.requested.notified()).await.unwrap();
+    fixture.core.search.cancel(host, "search");
+    let result = tokio::time::timeout(Duration::from_millis(500), task).await.unwrap().unwrap();
+    assert!(matches!(result, Err(Error::Other(s)) if s.contains("cancelled")));
+    fixture.gate.release.notify_one();
+    let closed = tokio::time::timeout(Duration::from_secs(2), fixture.closed.recv()).await;
+    assert!(matches!(closed, Ok(Some(()))), "the late channel was not closed");
+    assert!(fixture.input.try_recv().is_err(), "a cancelled command ran");
+    let next = tokio::time::timeout(Duration::from_secs(3), fixture.core.search.run(&search_request(host)))
+        .await.unwrap().unwrap();
+    assert_eq!(next.hits.len(), 1);
+    assert_eq!(next.hits[0].path, "/tmp/example");
+    assert!(Arc::ptr_eq(&handle, &tab.handle().await.unwrap()));
+    assert_eq!(fixture.core.connections.info(host).leases, 1);
 }

@@ -65,7 +65,7 @@ Keep Git stash deletion disabled. Apply by object ID remains available. [CI for 
 | P2 | Refresh Dashboard ages only when visible with time-sensitive data. Keep sync and database jobs running. | Switching tabs and returning updates the displayed age without duplicate clocks. |
 | P3 | Index Docker samples by ID and reuse filtered groups across statistics updates. | Lookup uses the longest matching ID prefix. Recreating a container with the same name and a different ID no longer inherits the old sample. |
 | P4 | Batch local and remote Docker statistics on two-second ticks. Expire a sample on the first tick at or after six seconds. | Tests cover partial batches, empty snapshots, inventory failures and stream retries. |
-| P5 | Compare active and hidden display work. | Paired CPU and render counts below. Native desktop CPU remains a separate measurement. |
+| P5 | Compare active and hidden display work. | See the simulated React comparison and the native Linux WebView measurements below. |
 | P6 | Limit SSH input to 1 MiB and 128 outstanding writes in the core, including work in progress. Serialize desktop writes with a separate 1 MiB bound. | Overflow keeps the shell alive. Enter cannot submit a truncated line. Wait for the queue to drain before using Ctrl+C to resume. The remote program can interpret Ctrl+C as an interrupt. |
 | P7 | Share a single 30-second grace timer per host. Recheck lease ownership with the transport locked. | Rapid releases, synchronous detach and acquisition racing with idle cleanup. |
 | P8 | Cancel late tab attachments and retries. Release late leases by their own ID. | Close during connect, reopen, retry during detach and stale session snapshot tests. |
@@ -111,12 +111,14 @@ These Linux measurements compare with `36fab03` on RAM-backed fixtures. Timings 
 - **P12** Three isolated debug runs per version measured median extra RSS and elapsed time with a cached sparse peer. Both read 67,108,970 bytes. Streaming the full digest detects replacements with unchanged size and timestamp. A same-size changed file needs a second pass on the same handle. Failed imports remain retryable. The disposable rclone conflict and recovery test passed.
 - **P13** Twenty interleaved optimized runs used the extracted local listing code. Temporary lowercase keys reduced sort allocations from 1,206,541 to 40,001. Directory priority, stable Unicode ties and the 20,000-entry limit are preserved.
 - **P14** Median of 64 interleaved command sequence measurements. Each refresh checks current merge and rebase state. If a path contains a newline, individual queries follow the combined query. The timings exclude Rust parsing and IPC.
-- **P15** Nine debug samples measured the parser in isolation. It scans new input once and buffers at most 64 KiB of record data. Oversized names stop the search with a truncation flag. Long content lines keep a preview and skip the remainder. Reaching 16 MiB stops collection immediately. Local cancellation and the fallback deadline also cover waiting for process exit after stdout closes. On Unix, stopping early terminates the dedicated search process group, including quiet workers. Windows retains direct child cleanup. Remote cancellation during SSH connection setup still waits for setup.
+- **P15** Nine debug samples measured the parser in isolation. It scans new input once and buffers at most 64 KiB of record data. Oversized names stop the search with a truncation flag. Long content lines keep a preview and skip the remainder. Reaching 16 MiB stops collection immediately. Local cancellation and the fallback deadline also cover waiting for process exit after stdout closes. On Unix, stopping early terminates the dedicated search process group, including quiet workers. Windows retains direct child cleanup. The follow-up below also covers cancellation during SSH setup.
 - **P16** Measurement only. Freshness checks still read the vault and block stale writes and pending credential recovery. Median guard time for 10, 100 and 1,000 synthetic identities was 0.041, 0.336 and 3.704 ms respectively. The corresponding p95 was 0.044, 0.351 and 3.960 ms. Median password lookups alone took about 0.029 ms. With the guard they took 0.071, 0.366 and 3.915 ms. These debug runs used 10 warmups and 100 samples per size, excluding contention, database access, unlock, keychain and network time. There is no production vault change.
 
 Run the ignored core tests `unchanged_peer_scan_uses_bounded_memory` (Linux), `measure_search_collector` and `benchmark_ssh_vault_freshness` separately with `--ignored --nocapture --test-threads=1`. Keep the memory sampler isolated from other tests.
 
-### P17–P21 local results
+### P17–P21 on main
+
+[CI for c63e7e2](https://github.com/aagzamov-dev/Rookery/actions/runs/52762239999) passed Linux, Windows, macOS and SQL integration, including native credential storage, Linux shutdown, GLib dependency checks, SSH forwarding and staged uploads. These jobs predate the follow-up tests and search cancellation fix below.
 
 These checks compare local changes with `f177119`. They use simulated desktop IPC, isolated subprocesses and a loopback SSH server. Counts measure requests and correctness. Only the line splitter benchmark measures elapsed time.
 
@@ -137,14 +139,53 @@ These checks compare local changes with `f177119`. They use simulated desktop IP
 
 The Linux verification covered 509 passing core tests across the main run and targeted reruns. Two restart fixtures could not launch their child process when a concurrent build replaced the executable. Both passed once the build finished. Nine ignored cases and seven environment-specific filters were outside that run. Four Tauri tests and 425 desktop tests passed. Review found two completion races. Both new tests failed before correction and passed afterward in a focused 27-test run. TypeScript and generated binding comparisons passed.
 
-### Remaining Phase 3 verification
+### Phase 3 live verification
 
-- Run cross-platform CI on P17–P21. Check local Docker imports and statistics against a live daemon in a disposable environment.
-- Compare visible and background windows on supported desktops. Verify Windows search process cleanup and cancellation during SSH setup separately.
+The follow-up Linux core run passed 510 tests with 11 ignored and seven external or environment-specific cases filtered out. After review, all five loopback SSH recovery checks and the live Docker test passed separately. Another focused run passed 34 tests with one ignored. Generated IPC bindings matched the repository.
+
+#### Native Dashboard on Linux
+
+A debug Tauri build of `c63e7e2` loaded production Vite assets in WebKitGTK 2.54.5 under Xvfb with software rendering. The baseline used the same application with only the Dashboard component restored to its version before `61d698e`. Each launch used a private profile, 40 synthetic hosts with saved snapshots and no live SSH polling.
+
+The probe recorded the 30-second Dashboard timer, document visibility and focus. Each window stayed visible for 38 seconds and hidden for 38 seconds after two seconds of settling per state. The harness then restored it. The first pair ran current then baseline, the second in reverse. CPU seconds include the native app and WebKit web and network processes. Peak RSS sums their once-per-second resident sizes and can count shared pages more than once.
+
+| Window state and version | Dashboard ticks per run | CPU seconds, runs 1 and 2 | Peak summed RSS KiB, runs 1 and 2 |
+|---|---:|---:|---:|
+| Focused, baseline | 1 | 3.04, 2.97 | 726,192 and 719,436 |
+| Focused, current | 1 | 3.04, 3.03 | 730,308 and 727,916 |
+| Hidden, baseline | 1 | 0.07, 0.07 | 716,344 and 711,660 |
+| Hidden, current | 0 | 0.04, 0.05 | 720,040 and 717,328 |
+
+Both current runs cancelled the timer when hidden and scheduled exactly one new timer when restored. Hidden CPU fell by only two or three 10 ms accounting ticks. The runs establish timer behavior, with no clear improvement in foreground CPU or memory. Hardware rendering, Windows WebView2 and macOS WKWebView performance remain unmeasured.
+
+#### Docker imports and statistics on Linux
+
+Two measured runs used a separate rootless Docker 29.10.1 engine with a private Unix socket, VFS storage on tmpfs and a synthetic 922,112-byte archive. No external image was pulled. Each run retained a second tag on the original layer. These are warm-layer timings, not estimates for large or uncached images.
+
+| Operation | Run 1 | Run 2 |
+|---|---:|---:|
+| Inspect archive, three observations per run | 9.25–9.81 ms | 9.79–10.40 ms |
+| Check destination, three observations per run | 75.39–100.92 ms | 63.62–69.32 ms |
+| Load an absent tag | 52.56 ms | 52.61 ms |
+| Refuse a replacement after the tag changed | 44.85 ms | 23.44 ms |
+| Load the replacement after new approval | 76.95 ms | 49.43 ms |
+| First statistics event | 2.001 s | 2.002 s |
+
+The stale approval preserved the replacement image ID. Fresh approval restored the selected archive's ID. A network-disabled sleeper produced a 12-character stats ID matching the 64-character inventory ID and 380 KiB of memory usage. This exercises real Rust subscriptions. The separate desktop store tests cover matching. The fixture used a private client profile with its own Docker socket link. It does not test automatic discovery of an arbitrary rootless Docker context. These runs did not measure the pre-P20 code. A third check passed after the fixture switched to a sleeper that exits after 60 seconds even when running as PID 1.
+
+To repeat, build the core test binary first. Use a dedicated Linux daemon in a private directory under `/tmp` with `docker.sock` and `data` directly below it. Set `ROOKERY_TEST_DOCKER_DIR` to that directory, `HOME` to its `client` subdirectory and `DOCKER_CONFIG` to `$HOME/.docker`. Link `$HOME/.docker/run/docker.sock` to the private socket. Run the binary with `--ignored --exact imageimport::tests::live::local_docker_import_and_stats --nocapture`. The test requires a static C toolchain and tar. It checks the socket and daemon data root, leaves its synthetic images in that isolated store and removes its container. Stop only the disposable daemon afterward.
+
+#### Search cancellation
+
+A loopback server accepted TCP and withheld the SSH greeting. Before the fix, cancellation exceeded the 500 ms test limit. Afterward it returned in 0.042 ms in one run. Cancelling a waiting search leaves the first lease connecting. Cancelling the last one returns the host to idle. A separate connected tab remained usable. The Linux loopback filter includes both new search regressions alongside three terminal recovery cases.
+
+On a shared connection, a delayed channel confirmation previously left a channel open beyond the two-second test limit. The client now keeps an owner for the pending request. If confirmation arrives after cancellation, the owner closes the channel without sending the command. The test then completes another search on the same connection. Only one search can open a channel at a time per host. A server that never replies can delay later searches until the transport closes. Already running searches can continue streaming.
+
+A portable test holds a child process's input open and checks for output EOF on cancellation. Linux passed this check and the Unix descendant test. Windows still relies on direct child cleanup. Run the portable check on a Windows runner before claiming Windows coverage of this change.
 
 ### First Linux baseline
 
-The local debug build used four Tokio workers, one loopback OpenSSH server and one or four independent SSH profiles. Each profile held one terminal. Each sample ran for five seconds after one second of settling. Polling requested one metrics sample per second per profile. These runs measure the Rust test process. Actual foreground and background WebView behavior still needs measurement.
+The local debug build used four Tokio workers, one loopback OpenSSH server and one or four independent SSH profiles. Each profile held one terminal. Each sample ran for five seconds after one second of settling. Polling requested one metrics sample per second per profile. These runs measure the Rust test process separately from WebView rendering.
 
 | Profiles | Polling | CPU, one core | RSS KiB | Events | JSON bytes | Largest queue sample |
 |---:|:---|---:|---:|---:|---:|---:|
@@ -156,7 +197,7 @@ The local debug build used four Tokio workers, one loopback OpenSSH server and o
 - CPU resolution was about 0.2 percentage points. Queue samples include the event being consumed. No receiver lag occurred. JSON totals exclude Tauri framing. Linux `rchar` increased by 104 bytes per interval, consistent with reading the measurement counters themselves. Measure backup file reads separately. This counter cannot establish network traffic.
 - With four sessions retained and polling stopped, 30 extra terminal opens and closes took RSS from 57,380 to 57,492 KiB after a one-second settling period. Repeat longer runs before drawing conclusions about memory growth.
 - Three empty-profile launches took 590.3, 441.5 and 412.4 ms from process start to a visible, enabled and focused master-password field plus two animation frames. The debug Tauri binary ran in private Xvfb with software rendering and Vite production assets served on loopback. A temporary page probe signalled the local server at that point. This excludes vault unlock and workspace restore.
-- Next, measure unchanged backup reads and compare actual hidden and visible windows. Repeat the same workloads before and after any optimization.
+- The follow-up measurements above cover unchanged backup reads, memory and actual window visibility.
 
 For the core benchmark, build the Linux test binary with `cargo test --locked -p rookery-tauri --lib --no-run`. Use an isolated loopback OpenSSH server with a disposable password account named `fixture`. Put the port, password and pinned Ed25519 SHA256 fingerprint on separate lines in a private mode-0600 file. Run each check in a fresh profile.
 

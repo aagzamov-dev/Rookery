@@ -229,6 +229,7 @@ struct Entry {
     events: broadcast::Sender<CoreEvent>,
     handle: tokio::sync::Mutex<Option<ConnectedSsh>>,
     leases: AtomicU32,
+    search_open: Arc<tokio::sync::Mutex<()>>,
     grace: Mutex<Option<GraceTimer>>,
     info: Mutex<SessionInfo>,
     watcher: Mutex<Option<JoinHandle<()>>>,
@@ -464,6 +465,37 @@ impl Lease {
             .ok_or_else(|| Error::Ssh("not connected".into()))
     }
 
+    /// russh queues a channel open before awaiting its confirmation. Keep an
+    /// owner until the server replies, even if the caller cancels in the meantime.
+    pub(crate) async fn search_stream(&self, cmd: String) -> Result<StreamReceiver> {
+        // Bound abandoned opening requests to one per host. Running searches
+        // release the permit immediately after setup and can stream concurrently.
+        let opening = self.entry.search_open.clone().lock_owned().await;
+        let handle = self.handle().await?;
+        let (mut reply, result) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _opening = opening;
+            if reply.is_closed() {
+                return;
+            }
+            let ch = match handle.channel_open_session().await {
+                Ok(ch) => ch,
+                Err(e) => {
+                    let _ = reply.send(Err(Error::from(e)));
+                    return;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = reply.closed() => { let _ = ch.close().await; }
+                started = request_command(&ch, &cmd, true) => {
+                    let _ = reply.send(started.map(|()| stream_output(ch, None)));
+                }
+            }
+        });
+        result.await.map_err(|_| Error::Ssh("Search setup stopped.".into()))?
+    }
+
     pub(crate) async fn connected(&self) -> Result<ConnectedSsh> {
         self.entry
             .handle
@@ -480,6 +512,16 @@ impl Drop for Lease {
         let prev = self.entry.leases.fetch_sub(1, Ordering::SeqCst);
         if prev != 1 {
             return;
+        }
+        // Cancelling acquire() drops its lease without a connection result.
+        // Keep Connecting if a different caller is still waiting for this host.
+        {
+            let mut info = self.entry.info.lock();
+            if info.state == SessionState::Connecting && self.entry.leases.load(Ordering::SeqCst) == 0 {
+                info.state = SessionState::Idle;
+                info.leases = 0;
+                let _ = self.entry.events.send(CoreEvent::Session { info: info.clone() });
+            }
         }
         self.entry.schedule_close(&self.runtime);
     }
@@ -515,6 +557,7 @@ impl ConnectionManager {
                     events: self.events.clone(),
                     handle: tokio::sync::Mutex::new(None),
                     leases: AtomicU32::new(0),
+                    search_open: Default::default(),
                     grace: Mutex::new(None),
                     info: Mutex::new(SessionInfo {
                         host_id: host_id.to_string(),
@@ -654,13 +697,9 @@ pub async fn exec_stream(handle: &SshHandle, cmd: &str, pty: bool) -> Result<tok
 
 /// [`exec_stream`] with input: a password on stdin, or the reply to one prompt.
 pub async fn exec_stream_with(handle: &SshHandle, cmd: &str, pty: bool, input: Option<StreamInput>) -> Result<tokio::sync::mpsc::Receiver<StreamChunk>> {
-    let mut ch = handle.channel_open_session().await?;
-    if pty {
-        // Wide, colourless terminal so lines don't wrap and tools don't add colours.
-        ch.request_pty(false, "dumb", 1000, 50, 0, 0, &[]).await?;
-    }
-    ch.exec(true, cmd).await?;
-    let mut answer = match input {
+    let ch = handle.channel_open_session().await?;
+    request_command(&ch, cmd, pty).await?;
+    let answer = match input {
         Some(StreamInput::Stdin(bytes)) => {
             ch.data(&bytes[..]).await?;
             ch.eof().await?;
@@ -669,6 +708,21 @@ pub async fn exec_stream_with(handle: &SshHandle, cmd: &str, pty: bool, input: O
         Some(StreamInput::Prompt { prompt, reply }) => Some(PromptAnswer::new(prompt, reply)),
         None => None,
     };
+    Ok(stream_output(ch, answer))
+}
+
+type StreamReceiver = tokio::sync::mpsc::Receiver<StreamChunk>;
+
+async fn request_command(ch: &russh::Channel<client::Msg>, cmd: &str, pty: bool) -> Result<()> {
+    if pty {
+        // Wide, colourless terminal so lines don't wrap and tools don't add colours.
+        ch.request_pty(false, "dumb", 1000, 50, 0, 0, &[]).await?;
+    }
+    ch.exec(true, cmd).await?;
+    Ok(())
+}
+
+fn stream_output(mut ch: russh::Channel<client::Msg>, mut answer: Option<PromptAnswer>) -> StreamReceiver {
     let (tx, rx) = tokio::sync::mpsc::channel(256);
     tokio::spawn(async move {
         loop {
@@ -713,7 +767,7 @@ pub async fn exec_stream_with(handle: &SshHandle, cmd: &str, pty: bool, input: O
             }
         }
     });
-    Ok(rx)
+    rx
 }
 
 /// Output of [`exec_stream_binary`]: stdout and stderr kept apart.

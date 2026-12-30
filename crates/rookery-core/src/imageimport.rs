@@ -2007,6 +2007,8 @@ pub(crate) async fn exercise_interrupted_import(core: &crate::Core, host_id: &st
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    mod live;
     #[cfg(unix)]
     mod local;
     mod recovery;

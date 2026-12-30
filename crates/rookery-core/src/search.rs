@@ -16,7 +16,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
 use ts_rs::TS;
 
-use crate::ssh::{exec_stream, ConnectionManager, StreamChunk};
+use crate::ssh::{ConnectionManager, StreamChunk};
 use crate::terminal::shell_quote;
 use crate::{Error, Result};
 
@@ -369,9 +369,17 @@ impl Search {
         if r.host_id == crate::computer::ID {
             return run_local(&cmd, c, &stop).await;
         }
-        let lease = self.conns.acquire(&r.host_id).await?;
-        let h = lease.handle().await?;
-        let mut rx = exec_stream(&h, &cmd, true).await?;
+        // A superseded search must not wait for authentication and then start
+        // a command on the server. Keep its lease until the stream is dropped.
+        let (_lease, mut rx) = tokio::select! {
+            biased;
+            _ = stop.notified() => return Err(cancelled()),
+            setup = async {
+                let lease = self.conns.acquire(&r.host_id).await?;
+                let rx = lease.search_stream(cmd).await?;
+                Ok::<_, Error>((lease, rx))
+            } => setup?,
+        };
         let mut exit = None;
         let deadline = tokio::time::sleep(Duration::from_secs(TIME_LIMIT_S + 10));
         tokio::pin!(deadline);
@@ -443,6 +451,26 @@ async fn run_local(cmd: &str, mut c: Collector, stop: &Notify) -> Result<SearchR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dropping_local_search_terminates_the_direct_child() {
+        // Git is already a test prerequisite on every desktop. Keep its input
+        // open so only process termination can close the output without a hash.
+        let mut command = crate::computer::command("git");
+        command.args(["hash-object", "--stdin"]).stdin(std::process::Stdio::piped());
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut search = LocalSearch(command.spawn().unwrap());
+        let input = search.0.stdin.take().unwrap();
+        let mut output = search.0.stdout.take().unwrap();
+        assert!(search.0.try_wait().unwrap().is_none());
+        drop(search);
+        let mut data = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), output.read_to_end(&mut data))
+            .await.expect("search child still running").unwrap();
+        assert!(data.is_empty());
+        drop(input);
+    }
 
     #[cfg(unix)]
     #[tokio::test]
