@@ -14,8 +14,8 @@ jobs:
         os: [windows-latest, macos-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 20
           cache: npm
@@ -83,7 +83,7 @@ jobs:
       ROOKERY_TEST_PG_URL: postgres://rookery_test:rookery_test@127.0.0.1:5432/rookery_test
       ROOKERY_TEST_MYSQL_URL: mysql://root:rookery_test@127.0.0.1:3306/rookery_test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
