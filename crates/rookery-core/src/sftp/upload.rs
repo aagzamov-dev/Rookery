@@ -932,14 +932,10 @@ impl Sftp {
                     if staging.is_none() {
                         create_attempted = true;
                         progress(UploadProgress::CreatingStage);
-                        let file = match open_staging(&conn, remote).await {
+                        let file = match open_staging(&conn.s, remote).await {
                             Ok(file) => file,
                             Err(error) => {
-                                use russh_sftp::client::error::Error as SftpError;
-                                if matches!(&error, SftpError::Status(status) if matches!(status.status_code,
-                                    StatusCode::NoSuchFile | StatusCode::PermissionDenied | StatusCode::Failure
-                                    | StatusCode::BadMessage | StatusCode::OpUnsupported))
-                                {
+                                if staging_create_rejected(&error) {
                                     progress(UploadProgress::StageNotCreated);
                                 }
                                 return Err(sftp_err(error));

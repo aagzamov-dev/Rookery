@@ -1088,25 +1088,37 @@ fn expired_preview() -> Error {
     Error::Other("The import preview expired. Choose the archive again.".into())
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum ImportAdmission {
+    #[default]
+    Open,
+    Locking,
+    Exiting,
+}
+
+#[derive(Default)]
+struct ImportJobs {
+    admission: ImportAdmission,
+    /// Job id → (cancel flag, host). The slot stays occupied through staging cleanup.
+    running: HashMap<String, (Arc<AtomicBool>, String)>,
+}
+
 pub struct ImageImports {
     db: Arc<Db>,
     conns: Arc<ConnectionManager>,
     sudo: Arc<Sudo>,
     sftp: Arc<Sftp>,
     events: broadcast::Sender<CoreEvent>,
-    /// Running jobs: id → (cancel flag, host). The slot stays occupied through staging cleanup.
-    running: Mutex<HashMap<String, (Arc<AtomicBool>, String)>>,
+    jobs: Mutex<ImportJobs>,
     status: Mutex<Vec<ImageImportJob>>,
     previews: Mutex<HashMap<String, ImportPreviewReceipt>>,
-    /// Set while the app locks: no job starts.
-    stopping: AtomicBool,
 }
 
 impl ImageImports {
     pub fn new(db: Arc<Db>, conns: Arc<ConnectionManager>, sudo: Arc<Sudo>, sftp: Arc<Sftp>, events: broadcast::Sender<CoreEvent>) -> Self {
         Self {
             db, conns, sudo, sftp, events,
-            running: Default::default(), status: Default::default(), previews: Default::default(), stopping: AtomicBool::new(false),
+            jobs: Default::default(), status: Default::default(), previews: Default::default(),
         }
     }
 
@@ -1128,8 +1140,8 @@ impl ImageImports {
             })
         };
         let archive = Self::inspect_with(path, None).await?;
-        let _running = self.running.lock();
-        if self.stopping.load(Ordering::SeqCst) {
+        let jobs = self.jobs.lock();
+        if jobs.admission != ImportAdmission::Open {
             return Err(Error::VaultLocked);
         }
         let mut previews = self.previews.lock();
@@ -1294,11 +1306,13 @@ impl ImageImports {
         let id = new_id();
         let cancel = Arc::new(AtomicBool::new(false));
         let receipt = {
-            let mut running = self.running.lock();
-            if self.stopping.load(Ordering::SeqCst) {
-                return Err(Error::Other("Rookery is locking; no import can start now.".into()));
+            let mut jobs = self.jobs.lock();
+            match jobs.admission {
+                ImportAdmission::Open => {}
+                ImportAdmission::Locking => return Err(Error::Other("Rookery is locking; no import can start now.".into())),
+                ImportAdmission::Exiting => return Err(Error::Other("Rookery is closing; no import can start now.".into())),
             }
-            if running.values().any(|(_, host)| *host == req.host_id) {
+            if jobs.running.values().any(|(_, host)| *host == req.host_id) {
                 return Err(Error::Other("Another import to this server is still running. Wait for it to finish or cancel it.".into()));
             }
             let mut previews = self.previews.lock();
@@ -1315,7 +1329,7 @@ impl ImageImports {
                 return Err(Error::Other(CHANGED.into()));
             }
             let receipt = previews.remove(&req.preview_id).ok_or_else(expired_preview)?;
-            running.insert(id.clone(), (cancel.clone(), req.host_id.clone()));
+            jobs.running.insert(id.clone(), (cancel.clone(), req.host_id.clone()));
             receipt
         };
         let this = self.clone();
@@ -1383,41 +1397,54 @@ impl ImageImports {
             }
             job.phase = String::new();
             job.retry_attempt = None;
-            this.running.lock().remove(&job_id);
+            this.jobs.lock().running.remove(&job_id);
             this.emit(&job);
         });
         Ok(id)
     }
 
     pub fn cancel(&self, job_id: &str) {
-        if let Some((flag, _)) = self.running.lock().get(job_id) {
+        if let Some((flag, _)) = self.jobs.lock().running.get(job_id) {
             flag.store(true, Ordering::SeqCst);
         }
     }
 
     pub fn cancel_all(&self) {
-        for (flag, _) in self.running.lock().values() {
+        for (flag, _) in self.jobs.lock().running.values() {
             flag.store(true, Ordering::SeqCst);
         }
     }
 
-    /// Lock / quit: no new job starts and every running one is cancelled. [`Self::allow_new`] undoes it.
+    /// Stop admitting jobs during vault lock and cancel every running job.
     pub fn begin_shutdown(&self) {
-        // Under the same lock as `start`, so no job slips in between the flag and the cancel.
-        let running = self.running.lock();
-        self.stopping.store(true, Ordering::SeqCst);
+        self.stop_jobs(ImportAdmission::Locking);
+    }
+
+    /// Permanently close admission once native exit has been accepted.
+    pub fn begin_exit(&self) {
+        self.stop_jobs(ImportAdmission::Exiting);
+    }
+
+    fn stop_jobs(&self, admission: ImportAdmission) {
+        let mut jobs = self.jobs.lock();
+        if jobs.admission != ImportAdmission::Exiting {
+            jobs.admission = admission;
+        }
         self.previews.lock().clear();
-        for (flag, _) in running.values() {
+        for (flag, _) in jobs.running.values() {
             flag.store(true, Ordering::SeqCst);
         }
     }
 
     pub fn allow_new(&self) {
-        self.stopping.store(false, Ordering::SeqCst);
+        let mut jobs = self.jobs.lock();
+        if jobs.admission == ImportAdmission::Locking {
+            jobs.admission = ImportAdmission::Open;
+        }
     }
 
     pub fn has_running(&self) -> bool {
-        !self.running.lock().is_empty()
+        !self.jobs.lock().running.is_empty()
     }
 
     /// Wait (at most `max`) until every job has finished, temporary files cleaned up included.
@@ -2209,7 +2236,7 @@ mod tests {
         let preview = imports.inspect(host_id, path).await.unwrap();
         let err = imports.start(ImageImportRequest { host_id: host_id.into(), preview_id: preview.id }).unwrap_err();
         assert!(err.to_string().contains("Check the destination"));
-        assert!(imports.running.lock().is_empty());
+        assert!(!imports.has_running());
     }
 
     #[tokio::test]
@@ -2300,7 +2327,7 @@ mod tests {
         let core = crate::Core::init(dir.path()).unwrap();
         let imports = core.image_imports.clone();
         let flag = Arc::new(AtomicBool::new(false));
-        imports.running.lock().insert("j1".into(), (flag.clone(), crate::computer::ID.into()));
+        imports.jobs.lock().running.insert("j1".into(), (flag.clone(), crate::computer::ID.into()));
         let err = imports.start(ImageImportRequest {
             host_id: crate::computer::ID.into(), preview_id: "unused".into(),
         }).unwrap_err();
@@ -2595,6 +2622,26 @@ mod tests {
     // ---- the job around a changed file, and shutdown
 
     #[tokio::test]
+    async fn import_exit_admission_stays_closed_after_lock_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        let imports = &core.image_imports;
+        let host_id = crate::computer::ID;
+        let path = write_tmp(dir.path(), "a.tar", &docker_tar(&["a:1"]));
+        let path = path.to_str().unwrap();
+
+        core.lock(false).await;
+        let preview = imports.inspect(host_id, path).await.unwrap();
+        imports.begin_exit();
+        core.lock(false).await;
+
+        assert!(matches!(imports.inspect(host_id, path).await, Err(Error::VaultLocked)));
+        let error = imports.start(ImageImportRequest { host_id: host_id.into(), preview_id: preview.id }).unwrap_err();
+        assert!(error.to_string().contains("no import can start"));
+        assert!(!imports.has_running());
+    }
+
+    #[tokio::test]
     async fn a_file_that_changed_after_confirmation_is_not_imported() {
         let dir = tempfile::tempdir().unwrap();
         let core = crate::Core::init(dir.path()).unwrap();
@@ -2629,7 +2676,7 @@ mod tests {
         let core = crate::Core::init(dir.path()).unwrap();
         let imports = Arc::new(ImageImports::new(core.db.clone(), core.connections.clone(), core.sudo.clone(), core.sftp.clone(), core.events.clone()));
         imports.wait_idle(Duration::from_secs(5)).await;
-        imports.running.lock().insert("j".into(), (Arc::new(AtomicBool::new(false)), "h".into()));
+        imports.jobs.lock().running.insert("j".into(), (Arc::new(AtomicBool::new(false)), "h".into()));
         assert!(imports.has_running());
         let t = Instant::now();
         imports.wait_idle(Duration::from_millis(300)).await;
@@ -2637,7 +2684,7 @@ mod tests {
         let later = imports.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            later.running.lock().clear();
+            later.jobs.lock().running.clear();
         });
         let t = Instant::now();
         imports.wait_idle(Duration::from_secs(5)).await;

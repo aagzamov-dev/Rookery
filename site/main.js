@@ -40,20 +40,16 @@
 
   // ------------------------------------------------------------ latest release
 
-  const links = { windows: RELEASES, mac: RELEASES, ubuntu: RELEASES, appimage: RELEASES };
-  const files = { windows: "", mac: "", ubuntu: "", appimage: "" };
+  const dialogs = { mac: $("#dlg-mac"), windows: $("#dlg-windows") };
+  const fileLabels = $$("[data-file]").map(label => [label, label.textContent]);
+  let requestId = 0;
 
-  function fromReleases(releases) {
-    const { latest, downloads } = globalThis.RookeryDownloads.selectDownloads(releases);
-    for (const [platform, download] of Object.entries(downloads)) {
-      links[platform] = download.url;
-      files[platform] = download.name;
+  function showVersions({ latest, downloads }) {
+    for (const [label, original] of fileLabels) {
+      label.textContent = downloads[label.dataset.file]?.name || original;
     }
-    $$("[data-dl]").forEach((a) => (a.href = links[a.dataset.dl]));
-    $$("[data-dl-again]").forEach((a) => (a.href = links[a.dataset.dlAgain]));
-    $$("[data-file]").forEach((s) => files[s.dataset.file] && (s.textContent = files[s.dataset.file]));
-    if (latest) $$("[data-version]").forEach((s) => (s.textContent = `Latest version ${latest}`));
-    $$("[data-download-status]").forEach((s) => {
+    $$("[data-version]").forEach(s => (s.textContent = latest ? `Latest version ${latest}` : "Latest version"));
+    $$("[data-download-status]").forEach(s => {
       const download = downloads[s.dataset.downloadStatus];
       s.textContent = download
         ? `Version ${download.version}${download.version !== latest ? ` · ${latest} is building` : ""}`
@@ -61,38 +57,38 @@
     });
   }
 
-  (async () => {
-    const KEY = "rookery.releases";
+  // GitHub reuses download URLs when an asset is replaced. Leave the HTML
+  // links pointing to Releases and resolve direct downloads only on click.
+  async function refreshDownloads(platform) {
+    const id = ++requestId;
+    let releases = [];
     try {
-      const cached = JSON.parse(sessionStorage.getItem(KEY) || "null");
-      if (cached && Date.now() - cached.at < 60 * 1000) fromReleases(cached.releases);
-    } catch { /* storage blocked: fetch */ }
-    try {
-      const r = await fetch(`https://api.github.com/repos/${REPO}/releases?per_page=100`, { headers: { Accept: "application/vnd.github+json" } });
-      if (!r.ok) return;
-      const releases = await r.json();
-      if (!Array.isArray(releases)) return;
-      fromReleases(releases);
-      try {
-        sessionStorage.setItem(KEY, JSON.stringify({ at: Date.now(), releases }));
-      } catch { /* fine */ }
-    } catch { /* offline or rate-limited: cached links or the releases page remain usable */ }
-  })();
+      const response = await fetch(`https://api.github.com/repos/${REPO}/releases?per_page=100`, {
+        headers: { Accept: "application/vnd.github+json" },
+        cache: "no-store",
+        signal: AbortSignal.timeout(10000),
+      });
+      if (response.ok) releases = await response.json();
+    } catch { /* Offline and rate-limited visitors can still open Releases. */ }
+    if (id !== requestId) return;
+    const selection = globalThis.RookeryDownloads.selectDownloads(Array.isArray(releases) ? releases : []);
+    showVersions(selection);
+    if (platform) location.assign(selection.downloads[platform]?.url || RELEASES);
+  }
 
-  // ------------------------------------------------------------ download → steps
+  refreshDownloads();
+  window.addEventListener("pagehide", () => { requestId++; });
+  window.addEventListener("pageshow", event => {
+    if (event.persisted) refreshDownloads();
+  });
 
-  const dialogs = { mac: $("#dlg-mac"), windows: $("#dlg-windows") };
-
-  $$("[data-dl]").forEach((a) =>
-    a.addEventListener("click", (e) => {
-      const os = a.dataset.dl;
-      // No direct file known yet: open the releases page in a new tab, still show the steps.
-      if (a.href === RELEASES) {
-        e.preventDefault();
-        window.open(RELEASES, "_blank", "noopener");
-      }
-      const d = dialogs[os];
-      if (d && typeof d.showModal === "function") d.showModal();
+  $$("[data-dl], [data-dl-again]").forEach(a =>
+    a.addEventListener("click", event => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      const dialog = dialogs[a.dataset.dl];
+      if (dialog && !dialog.open && typeof dialog.showModal === "function") dialog.showModal();
+      refreshDownloads(a.dataset.dl || a.dataset.dlAgain);
     }),
   );
 

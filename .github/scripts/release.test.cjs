@@ -431,3 +431,39 @@ test('publication verifies first-install Mac bytes and refuses missing signature
     assert.deepEqual(github.calls, []);
   }
 });
+
+test('a second installer outside the verified marker blocks publication', async () => {
+  for (const [platform, extra] of [['macos', 'other.DMG'], ['windows', 'other_x64-setup.exe'], ['ubuntu', 'other.deb'], ['ubuntu', 'other.AppImage']]) {
+    const build = release(1, '1.4.2', [platform]);
+    build.assets.unshift({ name: extra, data: Buffer.from('unverified') });
+    const github = mockApi([build]);
+    await assert.rejects(publish({ github, context }), /ambiguous installer/i);
+    assert.deepEqual(github.calls, []);
+    assert.equal(build.draft, true);
+  }
+});
+
+test('the website waits for the publisher to verify a late platform on a public release', async () => {
+  const { selectDownloads } = require('../../site/downloads.js');
+  const current = release(1, '1.4.2', ['windows'], false);
+  const previous = release(2, '1.4.1', ['macos'], false);
+  const github = mockApi([current, previous]);
+  const downloads = () => selectDownloads([current, previous]).downloads;
+  await publish({ github, context });
+  assert.equal(downloads().windows.version, '1.4.2');
+  addPlatform(github, current, 'macos');
+  const image = current.assets.find(a => a.name.endsWith('.dmg'));
+  const signature = current.assets.find(a => a.name.endsWith('.dmg.sig'));
+  github.files.set(signature.id, Buffer.from('invalid'));
+  await assert.rejects(publish({ github, context }), /signed/);
+  assert.equal(downloads().mac.version, '1.4.1');
+  github.files.set(signature.id, Buffer.from('signed'));
+  await publish({ github, context });
+  assert.equal(downloads().mac.version, '1.4.2');
+  for (const asset of [image, signature]) {
+    const saved = asset.id;
+    asset.id = 99999;
+    assert.equal(downloads().mac.version, '1.4.1');
+    asset.id = saved;
+  }
+});

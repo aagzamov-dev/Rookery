@@ -235,3 +235,14 @@ it("folder discard of many files needs the folder name typed", async () => {
   expect(button("Discard 12 changes in lib", document.body).disabled).toBe(true);
   expect(ipc.action).not.toHaveBeenCalled();
 });
+
+it("offers only Apply for an existing stash and sends the selected object ID", async () => {
+  const entry = { reference: "stash@{1}", oid: "a".repeat(40), subject: "local edits" };
+  current.stashes = [entry];
+  await render();
+  const panel = button("Stash changes").closest("details")!;
+  expect(Array.from(panel.querySelectorAll("button"), (item) => item.textContent?.trim())).toEqual(["Stash changes", "Apply"]);
+  await click("Apply", panel);
+  expect(ipc.action).toHaveBeenCalledExactlyOnceWith("host", "/repo",
+    { kind: "stash_apply", reference: entry.reference, oid: entry.oid }, expect.any(Boolean));
+});

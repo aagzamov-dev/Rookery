@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/rookery-core", "crates/rookery-tauri"]
+exclude = ["vendor/glib"]
 
 [workspace.package]
 version = "1.4.1"
@@ -39,3 +40,7 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.blake2]
 opt-level = 3
+
+# GTK 3 requires 0.18. Keep its transitive users on the same security backport.
+[patch.crates-io]
+glib = { path = "vendor/glib" }

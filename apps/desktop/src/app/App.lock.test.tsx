@@ -8,6 +8,8 @@ import { Modal } from "../ui/primitives";
 import { ContextMenu } from "../ui/ContextMenu";
 import { ShortcutRecorder } from "../ui/ShortcutRecorder";
 import { App } from "./App";
+import { useAutoLock } from "./useAutoLock";
+import { useKeys } from "../stores/keys";
 
 const ipc = vi.hoisted(() => ({
   vaultLock: vi.fn(),
@@ -18,11 +20,16 @@ const ipc = vi.hoisted(() => ({
 }));
 vi.mock("../ipc/api", () => ({ api: ipc }));
 vi.mock("./Shell", () => ({
-  Shell: () => <>
-    <ShortcutRecorder value={null} onChange={() => {}} />
-    <Modal title="Server details" onClose={() => {}}><input aria-label="Server notes" /></Modal>
-    <ContextMenu x={0} y={0} items={[{ label: "Export database", onClick: () => {} }]} onClose={() => {}} />
-  </>,
+  Shell: () => {
+    useAutoLock();
+    return (
+      <>
+        <ShortcutRecorder value={null} onChange={() => {}} />
+        <Modal title="Server details" onClose={() => {}}><input aria-label="Server notes" /></Modal>
+        <ContextMenu x={0} y={0} items={[{ label: "Export database", onClick: () => {} }]} onClose={() => {}} />
+      </>
+    );
+  },
 }));
 
 const unlocked: VaultStatus = {
@@ -48,6 +55,7 @@ afterEach(async () => {
   ipc.vaultLock.mockReset();
   vi.clearAllMocks();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 it("covers the workspace during a single pending lock and lets the PIN take focus afterward", async () => {
@@ -113,4 +121,41 @@ it("allows PIN keystrokes when the workspace locks during shortcut recording", a
   const digit = new KeyboardEvent("keydown", { key: "1", cancelable: true, bubbles: true });
   pin.dispatchEvent(digit);
   expect(digit.defaultPrevented).toBe(false);
+});
+
+it.each(["focus", "pageshow", "visibilitychange", "keydown", "pointerdown", "click", "mousemove"])(
+  "checks the idle deadline on %s before resumed activity can reset it",
+  async (kind) => {
+    const now = Date.now();
+    const timeout = useKeys.getState().app.autoLockMin * 60_000;
+    expect(timeout).toBeGreaterThan(0);
+    vi.spyOn(Date, "now").mockReturnValue(now + timeout + 1);
+    ipc.vaultLock.mockResolvedValueOnce(locked);
+    const target = kind === "visibilitychange" ? document : window;
+    const event = new Event(kind, { cancelable: true, bubbles: true });
+    await act(async () => { target.dispatchEvent(event); });
+    expect(ipc.vaultLock).toHaveBeenCalledOnce();
+    expect(container.querySelector('[aria-label="PIN"]')).not.toBeNull();
+    if (["keydown", "pointerdown", "click"].includes(kind)) expect(event.defaultPrevented).toBe(true);
+  },
+);
+
+it("starts a fresh idle interval after PIN unlock and respects Never", async () => {
+  const app = useKeys.getState().app;
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 3_600_000);
+  try {
+    useKeys.setState({ app: { ...app, autoLockMin: 0 } });
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(ipc.vaultLock).not.toHaveBeenCalled();
+    ipc.vaultLock.mockResolvedValueOnce(locked);
+    await act(async () => { await useVault.getState().lock(); });
+    useKeys.setState({ app });
+    clock.mockReturnValue(Date.now() + 3_600_000);
+    await act(async () => { useVault.getState().setStatus(unlocked); });
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(ipc.vaultLock).toHaveBeenCalledOnce();
+    expect(useVault.getState().status?.unlocked).toBe(true);
+  } finally {
+    useKeys.setState({ app });
+  }
 });

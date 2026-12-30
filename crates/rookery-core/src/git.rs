@@ -376,24 +376,19 @@ fn stash_arg(reference: &str) -> Result<String> {
 }
 
 const STASH_CHANGED: &str = "The stash list changed. Refresh it and select the stash again.";
-const STASH_APPLIED: &str = "Changes applied, but the stash list changed. Check the list before dropping anything.";
+const STASH_REMOVAL_UNAVAILABLE: &str =
+    "Pop and Drop are unavailable in Rookery. Use Apply to keep the stash, or manage it directly in Git.";
 
-fn stash_command(action: &GitAction, reference: &str, oid: &str) -> Result<String> {
+fn stash_apply_command(reference: &str, oid: &str) -> Result<String> {
     let slot = stash_arg(reference)?;
     if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Error::Other("Invalid stash object ID.".into()));
     }
-    let guard = |message: &str| format!(
-        r#"[ "$(git rev-parse --verify {slot})" = "{oid}" ] || {{ echo {} >&2; exit 1; }}"#,
-        shell_quote(message)
-    );
-    // Apply by immutable ID. Git requires a reflog position for drop, so recheck after apply.
-    let operation = match action {
-        GitAction::StashDrop { .. } => format!("git stash drop {slot}"),
-        GitAction::StashPop { .. } => format!("git stash apply {oid} && {{ {}; git stash drop {slot}; }}", guard(STASH_APPLIED)),
-        _ => format!("git stash apply {oid}"),
-    };
-    Ok(format!("{}; {operation}", guard(STASH_CHANGED)))
+    // A Git process can change the stash list after the check. Apply the immutable object.
+    Ok(format!(
+        r#"[ "$(git rev-parse --verify {slot})" = "{oid}" ] || {{ echo {} >&2; exit 1; }}; git stash apply {oid}"#,
+        shell_quote(STASH_CHANGED)
+    ))
 }
 
 fn action_command(action: &GitAction) -> Result<String> {
@@ -475,9 +470,11 @@ fn action_command(action: &GitAction) -> Result<String> {
                 })
             )
         }
-        GitAction::StashApply { reference, oid }
-        | GitAction::StashPop { reference, oid }
-        | GitAction::StashDrop { reference, oid } => stash_command(action, reference, oid)?,
+        GitAction::StashApply { reference, oid } => stash_apply_command(reference, oid)?,
+        // Older clients can still send these actions. Git only removes stashes by position.
+        GitAction::StashPop { .. } | GitAction::StashDrop { .. } => {
+            return Err(Error::Other(STASH_REMOVAL_UNAVAILABLE.into()));
+        }
         GitAction::AbortMerge => "git merge --abort".into(),
         GitAction::AbortRebase => "git rebase --abort".into(),
         GitAction::ContinueRebase => "GIT_EDITOR=true git rebase --continue".into(),
@@ -912,22 +909,104 @@ mod tests {
     #[test]
     fn stale_stash_selection_is_rejected_by_shell_and_native_git() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        for kind in ["stash_apply", "stash_pop", "stash_drop"] {
+        let repo = repository();
+        let folder = repo.path();
+        let stash = initial_stash(folder);
+        let action = GitAction::StashApply { reference: stash.reference, oid: stash.oid };
+        local(folder, "echo second > draft && git stash -q");
+        let command = action_command(&action).unwrap();
+        let out = Command::new("sh").args(["-c", &command]).current_dir(folder).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(STASH_CHANGED));
+        let err = runtime.block_on(native::mutate(folder.to_str().unwrap(), &action, true)).unwrap_err();
+        assert!(err.to_string().contains(STASH_CHANGED));
+        assert_eq!(local_status(folder).stashes.len(), 2);
+        assert_eq!(std::fs::read_to_string(folder.join("draft")).unwrap(), "base\n");
+    }
+
+    fn initial_stash(folder: &std::path::Path) -> GitStash {
+        local(folder, "echo base > draft && git add draft && git commit -qm initial && echo first > draft && git stash -q");
+        local_status(folder).stashes.remove(0)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stash_apply_uses_selected_oid_when_an_external_git_process_changes_the_position() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const REAL_GIT: &str = "ROOKERY_TEST_STASH_RACE_REAL_GIT";
+        if std::env::var_os(REAL_GIT).is_none() {
+            // Re-run this test alone so other tests never see the replacement executable.
+            let shim = tempfile::tempdir().unwrap();
+            let git = shim.path().join("git");
+            std::fs::write(&git, r#"#!/bin/sh
+if [ "$1" = stash ] && [ "$2" = apply ]; then
+    "$ROOKERY_TEST_STASH_RACE_REAL_GIT" stash store -m external "$(cat .git/next-stash)" || exit 1
+fi
+exec "$ROOKERY_TEST_STASH_RACE_REAL_GIT" "$@"
+"#).unwrap();
+            std::fs::set_permissions(git, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let path = std::env::var_os("PATH").unwrap();
+            let path = std::env::join_paths(std::iter::once(shim.path().to_path_buf())
+                .chain(std::env::split_paths(&path))).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "git::tests::stash_apply_uses_selected_oid_when_an_external_git_process_changes_the_position"])
+                .env("PATH", path)
+                .env(REAL_GIT, crate::computer::executable("git").canonicalize().unwrap())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for native in [false, true] {
             let repo = repository();
             let folder = repo.path();
-            local(folder, "echo base > draft && git add draft && git commit -qm initial && echo first > draft && git stash -q");
-            let selected = local(folder, "git rev-parse refs/stash");
-            let action: GitAction = serde_json::from_value(serde_json::json!({
-                "kind": kind, "reference": "stash@{0}", "oid": selected.trim()
-            })).unwrap();
-            local(folder, "echo second > draft && git stash -q");
-            let command = action_command(&action).unwrap();
-            let out = Command::new("sh").args(["-c", &command]).current_dir(folder).output().unwrap();
-            assert!(!out.status.success(), "{kind} used a stale position");
-            let err = runtime.block_on(native::mutate(folder.to_str().unwrap(), &action, true)).unwrap_err();
-            assert!(err.to_string().contains("stash list changed"));
-            assert_eq!(local_status(folder).stashes.len(), 2);
-            assert_eq!(std::fs::read_to_string(folder.join("draft")).unwrap(), "base\n");
+            let stash = initial_stash(folder);
+            let external = local(folder, "echo second > draft && git stash create && git restore -- draft");
+            std::fs::write(folder.join(".git/next-stash"), external.trim()).unwrap();
+            let action = GitAction::StashApply {
+                reference: stash.reference,
+                oid: stash.oid.clone(),
+            };
+
+            if native {
+                runtime.block_on(native::mutate(folder.to_str().unwrap(), &action, true)).unwrap();
+            } else {
+                local_action(folder, action);
+            }
+
+            let remaining: Vec<_> = local_status(folder).stashes.into_iter().map(|stash| stash.oid).collect();
+            assert_eq!(remaining, [external.trim(), stash.oid.as_str()]);
+            assert_eq!(std::fs::read_to_string(folder.join("draft")).unwrap(), "first\n");
+        }
+    }
+
+    #[test]
+    fn stash_removal_requests_are_rejected_without_changes() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for kind in ["stash_pop", "stash_drop"] {
+            for stale in [false, true] {
+                let repo = repository();
+                let folder = repo.path();
+                let stash = initial_stash(folder);
+                let action: GitAction = serde_json::from_value(serde_json::json!({
+                    "kind": kind, "reference": stash.reference, "oid": stash.oid
+                })).unwrap();
+                if stale {
+                    local(folder, "echo second > draft && git stash -q");
+                }
+                let before = local(folder, "git stash list --format=%H");
+                let shell = action_command(&action);
+                let native = runtime.block_on(native::mutate(folder.to_str().unwrap(), &action, true));
+
+                assert_eq!(local(folder, "git stash list --format=%H"), before, "{kind}, stale={stale}");
+                assert_eq!(std::fs::read_to_string(folder.join("draft")).unwrap(), "base\n");
+                for error in [shell.unwrap_err(), native.unwrap_err()] {
+                    assert!(error.to_string().contains(STASH_REMOVAL_UNAVAILABLE));
+                }
+            }
         }
     }
 
@@ -964,37 +1043,18 @@ mod tests {
             },
         );
         assert!(local_status(folder).files.is_empty());
-        assert_eq!(local_status(folder).stashes.len(), 1);
+        let stash = local_status(folder).stashes.remove(0);
         local_action(
             folder,
             GitAction::StashApply {
-                reference: "stash@{0}".into(),
-                oid: local_status(folder).stashes[0].oid.clone(),
+                reference: stash.reference,
+                oid: stash.oid.clone(),
             },
         );
-        assert!(!local_status(folder).files.is_empty());
-        local_action(
-            folder,
-            GitAction::StashDrop {
-                reference: "stash@{0}".into(),
-                oid: local_status(folder).stashes[0].oid.clone(),
-            },
-        );
-        assert!(local_status(folder).stashes.is_empty());
-        local_action(
-            folder,
-            GitAction::StashCreate {
-                message: "again".into(),
-            },
-        );
-        local_action(
-            folder,
-            GitAction::StashPop {
-                reference: "stash@{0}".into(),
-                oid: local_status(folder).stashes[0].oid.clone(),
-            },
-        );
-        assert!(local_status(folder).stashes.is_empty());
+        let status = local_status(folder);
+        assert!(!status.files.is_empty());
+        assert_eq!(status.stashes.len(), 1);
+        assert_eq!(status.stashes[0].oid, stash.oid);
     }
 
     #[test]
@@ -1343,14 +1403,6 @@ mod native {
         }
         Ok(())
     }
-    async fn verify_stash(root: &Path, reference: &str, oid: &str, message: &str) -> Result<()> {
-        let current = git(root, &["rev-parse", "--verify", reference]).await?;
-        if current.trim() != oid {
-            return Err(Error::Other(message.into()));
-        }
-        Ok(())
-    }
-
     pub async fn mutate(folder: &str, action: &GitAction, confirmed: bool) -> Result<String> {
         // Validate through the shared model before creating native argv.
         action_command(action)?;
@@ -1358,7 +1410,6 @@ mod native {
             action,
             GitAction::Discard { .. }
                 | GitAction::DiscardPaths { .. }
-                | GitAction::StashDrop { .. }
                 | GitAction::AbortMerge
                 | GitAction::AbortRebase
         ) && !confirmed
@@ -1439,18 +1490,15 @@ mod native {
                     message
                 },
             ]),
-            GitAction::StashApply { reference, oid }
-            | GitAction::StashPop { reference, oid }
-            | GitAction::StashDrop { reference, oid } => {
-                verify_stash(&root, reference, oid, STASH_CHANGED).await?;
-                if matches!(action, GitAction::StashApply { .. }) {
-                    return git(&root, &["stash", "apply", oid]).await;
+            GitAction::StashApply { reference, oid } => {
+                let current = git(&root, &["rev-parse", "--verify", reference]).await?;
+                if current.trim() != oid {
+                    return Err(Error::Other(STASH_CHANGED.into()));
                 }
-                if matches!(action, GitAction::StashPop { .. }) {
-                    git(&root, &["stash", "apply", oid]).await?;
-                    verify_stash(&root, reference, oid, STASH_APPLIED).await?;
-                }
-                args(&["stash", "drop", reference])
+                args(&["stash", "apply", oid])
+            }
+            GitAction::StashPop { .. } | GitAction::StashDrop { .. } => {
+                return Err(Error::Other(STASH_REMOVAL_UNAVAILABLE.into()));
             }
             GitAction::AbortMerge => args(&["merge", "--abort"]),
             GitAction::AbortRebase => args(&["rebase", "--abort"]),

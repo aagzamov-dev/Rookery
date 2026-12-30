@@ -1666,7 +1666,7 @@ mod tests {
     /// Against real servers (any of the three):
     /// `ROOKERY_TEST_PG_URL=postgres://postgres:pw@localhost/postgres`
     /// `ROOKERY_TEST_MYSQL_URL=mysql://root:pw@localhost/shop`, `ROOKERY_TEST_MARIADB_URL=mariadb://root:pw@localhost/shop`
-    /// then `cargo test -p rookery-core -- --ignored`.
+    /// then `cargo test -p rookery-core real_ -- --ignored --test-threads=1`.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn real_servers_end_to_end() {
@@ -1977,15 +1977,7 @@ mod tests {
         assert!(core.sql.sessions.lock().is_empty(), "locking closes SQL sessions");
     }
 
-    /// Through an SSH server: \`ROOKERY_TEST_SSH=user:pw@127.0.0.1:2222\` and
-    /// \`ROOKERY_TEST_SSH_DB=postgres://postgres:pw@<db host as seen from the server>:5432/postgres\`.
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore]
-    async fn through_a_server_end_to_end() {
-        let (Ok(ssh), Ok(db_url)) = (std::env::var("ROOKERY_TEST_SSH"), std::env::var("ROOKERY_TEST_SSH_DB")) else {
-            eprintln!("ROOKERY_TEST_SSH / ROOKERY_TEST_SSH_DB not set; skipped");
-            return;
-        };
+    async fn ssh_fixture(ssh: &str) -> (tempfile::TempDir, crate::Core, crate::model::Host) {
         let (cred, addr) = ssh.rsplit_once('@').unwrap();
         let (user, pw) = cred.split_once(':').unwrap();
         let (h, port) = addr.rsplit_once(':').unwrap();
@@ -2046,6 +2038,27 @@ mod tests {
             Ok(_) => {}
         }
 
+        (tmp, core, host)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn ssh_publication_reply_loss() {
+        let ssh = std::env::var("ROOKERY_TEST_SSH").expect("requires a disposable SSH server");
+        let (_tmp, core, host) = ssh_fixture(&ssh).await;
+        crate::recovery_checks::lost_publication_reply(&core, &host.id).await;
+    }
+
+    /// Through an SSH server: \`ROOKERY_TEST_SSH=user:pw@127.0.0.1:2222\` and
+    /// \`ROOKERY_TEST_SSH_DB=postgres://postgres:pw@<db host as seen from the server>:5432/postgres\`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn through_a_server_end_to_end() {
+        let (Ok(ssh), Ok(db_url)) = (std::env::var("ROOKERY_TEST_SSH"), std::env::var("ROOKERY_TEST_SSH_DB")) else {
+            eprintln!("ROOKERY_TEST_SSH / ROOKERY_TEST_SSH_DB not set; skipped");
+            return;
+        };
+        let (tmp, core, host) = ssh_fixture(&ssh).await;
         let p = parse_url(&db_url).unwrap().params;
         let mut rx = core.subscribe_events();
         let opened = core

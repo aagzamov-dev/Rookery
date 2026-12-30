@@ -171,3 +171,60 @@ pub(crate) async fn exercise_files(core: &Core, profile: &Path, host: &str) {
         assert_eq!(out.stdout, "agent-ok");
     }
 }
+
+/// Observe the real destination over a second channel before disconnecting the
+/// transport. The server delays its exit status so the client must reconcile.
+pub(crate) async fn lost_publication_reply(core: &Core, host: &str) {
+    let dir = format!("/tmp/rookery-reply-{}", crate::new_id());
+    let remote = format!("{dir}/sample");
+    let local = tempfile::tempdir().unwrap();
+    let source = local.path().join("sample");
+    let payload = b"replacement after interruption";
+    std::fs::write(&source, payload).unwrap();
+    core.sftp.mkdir(host, &dir).await.unwrap();
+    core.sftp.create_file(host, &remote).await.unwrap();
+    let conn = core.sftp.conn(host).await.unwrap();
+    conn.delay_publication_reply
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut events = core.subscribe_events();
+    let id = core.sftp.upload(host, source, &dir).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while core.sftp.read_small(host, &remote, 128).await.unwrap() != payload {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("server did not install replacement");
+    core.connections.close(host).await;
+    let mut paused = false;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let CoreEvent::Transfer { transfer } = events.recv().await.unwrap() else {
+                continue;
+            };
+            if transfer.id != id {
+                continue;
+            }
+            match transfer.state {
+                TransferState::Paused if !paused => {
+                    paused = true;
+                    core.connections.acquire(host).await.unwrap();
+                }
+                TransferState::Done => break,
+                TransferState::Failed | TransferState::Cancelled => panic!("{transfer:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("publication did not reconcile");
+    assert!(paused, "the upload finished without losing its reply");
+    let current = core.sftp.conn(host).await.unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&conn.handle, &current.handle));
+    assert_eq!(
+        core.sftp.read_small(host, &remote, 128).await.unwrap(),
+        payload
+    );
+    core.sftp.delete(host, &dir, true, true).await.unwrap();
+    core.sftp.close(host).await;
+}

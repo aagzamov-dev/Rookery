@@ -44,6 +44,8 @@ pub(crate) struct Conn {
     pub(crate) s: SftpSession,
     pub(crate) handle: Arc<crate::ssh::SshHandle>,
     target: SshTarget,
+    #[cfg(test)]
+    pub(crate) delay_publication_reply: AtomicBool,
 }
 
 struct EditWatch {
@@ -175,7 +177,11 @@ impl Sftp {
             let ch = handle.channel_open_session().await?;
             ch.request_subsystem(true, "sftp").await?;
             let s = SftpSession::new(ch.into_stream()).await.map_err(sftp_err)?;
-            Ok::<_, Error>(Arc::new(Conn { lease, s, handle, target }))
+            Ok::<_, Error>(Arc::new(Conn {
+                lease, s, handle, target,
+                #[cfg(test)]
+                delay_publication_reply: AtomicBool::new(false),
+            }))
         }).await.map_err(|_| Error::Ssh("SFTP connection timed out; retry after checking the network".into()))??;
         map.insert(host_id.to_string(), c.clone());
         Ok(c)
@@ -591,8 +597,7 @@ impl Sftp {
             let (staging, original) = cancellable(cancel, async {
                 let mut src = tokio::fs::File::open(path).await?;
                 let (staging, original) = prepare_upload(&conn, &remote).await?;
-                *recovery = Some(staging.clone());
-                let mut dst = create_staging(&conn, &staging).await?;
+                let mut dst = open_folder_staging(&conn.s, &staging, recovery).await?;
                 loop {
                     let n = src.read(&mut buffer).await?;
                     if n == 0 {
@@ -960,13 +965,32 @@ impl Sftp {
 }
 
 pub(crate) async fn create_staging(c: &Conn, path: &str) -> Result<russh_sftp::client::fs::File> {
-    open_staging(c, path).await.map_err(sftp_err)
+    open_staging(&c.s, path).await.map_err(sftp_err)
 }
 
-async fn open_staging(c: &Conn, path: &str) -> std::result::Result<russh_sftp::client::fs::File, russh_sftp::client::error::Error> {
+async fn open_folder_staging(sftp: &SftpSession, path: &str, recovery: &mut Option<String>) -> Result<russh_sftp::client::fs::File> {
+    *recovery = Some(path.to_owned());
+    open_staging(sftp, path).await.map_err(|error| {
+        // Keep the candidate path only if the server may have created the file.
+        if staging_create_rejected(&error) {
+            *recovery = None;
+        }
+        sftp_err(error)
+    })
+}
+
+fn staging_create_rejected(error: &russh_sftp::client::error::Error) -> bool {
+    use russh_sftp::client::error::Error as SftpError;
+
+    matches!(error, SftpError::Status(status) if matches!(status.status_code,
+        StatusCode::NoSuchFile | StatusCode::PermissionDenied | StatusCode::Failure
+        | StatusCode::BadMessage | StatusCode::OpUnsupported))
+}
+
+async fn open_staging(sftp: &SftpSession, path: &str) -> std::result::Result<russh_sftp::client::fs::File, russh_sftp::client::error::Error> {
     let mut attributes = FileAttributes::empty();
     attributes.permissions = Some(0o600);
-    c.s.open_with_flags_and_attributes(path, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE, attributes).await
+    sftp.open_with_flags_and_attributes(path, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE, attributes).await
 }
 
 pub(crate) async fn prepare_upload(c: &Conn, remote: &str) -> Result<(String, String)> {
@@ -1027,6 +1051,12 @@ async fn publish_upload(c: &Conn, staging: &str, remote: &str, original: &str, s
         format!("chgrp -- +{gid} {temp} && chmod -- {mode:o} {temp} && mv -f -- {temp} {target}")
     };
     let command = format!("{stage_check}{target_check} && {install}");
+    #[cfg(test)]
+    let command = if c.delay_publication_reply.swap(false, Ordering::Relaxed) {
+        format!("{command} && sleep 10")
+    } else {
+        command
+    };
     let result = exec(&c.handle, &command, Duration::from_secs(30)).await?;
     if result.exit.is_none() {
         return Err(Error::Ssh("The connection ended without confirming publication".into()));
@@ -1567,6 +1597,83 @@ mod guard_tests {
         let transfer = core.sftp.transfer_status().into_iter().find(|t| t.id == id).unwrap();
         assert_eq!(transfer.state, TransferState::Cancelled);
         assert!(!core.sftp.has_uploads());
+    }
+
+    #[tokio::test]
+    async fn folder_upload_exclusive_creation_preserves_an_unrelated_file() {
+        use russh_sftp::protocol::Handle;
+
+        struct StagingCollision(PathBuf);
+
+        impl russh_sftp::server::Handler for StagingCollision {
+            type Error = StatusCode;
+
+            fn unimplemented(&self) -> Self::Error {
+                StatusCode::OpUnsupported
+            }
+
+            async fn open(&mut self, _: u32, name: String, flags: OpenFlags, _: FileAttributes) -> std::result::Result<Handle, Self::Error> {
+                assert_eq!(name, "/remote/.rookery-collision.part");
+                assert!(flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUDE));
+                let error = std::fs::OpenOptions::new().write(true).create_new(true).open(&self.0).unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+                Err(StatusCode::Failure)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir.path().join("sentinel");
+        std::fs::write(&sentinel, b"other transfer").unwrap();
+        let (client, server) = tokio::io::duplex(4096);
+        russh_sftp::server::run(server, StagingCollision(sentinel.clone())).await;
+        let sftp = SftpSession::new(client).await.unwrap();
+        let mut recovery = None;
+        assert!(open_folder_staging(&sftp, "/remote/.rookery-collision.part", &mut recovery).await.is_err());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"other transfer");
+        assert_eq!(recovery, None);
+    }
+
+    #[tokio::test]
+    async fn folder_upload_publication_keeps_lock_and_exit_waiting_for_the_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        core.vault.lock().create("test master").unwrap();
+
+        let cancel = core.sftp.register_upload("publishing").unwrap();
+        let (started, publishing) = tokio::sync::oneshot::channel();
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let sftp = core.sftp.clone();
+        let transfer = tokio::spawn(async move {
+            let result = upload::publish_if_running(&cancel, async {
+                started.send(()).unwrap();
+                response.await.unwrap();
+                Ok(())
+            }).await;
+            sftp.uploads.lock().running.remove("publishing");
+            result
+        });
+        publishing.await.unwrap();
+
+        core.sftp.begin_upload_exit();
+        let exiting = core.sftp.wait_uploads(Duration::from_secs(2));
+        let locking = core.lock(true);
+        tokio::pin!(exiting, locking);
+        tokio::select! {
+            biased;
+            _ = &mut exiting => panic!("exit completed during publication"),
+            _ = &mut locking => panic!("lock cleanup completed during publication"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(core.sftp.has_uploads());
+        assert!(!core.vault.lock().is_unlocked());
+        reply.send(()).unwrap();
+        assert!(transfer.await.unwrap().is_ok());
+        tokio::join!(exiting, locking);
+        assert!(!core.sftp.has_uploads());
+
+        core.vault.lock().unlock_master("test master").unwrap();
+        let result = core.sftp.upload_dir("host", dir.path().to_owned(), "/remote").await;
+        assert!(matches!(result, Err(Error::VaultLocked)), "{result:?}");
     }
 
     #[tokio::test]

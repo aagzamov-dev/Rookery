@@ -13,13 +13,13 @@ Preserve standard SSH and tmux, existing identities and user settings. Never aut
 | ID | Work | Acceptance check | Status |
 |---|---|---|---|
 | S1 | Isolate imported logins from existing credentials | Same username across different existing login types never silently picks one. Reuse within an import works. | Local |
-| S2 | Hide work immediately on lock | Delay cleanup, repeat lock requests and fail a request. Hide menus and dialogs, and prevent late downloads from launching an editor even after unlocking. | Partial. Lock cancels shortcut recording. PIN focus and refocus pass in the UI harness. Verify OS lock, sleep and focus on each desktop. |
+| S2 | Hide work immediately on lock | Delay cleanup, repeat lock requests and fail a request. Hide menus and dialogs, and prevent late downloads from launching an editor even after unlocking. | Partial. The first input after an expired idle deadline is blocked. Focus, visibility, page restore and PIN tests pass in a simulated window. Exercise physical sleep and OS lock on supported desktops. |
 | S3 | Bind snippet tests to a deliberate host choice | Close the selected host before running or during a prompt. A targeted paste and the following Enter must reach only the chosen terminal, even if broadcast was enabled. | Local |
 | S4 | Give dialogs priority over execution shortcuts | Modified Enter in the palette must never run the query behind it. | Local |
 | S5 | Keep broadcast recipients explicit | Show Stop in local and remote tabs. Pause on channel changes. Disconnected and paused shells receive nothing. | Local |
 | S6 | Keep credentials and metadata consistent | Inject vault and SQLite errors, inspect both stores after restart and test sudo secret rotation between peers. | Local. Two-profile rotation, stale writers and abrupt exits before and after the SQLite commit passed. Foreign recovery journals stop startup. |
-| S7 | Patch build dependencies and review runtime dependencies | Check both lockfiles against published advisories. Exercise the locked frontend build and test the SSH client, file transfer, forwarding and host trust after a runtime upgrade. | Partial. OpenSSH agent, server, forwarding and SFTP passed on Linux. Both remaining GitHub alerts concern GLib. Verify the other platforms. |
-| S8 | Verify distributions and first-install guidance | Validate installer bytes against trusted signatures, test interrupted release markers and check signed installation on supported platforms. | Partial. Future macOS disk images require a verified signature alongside the updater archive. Platform installation remains unverified. |
+| S7 | Patch build dependencies and review runtime dependencies | Check both lockfiles against published advisories. Exercise the locked frontend build and test the SSH client, file transfer, forwarding and host trust after a runtime upgrade. | Partial. [GLib backport](../vendor/README.md) covers GTK and the direct Linux dependency. The dependency check and real iterator test passed locally. Verify GitHub alert status after a push and test the other desktop agents. |
+| S8 | Verify distributions and first-install guidance | Validate installer bytes against trusted signatures, test interrupted release markers and check signed installation on supported platforms. | Partial. Verified installer signatures in fixtures. Ambiguous installer uploads block publication, and incomplete releases fall back on the website. Verify native signed installation. |
 
 ## Phase 2 — Data safety and recovery
 
@@ -27,23 +27,23 @@ Preserve standard SSH and tmux, existing identities and user settings. Never aut
 |---|---|---|---|
 | D1 | Recognize unfiltered outer SQL writes | Cover common table expressions, subqueries, quoted text and a filtered control in both dialects. | Local |
 | D2 | Preserve MySQL transactions around temporary tables | Confirm pending row edits survive temporary table creation and deletion until rollback. Check deadlocks, other implicit commits and connection loss. | Local. Live MySQL and MariaDB passed temporary DDL, failed implicit commits, deadlocks and connection loss. PostgreSQL controls passed. |
-| D3 | Share work checks across close and update | Cover drafts, transactions, database jobs, local shells, uploads, cancellation and new work during download. | Partial. The desktop blocks new work during the final handoff and rechecks native activity. Verify actual native close and installation. |
+| D3 | Share work checks across close and update | Cover drafts, transactions, database jobs, local shells, uploads, cancellation and new work during download. | Partial. Native close defers exit with the original code while uploads and imports drain. Test real OS window events and installer handoff. |
 | D4 | Isolate local working copies | Distinct sessions use exclusive paths. Reopen a pending draft without a download and preserve conflict state. | Local. Restart and real SFTP tests recovered a pending copy and conflict. Multiple drafts and changed server identities require manual review. |
 | D5 | Preserve editor changes across asynchronous reads and saves | Type while reload or save-and-close waits. New text must remain dirty, open and recoverable. | Local |
 | D6 | Keep a readable backup before each edit | Check expired, missing and damaged duplicates plus retention limits. | Local |
-| D7 | Reconcile remote publication | With two writers or a lost move reply, detect conflicts and never fall through to a blind overwrite. | Partial. Two independent SSH connections reproduced competing saves. A changed overwrite target requires fresh review. Lost replies passed in a fixture. External writers can still race the last server check. |
-| D8 | Retain previous and unrecognized backup copies | Protect older files on failure, enforce the same size boundary for export and import, and test sync conflicts. | Partial. Verify cloud clients and Windows publication. |
-| D9 | Recover from SQLite failures | Failed savepoint release rolls back without deadlock. Simulate interrupted legacy migration including the write-ahead log. | Partial. Migration retains originals and snapshots committed WAL data. Verify power loss and platform filesystem behavior. |
-| D10 | Clean up only owned temporary files | Test an unrelated sentinel, failed creation, concurrent sessions and cancellation for backup, logs and archive output. | Partial. Real SFTP folder cancellation kept the existing file. Local tests cover collisions, sentinels and failed cleanup. Verify native cancellations on other platforms. |
-| D11 | Track folder uploads through shutdown | Cover cancellation during traversal, transfer and publication, including lock and exit. | Partial. Real OpenSSH folder upload and cancellation passed. Verify a native exit during publication. |
-| D12 | Protect Git stash actions from stale positions | Insert a stash after selection. Reject operations on the wrong object and refresh. | Partial. Stale selections are rejected. Git still requires a position for drop, leaving a race with an external process. |
+| D7 | Reconcile remote publication | With two writers or a lost move reply, detect conflicts and never fall through to a blind overwrite. | Local. Two SSH writers and a real OpenSSH disconnect after rename passed. External writers can still change a file between the final server check and rename. |
+| D8 | Retain previous and unrecognized backup copies | Protect older files on failure, enforce the same size boundary for export and import, and test sync conflicts. | Partial. Independent folders and profiles passed delayed delivery and same-size, same-timestamp replacement. Verify real cloud clients and Windows file replacement. |
+| D9 | Recover from SQLite failures | Failed savepoint release rolls back without deadlock. Simulate interrupted legacy migration including the write-ahead log. | Partial. Abrupt subprocess exits before and after migration publication preserved legacy and committed WAL data. Physical power loss remains untested. |
+| D10 | Clean up only owned temporary files | Test an unrelated sentinel, failed creation, concurrent sessions and cancellation for backup, logs and archive output. | Partial. A rejected staging create preserves the unrelated file and reports no recovery file. Test cancellation on the other native platforms. |
+| D11 | Track folder uploads through shutdown | Cover cancellation during traversal, transfer and publication, including lock and exit. | Partial. In-flight publication waits through cancellation and exit in fixtures. A concurrent lock cannot reopen import admission during exit. Verify actual window closure during a transfer. |
+| D12 | Protect Git stash actions from stale positions | Insert a stash after selection. Reject operations on the wrong object and refresh. | Local. Create and Apply remain available. Apply uses the selected object ID. Pop and Drop are disabled in the UI and rejected by both backends, including for older clients. |
 
 ## Remaining checks before release
 
-1. Resolve the GLib advisory with a compatible Linux desktop stack. Test OS lock, sleep, keychain and agent behavior on supported desktops.
-2. Exercise native close with an active transfer, signed installation, macOS Gatekeeper and Windows file replacement on disposable systems.
-3. Verify cloud conflicts with two independent clients, interrupted migrations during power loss and lost publication replies on a real server.
-4. Address the last Git position race with external stash writers. Keep the current stale-selection checks in place.
+1. Confirm the GLib dependency graph in Linux CI and check both GitHub alerts after the default branch changes. Keep the backport until GTK supports an upstream fix.
+2. Exercise OS lock and wake, PIN focus, keychain and SSH-agent behavior on each desktop. Verify native exit during file publication and a signed upgrade on disposable machines, including Gatekeeper and Windows file replacement.
+3. Verify cloud conflicts with two independent cloud clients and interrupted migration during physical power loss on an isolated system. Avoid disrupting existing profiles.
+4. Keep stash deletion disabled until Git can remove the selected object safely under concurrent updates. Maintain the existing destination checks on servers without an atomic conditional rename.
 
 ## Phase 3 — Performance and connection lifecycle
 
@@ -56,7 +56,7 @@ Measure a baseline on the same machine before optimizing. Record idle CPU, memor
 ## Phase 4 — Maintainability and delivery
 
 - Extract focused responsibilities where fixes reveal duplicated logic. Start with work settlement, SQL transaction state and transfer publication.
-- Keep generated bindings reproducible, stop tracking generated build metadata in a separate cleanup, and run Tauri command tests in CI.
+- Keep generated bindings reproducible, stop tracking generated build metadata in a separate cleanup, and keep Tauri command coverage in CI.
 - Review source-map distribution and dependency alerts. Verify interrupted release recovery with mocked assets before publishing.
 
 ## Phase 5 — UI and UX
@@ -101,6 +101,13 @@ A second instance could read updated connection details alongside an old in-memo
 After these fixes, 152 focused core tests, the standalone passwordless fixture and two Tauri tests passed on Linux. These checks overlap the earlier broad run. The disposable database and OpenSSH integration tests preceded the final profile and local draft guards.
 
 Remaining performance work includes measuring repeated scans of clean local working copies and the cost of checking the current vault during login. Preserve unsent changes when optimizing either path.
+
+## Local verification after `cbedeb1`
+
+- The Linux run passed 477 core tests, including tmux and loopback SSH. Six tests were filtered. The new lost-reply test ran separately on a disposable OpenSSH server. The upload reached the destination, the SSH connection closed before the exit status arrived, and the client verified the replacement through a new connection. The three database cases, combined SSH and database fixture, and machine discovery were outside this run.
+- The standalone passwordless test, four Tauri tests and the GLib iterator test passed. The local GLib source matches all 121 package files apart from the two upstream changes. A version-only scanner can still report 0.18.5.
+- TypeScript, 382 desktop tests and the production frontend build passed. Large bundle warnings remain. The simulated window checked idle expiry before the first input and focus restoration. This does not exercise a physical suspend.
+- The independent review found that a late platform could appear on the website before its signature was verified. The regression reproduced the problem. The website now requires a matching publisher receipt and fresh release data. The test also checks a successful retry and changes to each asset ID. Thirty-one publication tests, two signature tests, five download tests and two archive tests passed without publishing a release.
 
 ## Release gate
 

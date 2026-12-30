@@ -164,13 +164,13 @@ export function GitView({ hostId, visible }: { hostId: string; visible: boolean 
     setBusy(true);
     setNotice(null);
     try {
-      if (action.kind !== "fetch" && action.kind !== "push" && action.kind !== "stash_drop" && action.kind !== "unstage" && warnDirty()) return;
+      if (action.kind !== "fetch" && action.kind !== "push" && action.kind !== "unstage" && warnDirty()) return;
       const production = host?.env_label === "prod";
       let confirmed = false;
       if (production || destructive) {
         confirmed = await askConfirm({
           title: `${label}${production ? ` on PROD — ${host.name}` : ""}?`,
-          body: confirm?.body ?? (action.kind === "discard" ? `This permanently discards the selected file's changes on ${hostId === COMPUTER_ID ? "this computer" : "the server"}. Untracked files are deleted.` : action.kind === "stash_drop" ? "This permanently deletes this stash." : production ? "This operation changes the production repository or its remote." : "This changes the working tree. Uncommitted work may be affected."),
+          body: confirm?.body ?? (action.kind === "discard" ? `This permanently discards the selected file's changes on ${hostId === COMPUTER_ID ? "this computer" : "the server"}. Untracked files are deleted.` : production ? "This operation changes the production repository or its remote." : "This changes the working tree. Uncommitted work may be affected."),
           preview: confirm?.preview ?? `${status.root}\n${label}`,
           typeToConfirm: confirm?.typeToConfirm,
           confirmLabel: label,
@@ -183,7 +183,7 @@ export function GitView({ hostId, visible }: { hostId: string; visible: boolean 
         const output = await api.gitAction(hostId, target, action, confirmed);
         setNotice(output.trim() || `${label} completed.`);
         if (action.kind === "commit") setMessage("");
-        if (action.kind === "discard" || action.kind === "discard_paths" || action.kind === "switch" || action.kind === "create_branch" || action.kind === "pull" || action.kind.startsWith("stash_") && action.kind !== "stash_drop" || action.kind === "abort_merge" || action.kind === "abort_rebase" || action.kind === "continue_rebase" || action.kind === "commit") {
+        if (action.kind === "discard" || action.kind === "discard_paths" || action.kind === "switch" || action.kind === "create_branch" || action.kind === "pull" || action.kind.startsWith("stash_") || action.kind === "abort_merge" || action.kind === "abort_rebase" || action.kind === "continue_rebase" || action.kind === "commit") {
           setSelection(null);
           diffCache.current = null;
         }
@@ -303,7 +303,28 @@ export function GitView({ hostId, visible }: { hostId: string; visible: boolean 
           <div className="flex h-full min-h-0 flex-col border-r border-line bg-panel">
             <div className="flex shrink-0 flex-col gap-2 border-b border-line p-3"><textarea ref={commitInput} rows={1} aria-label="Commit message" value={message} onChange={(event) => setMessage(event.target.value)} placeholder="Commit message" className="max-h-[74px] min-h-[34px] resize-none overflow-y-auto rounded-md border border-line bg-bg px-2 py-1.5 text-xs leading-5 outline-none focus:border-accent-line" /><div className="flex items-center gap-1"><Button className="min-w-0 flex-1" variant="primary" disabled={disabled || (staged.length === 0 && status.operation !== "merge") || conflicts.length > 0 || !message.trim()} onClick={() => void mutate({ kind: "commit", message }, "Commit staged changes")} title="Commit staged changes"><span className="truncate">Commit staged changes</span></Button><IconButton label={viewMode === "tree" ? "Show flat list" : "Show folder tree"} aria-pressed={viewMode === "tree"} className="h-8 w-8 shrink-0" onClick={() => { const next = viewMode === "tree" ? "list" : "tree"; setViewMode(next); try { localStorage.setItem("ui.git.changesView", next); } catch {} }}>{viewMode === "tree" ? <List size={18} className="shrink-0" /> : <ListTree size={18} className="shrink-0" />}</IconButton></div></div>
             <div className="min-h-0 flex-1 overflow-y-auto">{fileList("Staged", staged, true)}{conflicts.length > 0 && fileList("Conflicts", conflicts, false)}{fileList("Changes", changed, false)}{status.files.length === 0 && <div className="p-4 text-xs text-muted">Working tree clean</div>}</div>
-            <details className="group shrink-0 border-t border-line bg-panel2"><summary className="flex min-h-10 cursor-pointer list-none items-center gap-2 px-3 text-xs font-semibold"><ChevronRight size={14} className="transition-transform group-open:rotate-90" />Stashes<span className="text-muted">{status.stashes.length}</span></summary><div className="max-h-[30vh] overflow-y-auto border-t border-line bg-panel"><div className="p-2"><Button className="w-full" disabled={disabled || !!status.operation || status.files.length === 0} onClick={() => void stash()}>Stash changes</Button></div>{status.stashes.map((entry) => <div key={entry.reference} className="border-t border-line p-3"><div className="break-words text-xs"><span className="font-mono text-accent">{entry.reference}</span> {entry.subject}</div><div className="mt-2 flex gap-2">{(["apply", "pop", "drop"] as const).map((kind) => <button key={kind} className="min-h-7 px-1 text-xs text-muted hover:text-text" disabled={disabled || (!!status.operation && kind !== "drop")} onClick={() => void mutate({ kind: `stash_${kind}`, reference: entry.reference, oid: entry.oid }, `${kind[0].toUpperCase() + kind.slice(1)} ${entry.reference}`, kind === "drop")}>{kind[0].toUpperCase() + kind.slice(1)}</button>)}</div></div>)}</div></details>
+            <details className="group shrink-0 border-t border-line bg-panel2">
+              <summary className="flex min-h-10 cursor-pointer list-none items-center gap-2 px-3 text-xs font-semibold">
+                <ChevronRight size={14} className="transition-transform group-open:rotate-90" />
+                Stashes<span className="text-muted">{status.stashes.length}</span>
+              </summary>
+              <div className="max-h-[30vh] overflow-y-auto border-t border-line bg-panel">
+                <div className="p-2">
+                  <Button className="w-full" disabled={disabled || !!status.operation || status.files.length === 0} onClick={() => void stash()}>Stash changes</Button>
+                </div>
+                {status.stashes.map((entry) => (
+                  <div key={entry.reference} className="border-t border-line p-3">
+                    <div className="break-words text-xs"><span className="font-mono text-accent">{entry.reference}</span> {entry.subject}</div>
+                    <button
+                      className="mt-2 min-h-7 px-1 text-xs text-muted hover:text-text"
+                      disabled={disabled || !!status.operation}
+                      title="Apply changes and keep this stash"
+                      onClick={() => void mutate({ kind: "stash_apply", reference: entry.reference, oid: entry.oid }, `Apply ${entry.reference}`)}
+                    >Apply</button>
+                  </div>
+                ))}
+              </div>
+            </details>
           </div>
           </ResizablePanel>
           <div className="flex min-w-0 flex-1 flex-col gap-2 p-3">

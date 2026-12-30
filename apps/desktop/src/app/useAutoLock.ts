@@ -1,25 +1,47 @@
-import { useEffect } from "react";
+import { useLayoutEffect } from "react";
 import { useKeys } from "../stores/keys";
 import { useVault } from "../stores/vault";
 
-/** Lock after Settings › Security › "Lock after" minutes without input (0 = never). The lock shortcut lives in the key dispatcher. */
+/** Check the wall-clock deadline before handling input. Timers can pause during sleep. */
 export function useAutoLock() {
-  useEffect(() => {
+  useLayoutEffect(() => {
     let last = Date.now();
-    const bump = () => (last = Date.now());
-    const timer = setInterval(() => {
+    const unsubscribe = useVault.subscribe((current, previous) => {
+      if (current.status?.unlocked && !previous.status?.unlocked) last = Date.now();
+    });
+
+    function checkDeadline() {
+      const vault = useVault.getState();
       const minutes = useKeys.getState().app.autoLockMin;
-      const unlocked = useVault.getState().status?.unlocked;
-      if (minutes > 0 && unlocked && Date.now() - last > minutes * 60_000) void useVault.getState().lock();
-    }, 15_000);
-    window.addEventListener("mousemove", bump, { passive: true });
-    window.addEventListener("mousedown", bump);
-    window.addEventListener("keydown", bump, true);
+      if (minutes > 0 && vault.status?.unlocked && Date.now() - last >= minutes * 60_000) {
+        void vault.lock();
+        return true;
+      }
+      return false;
+    }
+
+    function onInput(event: Event) {
+      if (checkDeadline()) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
+      last = Date.now();
+    }
+
+    const timer = setInterval(checkDeadline, 15_000);
+    const inputs = ["mousemove", "pointerdown", "mousedown", "click", "keydown", "beforeinput", "paste", "wheel"];
+    for (const type of inputs) window.addEventListener(type, onInput, { capture: true, passive: false });
+    window.addEventListener("focus", checkDeadline);
+    window.addEventListener("pageshow", checkDeadline);
+    document.addEventListener("visibilitychange", checkDeadline);
     return () => {
       clearInterval(timer);
-      window.removeEventListener("mousemove", bump);
-      window.removeEventListener("mousedown", bump);
-      window.removeEventListener("keydown", bump, true);
+      unsubscribe();
+      for (const type of inputs) window.removeEventListener(type, onInput, true);
+      window.removeEventListener("focus", checkDeadline);
+      window.removeEventListener("pageshow", checkDeadline);
+      document.removeEventListener("visibilitychange", checkDeadline);
     };
   }, []);
 }

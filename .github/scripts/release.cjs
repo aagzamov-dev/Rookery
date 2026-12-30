@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const { verifyUpdate } = require('./verify.cjs');
+const { receiptName } = require('../../site/downloads.js');
 const path = require('node:path');
 
 const TARGETS = {
@@ -107,7 +108,7 @@ async function prepare({ github, context, core, platform }) {
   core.setOutput('ready', String(ready));
 }
 // Already published builds through 1.4.1 shipped without detached DMG signatures.
-const needsSignedDmg = (version) => compareVersions(version, '1.4.1') > 0;
+const requiresSignedInstallers = (version) => compareVersions(version, '1.4.1') > 0;
 function universalDmg(names) {
   const images = names.filter((name) => name.endsWith('.dmg'));
   if (images.length !== 1 || !images[0].endsWith('_universal.dmg')) throw new Error('Expected one universal DMG');
@@ -125,7 +126,7 @@ function makeMarker(platform, version, sha, uploaded, signatures, repo) {
   if (platform === 'windows') platforms = { 'windows-x86_64': pick(/_x64-setup\.exe$/) };
   else if (platform === 'macos') {
     const image = universalDmg(uploaded.map(a => a.name));
-    if (needsSignedDmg(version) && !signatures[image + '.sig']?.trim()) throw new Error('Missing signature for DMG');
+    if (requiresSignedInstallers(version) && !signatures[image + '.sig']?.trim()) throw new Error('Missing signature for DMG');
     const update = pick(/\.app\.tar\.gz$/);
     platforms = { 'darwin-aarch64': update, 'darwin-x86_64': update };
   } else if (platform === 'ubuntu') platforms = {
@@ -175,11 +176,28 @@ function validateMarker(marker, platform, release, repo, assetNames) {
     if (!assetNames.has(name) || !assetNames.has(`${name}.sig`)) throw new Error('Incomplete signed build');
   }
   if (!Array.isArray(marker.assets) || !marker.assets.length || marker.assets.some((name) => !assetNames.has(name))) throw new Error('Incomplete installer assets');
-  if (platform === 'macos' && needsSignedDmg(marker.version) && !assetNames.has(universalDmg(marker.assets) + '.sig')) {
+  if (platform === 'macos' && requiresSignedInstallers(marker.version) && !assetNames.has(universalDmg(marker.assets) + '.sig')) {
     throw new Error('Missing DMG signature');
   }
   const bundle = platform === 'windows' ? /\.exe$/ : platform === 'macos' ? /\.(dmg|app\.tar\.gz)$/ : /\.(deb|AppImage)$/;
   if (marker.assets.some((name) => typeof name !== 'string' || /[\\/]/.test(name) || !bundle.test(name))) throw new Error('Unexpected installer asset name');
+}
+// The website selects by suffix from the full release, including assets
+// outside the marker. For each download there must be only one choice.
+function installerChoices(marker, list) {
+  if (!requiresSignedInstallers(marker.version)) return [];
+  const patterns = {
+    windows: [/_x64-setup\.exe$/i],
+    macos: [/\.dmg$/i],
+    ubuntu: [/\.deb$/i, /\.AppImage$/i],
+  };
+  return patterns[marker.platform].map(pattern => {
+    const matches = list.filter(asset => pattern.test(asset.name));
+    if (matches.length !== 1 || !marker.assets.includes(matches[0].name)) {
+      throw new Error(`Ambiguous installer for ${marker.platform}`);
+    }
+    return matches[0];
+  });
 }
 function uploadedAssetNames(list) {
   return new Set(list.filter((asset) => asset.state === 'uploaded').map((asset) => asset.name));
@@ -238,7 +256,8 @@ async function completedPlatforms(github, repo, source, verifyAsset) {
   for (const platform of Object.keys(TARGETS)) {
     const marker = await readReadyMarker(github, repo, source, platform, assetsOnRelease);
     if (!marker) continue;
-    if (platform === 'macos' && needsSignedDmg(marker.version)) {
+    const installers = installerChoices(marker, list);
+    if (platform === 'macos' && requiresSignedInstallers(marker.version)) {
       const image = universalDmg(marker.assets);
       const signature = await readBytes(github, repo, list.find(a => a.name === image + '.sig'));
       await verifyAsset(list.find(a => a.name === image), signature.toString('utf8').trim(), marker.version);
@@ -249,7 +268,7 @@ async function completedPlatforms(github, repo, source, verifyAsset) {
       if (signature.toString('utf8').trim() !== entry.signature.trim()) throw new Error(`Signature does not match marker: ${name}`);
       await verifyAsset(list.find((asset) => asset.name === name), entry.signature.trim(), marker.version);
     }
-    result.push({ marker, list, source });
+    result.push({ marker, list, source, installers });
   }
   return result;
 }
@@ -316,7 +335,10 @@ async function publish({ github, context, verify = verifyUpdate }) {
     for (const source of group) completed.push(...await completedPlatforms(github, repo, source, verifyAsset));
     if (!completed.length) continue;
     for (const platform of completed) await consolidatePlatform(github, repo, release, platform);
-    const markers = (await completedPlatforms(github, repo, release, verifyAsset)).map(({ marker }) => ({ ...marker, notes: release.body }));
+    // Consolidation assigns new asset IDs. Only the verified canonical copies
+    // should enable first installs, even when a late build is already public.
+    const verifiedPlatforms = await completedPlatforms(github, repo, release, verifyAsset);
+    const markers = verifiedPlatforms.map(({ marker }) => ({ ...marker, notes: release.body }));
     const version = versionOf(release.tag_name);
     const older = releases.filter((r) => !r.draft && !r.prerelease && versionOf(r.tag_name) && compareVersions(versionOf(r.tag_name), version) < 0)
       .sort((a, b) => compareVersions(versionOf(b.tag_name), versionOf(a.tag_name)));
@@ -335,6 +357,14 @@ async function publish({ github, context, verify = verifyUpdate }) {
     }
     const manifests = manifestsFor(markers, previous);
     for (const [name, manifest] of Object.entries(manifests)) await putJson(github, repo, release, name, manifest);
+    for (const { installers, list } of verifiedPlatforms) {
+      for (const file of installers) {
+        const signature = list.find(a => a.name === file.name + '.sig');
+        const receipt = receiptName(version, file, signature);
+        if (!receipt) throw new Error('Missing verified installer asset IDs');
+        await putJson(github, repo, release, receipt, { version, installer: file.id, signature: signature.id });
+      }
+    }
     const newerPublished = releases.some((r) => !r.draft && !r.prerelease && versionOf(r.tag_name) && compareVersions(versionOf(r.tag_name), version) > 0);
     await github.rest.repos.updateRelease({ ...repo, release_id: release.id, draft: false, make_latest: newerPublished ? 'false' : 'true' });
     release.draft = false;

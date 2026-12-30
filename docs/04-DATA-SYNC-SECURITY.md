@@ -58,7 +58,7 @@ Migrations with `rusqlite_migration`; schema version stored in `settings`.
 - Settings → Security → Change PIN requires the current PIN or master password. Forgot PIN on the lock screen resets it with the master password in one verified operation. Existing PINs cannot be replaced through the first-run setup command. Failed verification or keychain writes preserve the previous lock state and PIN; current-PIN attempts use the same cooldown/disable policy as unlocking.
 - 4–6 digits (user choice). Auto-submit on last digit; no Enter; autofocus on show.
 - Attempts: 5 wrong → 30 s cooldown; 10 wrong → PIN entry disabled, master password required and PIN must be set again. Counter stored in keychain item metadata (not editable by deleting a file).
-- The idle timer defaults to 10 minutes. The workspace and its modal dialogs hide immediately when locking starts. The user can retry a failed lock while the workspace stays covered. Unlock becomes available after cleanup. Check OS sleep and lock behavior separately on each desktop platform.
+- The idle timer defaults to 10 minutes. The workspace and its modal dialogs hide immediately when locking starts. The user can retry a failed lock while the workspace stays covered. Unlock becomes available after cleanup. When a suspended window resumes, focus, page visibility and input events check the idle deadline before accepting activity. The first input after expiry is blocked. A successful unlock starts a fresh interval. OS screen locking is separate from this timer.
 
 ### 2.4 Threat notes
 - Memory: secrets wrapped in `zeroize`/`secrecy` types; terminal buffers are not secret.
@@ -147,7 +147,7 @@ plaintext = { format:"rookery-data", version:1, groups, hosts, identities (+ the
 - The user picks a folder that Google Drive for desktop / OneDrive / Dropbox syncs: the same folder on each computer.
 - Each device writes its own `rookery-<device-name>-<id8>.rookerybackup`. A new file is written to an exclusively created sibling and renamed after a successful write. Backup publication and reading share a 64 MiB limit.
 - Sync scans candidate files, checks their headers and merges changed peer backups. The device publishes when its revision changes or its own file is missing. Login and database connection edits advance the individual record version even if it came from a peer with a faster clock. The sync revision includes every credential record ID and version. A newer unrelated record cannot hide password changes.
-- **Auto sync** checks every 10 seconds when enabled and configured. It reads local candidates before comparing timestamps. The cloud app handles network transport.
+- **Auto sync** checks every 10 seconds when enabled and configured. It compares a digest of the peer file bytes it already reads. This detects a replacement even if its size and timestamp stay the same, at the cost of hashing each candidate. The cloud app handles network transport.
 - Renaming a device leaves its old file intact. Sync ignores other copies bearing its own device ID and preserves manual archives and cloud conflict copies.
 - After a merge the UI reloads hosts, snippets, shortcuts and dashboard settings. The title bar briefly shows "Synced · 3 added".
 

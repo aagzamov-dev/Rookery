@@ -19,7 +19,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -29,6 +29,7 @@ use parking_lot::Mutex;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 use zeroize::Zeroizing;
 
@@ -495,12 +496,6 @@ fn default_device_name() -> String {
         .unwrap_or_else(|| "This device".into())
 }
 
-fn mtime(path: &Path) -> Option<(u64, u64)> {
-    let m = std::fs::metadata(path).ok()?;
-    let t = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
-    Some((t, m.len()))
-}
-
 // ------------------------------------------------------------------- engine
 
 #[derive(Default)]
@@ -509,8 +504,8 @@ struct State {
     last_error: Option<String>,
     last_summary: Option<MergeSummary>,
     peers: Vec<SyncPeer>,
-    /// Peer files already merged, by (mtime, size).
-    seen: HashMap<PathBuf, (u64, u64)>,
+    /// Content digests of peer files already merged.
+    seen: HashMap<PathBuf, [u8; 32]>,
     /// Data revision written to our own file.
     pushed: Option<String>,
 }
@@ -772,6 +767,7 @@ impl Backup {
         let mut total = MergeSummary::default();
         let mut merged_any = false;
         let mut peers = Vec::new();
+        let mut seen_paths = HashSet::new();
         for entry in std::fs::read_dir(folder)? {
             let path = entry?.path();
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
@@ -784,8 +780,9 @@ impl Backup {
                 // Renamed exports and cloud conflict copies can carry our device ID.
                 continue;
             }
-            let stamp = mtime(&path);
-            let unchanged = stamp.is_some() && self.state.lock().seen.get(&path) == stamp.as_ref();
+            // A cloud client can replace a file without changing its timestamp or size.
+            let digest = Sha256::digest(&bytes).into();
+            let unchanged = self.state.lock().seen.get(&path) == Some(&digest);
             let mut peer = SyncPeer {
                 device_id: header.device_id.clone(),
                 device_name: header.device_name.clone(),
@@ -801,22 +798,25 @@ impl Backup {
                             total.updated += sum.updated;
                             total.deleted += sum.deleted;
                             total.notes.extend(sum.notes);
-                            if let Some(s) = stamp {
-                                self.state.lock().seen.insert(path.clone(), s);
-                            }
+                            self.state.lock().seen.insert(path.clone(), digest);
                         }
                         Err(e) => peer.error = Some(e.to_string()),
                     },
                     Err(Error::WrongPassword) => peer.error = Some("uses a different sync password".into()),
                     Err(e) => peer.error = Some(e.to_string()),
                 }
-            } else if let Some(prev) = self.state.lock().peers.iter().find(|p| p.device_id == header.device_id) {
-                peer.error = prev.error.clone();
+            }
+            if peer.error.is_none() {
+                seen_paths.insert(path);
             }
             peers.push(peer);
         }
         peers.sort_by(|a, b| a.device_name.cmp(&b.device_name));
-        self.state.lock().peers = peers;
+        {
+            let mut state = self.state.lock();
+            state.peers = peers;
+            state.seen.retain(|path, _| seen_paths.contains(path));
+        }
         // Push: our file, when our data changed (or it is missing).
         let rev = self.db.data_revision()?;
         let need = force_push || !own_path.exists() || self.state.lock().pushed.as_deref() != Some(rev.as_str());
@@ -828,7 +828,7 @@ impl Backup {
         Ok(merged_any.then_some(total))
     }
 
-    /// Auto-sync: every few seconds, cheap checks (file times, one revision query).
+    /// Auto-sync: compare peer file contents and check the local data revision every few seconds.
     pub async fn run_scheduler(self: Arc<Self>) {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1295,6 +1295,75 @@ mod tests {
         assert_eq!(core.backup.inspect_file(&destination, None).unwrap().device_name, "After");
         assert_eq!(std::fs::read(&previous).unwrap(), original);
         assert_eq!(std::fs::read(&archive).unwrap(), original);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn independent_sync_folders_merge_replaced_peer_file_and_preserve_conflict_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let device = |name: &str| {
+            let folder = tmp.path().join(format!("{name}-cloud"));
+            std::fs::create_dir(&folder).unwrap();
+            let core = crate::Core::init(tmp.path().join(name)).unwrap();
+            core.vault.lock().create("test master password").unwrap();
+            core.backup.set_password("test sync password").unwrap();
+            core.backup.set_config(Some(folder.to_string_lossy().into()), false, name.into()).unwrap();
+            (core, folder)
+        };
+        let (pc, pc_cloud) = device("PC");
+        let (laptop, laptop_cloud) = device("Laptop");
+        let key = "sync.test.theme";
+        let set_theme = |value: &str, updated_at| {
+            pc.db.put_setting(&SettingRecord { key: key.into(), value: value.into(), updated_at }).unwrap();
+        };
+
+        set_theme("blue", 10);
+        pc.backup.sync_now(false).await.unwrap();
+        let pc_file = std::fs::read_dir(&pc_cloud).unwrap().next().unwrap().unwrap().path();
+        let peer_file = laptop_cloud.join(pc_file.file_name().unwrap());
+        std::fs::copy(&pc_file, &peer_file).unwrap();
+        let modified = std::fs::metadata(&peer_file).unwrap().modified().unwrap();
+        let initial = std::fs::read(&peer_file).unwrap();
+        laptop.db.set_setting("sync.test.shortcut", &"laptop-only").unwrap();
+        laptop.backup.sync_now(false).await.unwrap();
+        assert_eq!(laptop.db.get_setting::<String>(key).unwrap().as_deref(), Some("blue"));
+        let laptop_file = std::fs::read_dir(&laptop_cloud).unwrap().map(|entry| entry.unwrap().path())
+            .find(|path| path != &peer_file).unwrap();
+        let laptop_publication = std::fs::read(&laptop_file).unwrap();
+
+        set_theme("pink", 20);
+        pc.backup.sync_now(false).await.unwrap();
+        let replacement = std::fs::read(&pc_file).unwrap();
+        assert_eq!(initial.len(), replacement.len(), "fixture must keep the backup file size");
+        assert_ne!(initial, replacement);
+
+        // Model a cloud client retaining the older version under a conflict name,
+        // then delivering a same-size update with the original timestamp.
+        let conflict_name = format!("{} (conflicted copy).{EXTENSION}", pc_file.file_stem().unwrap().to_string_lossy());
+        let laptop_conflict = laptop_cloud.join(&conflict_name);
+        let pc_conflict = pc_cloud.join(&conflict_name);
+        std::fs::rename(&peer_file, &laptop_conflict).unwrap();
+        std::fs::copy(&laptop_conflict, &pc_conflict).unwrap();
+        std::fs::copy(&pc_file, &peer_file).unwrap();
+        File::options().write(true).open(&peer_file).unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+        assert_eq!(std::fs::metadata(&peer_file).unwrap().modified().unwrap(), modified);
+
+        let status = laptop.backup.sync_now(false).await.unwrap();
+        assert_eq!(laptop.db.get_setting::<String>(key).unwrap().as_deref(), Some("pink"));
+        assert_eq!(status.peers.len(), 2);
+        assert!(status.peers.iter().all(|peer| peer.device_name == "PC" && peer.error.is_none()));
+
+        let laptop_on_pc = pc_cloud.join(laptop_file.file_name().unwrap());
+        std::fs::write(&laptop_on_pc, &laptop_publication).unwrap();
+        let status = pc.backup.sync_now(true).await.unwrap();
+        assert_eq!(status.peers.len(), 1);
+        assert_eq!(status.peers[0].device_name, "Laptop");
+        assert_eq!(pc.db.get_setting::<String>(key).unwrap().as_deref(), Some("pink"));
+        assert_eq!(pc.db.get_setting::<String>("sync.test.shortcut").unwrap().as_deref(), Some("laptop-only"));
+        assert_eq!(std::fs::read(&laptop_conflict).unwrap(), initial);
+        assert_eq!(std::fs::read(&pc_conflict).unwrap(), initial);
+        assert_eq!(std::fs::read(&peer_file).unwrap(), replacement);
+        assert_eq!(std::fs::read(&laptop_on_pc).unwrap(), laptop_publication);
     }
 
     #[test]

@@ -337,6 +337,8 @@ fn migrate_legacy_db(dir: &Path) -> Result<()> {
             "Could not migrate {} ({e}). Keep the legacy database and its logs together, close any older copy of Rookery, and retry.",
             legacy.display(),
         )))?;
+        #[cfg(test)]
+        interrupt_legacy_migration_at(LegacyMigrationTestPhase::AfterPublication);
     }
     // Remember which path is authoritative even if the current database later
     // goes missing. The retained legacy database is only a recovery copy.
@@ -381,6 +383,8 @@ fn copy_legacy_database(dir: &Path, legacy: &Path, current: &Path) -> Result<()>
         destination.pragma_update(None, "journal_mode", "DELETE")?;
         drop(destination);
         std::fs::OpenOptions::new().write(true).open(&staged)?.sync_all()?;
+        #[cfg(test)]
+        interrupt_legacy_migration_at(LegacyMigrationTestPhase::BeforePublication);
 
         // Publish a complete file without replacing a concurrent startup's copy.
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -397,6 +401,25 @@ fn copy_legacy_database(dir: &Path, legacy: &Path, current: &Path) -> Result<()>
         tracing::warn!("could not remove migration staging directory {}: {e}", stage.display());
     }
     result
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LegacyMigrationTestPhase {
+    BeforePublication,
+    AfterPublication,
+}
+
+#[cfg(test)]
+thread_local! {
+    static INTERRUPT_LEGACY_MIGRATION: std::cell::Cell<Option<LegacyMigrationTestPhase>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn interrupt_legacy_migration_at(phase: LegacyMigrationTestPhase) {
+    if INTERRUPT_LEGACY_MIGRATION.get() == Some(phase) {
+        std::process::exit(84);
+    }
 }
 
 pub fn new_id() -> String {
@@ -788,5 +811,73 @@ mod tests {
         assert!(Core::init(tmp.path()).is_err());
         assert_eq!(std::fs::read(&current).unwrap(), current_bytes);
         assert_eq!(std::fs::read(&old_wal).unwrap(), b"orphaned write-ahead log");
+    }
+
+    #[test]
+    fn legacy_db_migration_restarts_after_abrupt_exit_at_publication_boundaries() {
+        for (phase, published) in [("before", false), ("after", true)] {
+            let tmp = tempfile::Builder::new().prefix("rookery-migration-crash-").tempdir().unwrap();
+            let legacy = tmp.path().join(LEGACY_DB_FILE);
+            let current = tmp.path().join(DB_FILE);
+            let marker = tmp.path().join(LEGACY_DB_MIGRATED);
+            db::Db::open(&legacy).unwrap().set_setting("migration.test", &"checkpointed").unwrap();
+            let writer = rusqlite::Connection::open(&legacy).unwrap();
+            writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+            writer.execute(
+                "UPDATE settings SET value_json = ?1 WHERE key = 'migration.test'",
+                [r#""committed in WAL""#],
+            ).unwrap();
+            let wal = tmp.path().join("rook.db-wal");
+            let legacy_bytes = std::fs::read(&legacy).unwrap();
+            let wal_bytes = std::fs::read(&wal).unwrap();
+            assert!(wal_bytes.len() > 32);
+
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::legacy_db_migration_crash_child"])
+                .current_dir(tmp.path())
+                .env("ROOKERY_TEST_MIGRATION_CRASH", phase)
+                .output().unwrap();
+            assert_eq!(child.status.code(), Some(84), "{phase}: {}", String::from_utf8_lossy(&child.stdout));
+            assert_eq!(current.exists(), published);
+            assert!(!marker.exists());
+            let stages: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().map(|entry| entry.unwrap())
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(".rookery.db-migration-")).collect();
+            assert_eq!(stages.len(), usize::from(!published));
+            assert_eq!(std::fs::read(&legacy).unwrap(), legacy_bytes);
+            assert_eq!(std::fs::read(&wal).unwrap(), wal_bytes);
+
+            if published {
+                // The published snapshot stays authoritative even if the old app
+                // commits to the legacy WAL before Rookery writes its marker.
+                writer.execute(
+                    "UPDATE settings SET value_json = ?1 WHERE key = 'migration.test'",
+                    [r#""committed after publication""#],
+                ).unwrap();
+            }
+            let recovery_wal = std::fs::read(&wal).unwrap();
+            let core = Core::init(tmp.path()).unwrap();
+            assert_eq!(core.db.get_setting::<String>("migration.test").unwrap().as_deref(), Some("committed in WAL"));
+            assert!(marker.is_file());
+            assert_eq!(std::fs::read(&legacy).unwrap(), legacy_bytes);
+            assert_eq!(std::fs::read(&wal).unwrap(), recovery_wal);
+            for stage in stages {
+                assert!(stage.path().join(DB_FILE).is_file());
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_db_migration_crash_child() {
+        let Ok(phase) = std::env::var("ROOKERY_TEST_MIGRATION_CRASH") else { return };
+        let boundary = match phase.as_str() {
+            "before" => LegacyMigrationTestPhase::BeforePublication,
+            "after" => LegacyMigrationTestPhase::AfterPublication,
+            _ => panic!("unexpected migration crash boundary"),
+        };
+        let cwd = std::env::current_dir().unwrap();
+        assert!(cwd.file_name().unwrap().to_string_lossy().starts_with("rookery-migration-crash-"));
+        INTERRUPT_LEGACY_MIGRATION.set(Some(boundary));
+        let result = migrate_legacy_db(&cwd);
+        panic!("migration returned before reaching the interruption: {result:?}");
     }
 }
