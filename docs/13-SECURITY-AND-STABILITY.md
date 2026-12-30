@@ -156,7 +156,20 @@ The probe recorded the 30-second Dashboard timer, document visibility and focus.
 | Hidden, baseline | 1 | 0.07, 0.07 | 716,344 and 711,660 |
 | Hidden, current | 0 | 0.04, 0.05 | 720,040 and 717,328 |
 
-Both current runs cancelled the timer when hidden and scheduled exactly one new timer when restored. Hidden CPU fell by only two or three 10 ms accounting ticks. The runs establish timer behavior, with no clear improvement in foreground CPU or memory. Hardware rendering, Windows WebView2 and macOS WKWebView performance remain unmeasured.
+Both current runs cancelled the timer when hidden and scheduled exactly one new timer when restored. Hidden CPU fell by only two or three 10 ms accounting ticks. The runs establish timer behavior, with no clear improvement in foreground CPU or memory.
+
+#### Hardware rendering on Linux
+
+The same native binary and Dashboard variants ran in a private headless Gamescope 3.17 session with Xwayland and a Radeon RX 580 on Mesa 26.3.3. The order was current, baseline, baseline, current. Each focused and hidden sample lasted 38 seconds. Both Rookery and the WebKit web process accumulated AMD graphics engine time while focused, verified through Linux DRM client counters. The table sums their graphics time and excludes the compositor. CPU and RSS use the same process scope as the software-rendered comparison.
+
+| Window state and version | Dashboard ticks per run | CPU seconds | Peak summed RSS KiB | Graphics engine ms |
+|---|---:|---:|---:|---:|
+| Focused, baseline | 1 | 0.53, 0.48 | 552,784 and 558,228 | 495.78, 473.61 |
+| Focused, current | 1 | 0.50, 0.49 | 549,324 and 558,716 | 482.55, 482.92 |
+| Hidden, baseline | 1 | 0.09, 0.06 | 542,336 and 546,684 | 0, 0 |
+| Hidden, current | 0 | 0.06, 0.06 | 541,140 and 548,112 | 0, 0 |
+
+Both current runs resumed exactly one timer after restore. The measurements confirm the hidden callback was removed. They show no consistent CPU, memory or graphics savings.
 
 #### Repeatable native timer probe
 
@@ -199,7 +212,7 @@ A loopback server accepted TCP and withheld the SSH greeting. Before the fix, ca
 
 On a shared connection, a delayed channel confirmation previously left a channel open beyond the two-second test limit. The client now keeps an owner for the pending request. If confirmation arrives after cancellation, the owner closes the channel without sending the command. The test then completes another search on the same connection. Only one search can open a channel at a time per host. A server that never replies can delay later searches until the transport closes. Already running searches can continue streaming.
 
-A portable test holds a child process's input open and checks for output EOF on cancellation. Linux passed this check and the Unix descendant test. Windows still relies on direct child cleanup. Run the portable check on a Windows runner before claiming Windows coverage of this change.
+A portable test holds a child process's input open and checks for output EOF on cancellation. [Windows CI on 48ea896](https://github.com/aagzamov-dev/Rookery/actions/runs/52764806754/job/163314406887) passed the direct-child regression. [Linux CI](https://github.com/aagzamov-dev/Rookery/actions/runs/52764806754/job/163314406754) passed that test, the Unix descendant test and all five SSH recovery cases. Windows coverage only establishes direct child cleanup.
 
 ### First Linux baseline
 
