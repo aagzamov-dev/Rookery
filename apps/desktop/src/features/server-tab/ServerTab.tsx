@@ -367,15 +367,20 @@ function ConnectionBanner({ hostId, host, cached, onEditHost }: { hostId: string
   const err = useSessions((s) => s.errors[hostId]);
   const attaching = useSessions((s) => s.attaching[hostId]);
   const attach = useSessions((s) => s.attach);
-  const detach = useSessions((s) => s.detach);
   const clearError = useSessions((s) => s.clearError);
   const [busy, setBusy] = useState(false);
   const [trustErr, setTrustErr] = useState<string | null>(null);
 
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
   const retry = async () => {
+    if (!mounted.current) return;
     clearError(hostId);
-    await detach(hostId);
-    await attach(hostId);
+    await attach(hostId, true);
   };
 
   if (err?.kind === "unknown_host_key" || err?.kind === "host_key_changed") {
@@ -478,7 +483,6 @@ function Waiting({ hostId }: { hostId: string }) {
   const attaching = useSessions((s) => s.attaching[hostId]);
   const err = useSessions((s) => s.errors[hostId]);
   const attach = useSessions((s) => s.attach);
-  const detach = useSessions((s) => s.detach);
   const clearError = useSessions((s) => s.clearError);
   const busy = attaching || info?.state === "connecting" || info?.state === "reconnecting";
   return (
@@ -496,8 +500,7 @@ function Waiting({ hostId }: { hostId: string }) {
               onClick={async () => {
                 useTabs.getState().setDeferred(hostId, false);
                 clearError(hostId);
-                await detach(hostId);
-                await attach(hostId);
+                await attach(hostId, true);
               }}
             >
               Connect

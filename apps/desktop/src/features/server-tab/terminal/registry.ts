@@ -55,6 +55,9 @@ interface Entry {
   lineBuf: string | null;
   /** Input waiting for the channel to open. */
   pending: string;
+  /** One IPC write at a time. Never carry buffered input into another channel. */
+  writing?: { next: string; bytes: number };
+  overflow?: boolean;
   /** Long-command notification: when Enter was pressed and what was typed. */
   cmdStart: number | null;
   cmdText: string | null;
@@ -80,6 +83,13 @@ const decodeB64 = (b64: string) => {
   return out;
 };
 
+const MAX_INPUT_BYTES = 1024 * 1024;
+const encoder = new TextEncoder();
+function inputBytes(data: string) {
+  if (data.length > MAX_INPUT_BYTES) return Infinity;
+  return data.length === 1 && data.charCodeAt(0) < 128 ? 1 : encoder.encode(data).length;
+}
+
 const PRINTABLE = /^[^\x00-\x1f\x7f]+$/;
 const SUDO_PROMPT = /\[sudo[^\]\n]*\][^\r\n]*:\s*$/;
 /** A command line that runs sudo. */
@@ -104,7 +114,11 @@ class TerminalRegistry {
 
   constructor() {
     useVault.subscribe((s, prev) => {
-      if (prev.status?.unlocked && !s.status?.unlocked) useTermUi.getState().setBroadcast("off", null);
+      if (prev.status?.unlocked && !s.status?.unlocked) {
+        useTermUi.getState().setBroadcast("off", null);
+        this.queued.clear();
+        for (const e of this.byKey.values()) this.discardUnsent(e);
+      }
     });
     useTabs.subscribe((s, prev) => {
       if (s.deferred[COMPUTER_ID] !== prev.deferred[COMPUTER_ID]) this.stopBroadcastFor(COMPUTER_ID);
@@ -130,8 +144,8 @@ class TerminalRegistry {
         }
       }
       for (const entry of this.byKey.values()) {
-        if (!entry.local && entry.pending && interrupted(entry.hostId)) {
-          this.clearInput(entry);
+        if (!entry.local && (entry.pending || entry.writing?.next) && interrupted(entry.hostId)) {
+          this.discardUnsent(entry);
           this.inputRejected();
         }
       }
@@ -163,6 +177,7 @@ class TerminalRegistry {
   }
 
   private queueBeforeMount(key: string, text: string) {
+    if (useVault.getState().status?.unlocked === false) return;
     const owner = Object.entries(useTabs.getState().views).find(([, view]) => view.terminals.some((slot) => slot.key === key));
     if (!owner) return;
     const [hostId] = owner;
@@ -175,7 +190,13 @@ class TerminalRegistry {
       this.inputRejected();
       return;
     }
-    this.queued.set(key, { hostId, text: (this.queued.get(key)?.text ?? "") + text });
+    const combined = (this.queued.get(key)?.text ?? "") + text;
+    if (hostId !== COMPUTER_ID && inputBytes(combined) > MAX_INPUT_BYTES) {
+      this.queued.delete(key);
+      notify("Terminal input too large", "Queued input was discarded. Send less than 1 MiB at a time.");
+      return;
+    }
+    this.queued.set(key, { hostId, text: combined });
   }
 
   setAliasHandler(h: AliasHandler) {
@@ -289,7 +310,8 @@ class TerminalRegistry {
     }
 
     term.onData((data) => {
-      if (term.options.disableStdin) return;
+      if (term.options.disableStdin || useVault.getState().status?.unlocked === false) return;
+      if (entry.overflow && data !== "\x03") return;
       if (entry.blockInput && (!entry.exited || entry.lost)) return;
       if (!entry.local && !entry.exited && useSessions.getState().byHost[hostId]?.state !== "connected") return;
       if (entry.exited) {
@@ -381,6 +403,7 @@ class TerminalRegistry {
   }
 
   private canInput(e: Entry) {
+    if (useVault.getState().status?.unlocked === false) return false;
     if (e.hostId === COMPUTER_ID) {
       const { loaded, app } = useKeys.getState();
       if (!loaded || !app.showThisComputer || useTabs.getState().deferred[COMPUTER_ID]) return false;
@@ -388,25 +411,71 @@ class TerminalRegistry {
     return !e.term.options.disableStdin && (e.local || useSessions.getState().byHost[e.hostId]?.state === "connected");
   }
 
-  private write(e: Entry, data: string) {
-    if (!e.termId || !this.canInput(e)) return;
-    if (e.local) void api.localTermWrite(e.termId, data);
-    else {
-      const id = e.termId;
-      void api.termWrite(id, data).catch((error) => {
-        // The backend removes the ID before publishing TermExit. A rejected
-        // write cannot distinguish a clean exit from a dropped transport.
-        if (e.termId === id && asCoreError(error).kind !== "not_found") {
-          notify("Terminal write failed", "Check the terminal before trying again.");
-        }
-      });
+  private discardUnsent(e: Entry) {
+    if (e.writing) e.writing.next = "";
+    if (e.pending || e.writing) {
+      e.pending = "";
+      e.queuedCmd = null;
+      e.cmdStart = null;
+      e.cmdText = null;
+      e.lineBuf = null;
     }
+  }
+
+  private overflow(e: Entry) {
+    this.stopBroadcastFor(e.hostId);
+    this.discardUnsent(e);
+    e.queuedCmd = null;
+    e.cmdStart = null;
+    e.cmdText = null;
+    e.lineBuf = null;
+    e.overflow = true;
+    e.term.write("\r\n[Input buffer full. Input discarded. Press Ctrl+C to interrupt and resume typing.]\r\n");
+  }
+
+  private write(e: Entry, data: string) {
+    if (!e.termId || !this.canInput(e) || !data) return;
+    if (e.local) {
+      void api.localTermWrite(e.termId, data);
+      return;
+    }
+    if (e.overflow && data !== "\x03") return;
+    const bytes = inputBytes(data);
+    if (bytes + (e.writing?.bytes ?? 0) > MAX_INPUT_BYTES) {
+      this.overflow(e);
+      return;
+    }
+    if (e.writing) {
+      e.writing.next += data;
+      e.writing.bytes += bytes;
+      return;
+    }
+
+    const id = e.termId;
+    const clearingOverflow = e.overflow;
+    const write = { next: "", bytes };
+    e.writing = write;
+    void api.termWrite(id, data).then(() => {
+      if (e.writing !== write) return;
+      e.writing = undefined;
+      if (clearingOverflow) e.overflow = false;
+      if (write.next) this.write(e, write.next);
+    }, (error) => {
+      if (e.writing !== write) return;
+      e.writing = undefined;
+      const failure = asCoreError(error);
+      if (failure.message === "terminal input queue is full") this.overflow(e);
+      else if (failure.kind !== "not_found") notify("Terminal write failed", "Check the terminal before trying again.");
+    });
   }
 
   private send(e: Entry, data: string) {
     if (e.term.options.disableStdin) return;
     if (e.termId) this.write(e, data);
-    else if (!e.blockInput) e.pending += data;
+    else if (!e.blockInput) {
+      if (!e.local && inputBytes(e.pending + data) > MAX_INPUT_BYTES) this.overflow(e);
+      else if (!e.overflow) e.pending += data;
+    }
   }
 
   private inBroadcastScope(hostId: string) {
@@ -420,7 +489,7 @@ class TerminalRegistry {
   }
 
   private broadcastMember(e: Entry) {
-    return e.termId && !e.exited && !e.blockInput && this.inBroadcastScope(e.hostId) && this.canInput(e);
+    return e.termId && !e.exited && !e.blockInput && !e.overflow && this.inBroadcastScope(e.hostId) && this.canInput(e);
   }
 
   private broadcastFrom(src: Entry, data: string) {
@@ -523,9 +592,20 @@ class TerminalRegistry {
     }
   }
 
-  markEventGap() {
+  async markEventGap() {
+    const channels = [...this.byTermId.keys()];
+    if (!channels.length) return;
     for (const entry of this.byTermId.values()) {
       entry.term.write("\r\n\x1b[33m[Output gap: application events were missed. Refresh the terminal display if needed.]\x1b[0m\r\n");
+    }
+    // Only reconcile IDs that existed before the snapshot. A replacement shell
+    // can open while IPC is pending, and a clean exit must never auto-restart.
+    const status = await api.termStatus().catch(() => null);
+    if (!status) return;
+    const active = new Set(status.active);
+    const retryable = new Set(status.retryable);
+    for (const id of channels) {
+      if (!active.has(id)) this.onExit(id, null, retryable.has(id) ? "connection lost" : "exit status unknown");
     }
   }
 
@@ -566,6 +646,8 @@ class TerminalRegistry {
 
   private clearInput(e: Entry) {
     e.blockInput = true;
+    e.writing = undefined;
+    e.overflow = false;
     e.pending = "";
     e.queuedCmd = null;
     e.cmdStart = null;
@@ -576,7 +658,7 @@ class TerminalRegistry {
   }
 
   private recover(e: Entry) {
-    if (e.lost && e.visible && hostAutoReconnect(e.hostId) &&
+    if (e.lost && e.visible && useVault.getState().status?.unlocked !== false && hostAutoReconnect(e.hostId) &&
         useSessions.getState().byHost[e.hostId]?.state === "connected") {
       void this.connect(e);
     }
@@ -615,7 +697,7 @@ class TerminalRegistry {
       e.term.paste(text);
       e.lineBuf = null;
     } else if (e) {
-      if (!e.blockInput) e.pending += text;
+      this.send(e, text);
     } else {
       this.queueBeforeMount(key, text);
     }
@@ -625,6 +707,7 @@ class TerminalRegistry {
   sendRaw(key: string, data: string) {
     const e = this.byKey.get(key);
     if (!e || !this.canInput(e) || e.blockInput) return;
+    if (e.overflow && data !== "\x03") return;
     trackLine(e, data);
     this.send(e, data);
     this.broadcastFrom(e, data);
@@ -635,7 +718,7 @@ class TerminalRegistry {
     const raw = command.replace(/\r?\n/g, "\r") + "\r";
     const e = this.byKey.get(key);
     if (e) {
-      if (!this.canInput(e) || e.blockInput) return;
+      if (!this.canInput(e) || e.blockInput || e.overflow) return;
       e.cmdStart = Date.now();
       e.cmdText = command.split("\n")[0];
       this.send(e, raw);
@@ -847,6 +930,7 @@ class TerminalRegistry {
     this.queued.delete(key);
     if (!e) return;
     this.byKey.delete(key);
+    this.clearInput(e);
     if (e.termId) {
       this.stopBroadcastFor(e.hostId);
       this.byTermId.delete(e.termId);
@@ -867,7 +951,7 @@ class TerminalRegistry {
 function trackLine(e: Entry, data: string) {
   if (data === "\r" || data === "\x03" || data === "\x15" || data === "\x04") e.lineBuf = "";
   else if (data === "\x7f" || data === "\b") e.lineBuf = e.lineBuf === null ? null : e.lineBuf.slice(0, -1);
-  else if (PRINTABLE.test(data)) e.lineBuf = e.lineBuf === null ? null : e.lineBuf + data;
+  else if (PRINTABLE.test(data)) e.lineBuf = e.lineBuf === null || e.lineBuf.length + data.length > MAX_INPUT_BYTES ? null : e.lineBuf + data;
   else e.lineBuf = null; // escape sequences (arrows, history), Tab completion, multi-line input
 }
 

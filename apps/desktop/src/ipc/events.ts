@@ -157,7 +157,8 @@ async function recoverImports() {
 }
 
 async function recoverEventLoss(count: number) {
-  terminalRegistry.markEventGap();
+  void terminalRegistry.markEventGap();
+  void useSessions.getState().refreshAfterGap().catch(() => {});
   // A failed refresh in one service must not prevent the others from recovering.
   void fileRecovery.refresh(recoverTransfers);
   void imageRecovery.refresh(recoverImports);
@@ -171,7 +172,6 @@ async function recoverEventLoss(count: number) {
     useSql.setState((state) => ({ runs: Object.fromEntries(Object.entries(state.runs).map(([id, run]) => [id, pending.includes(id) && !active.has(id) ? { ...run, finished: true } : run])) }));
     for (const state of await api.sqlSessionStates()) if (state.type === "sql_session") useSql.getState().onSession(state);
     await Promise.all([useSync.getState().load(), useBackup.getState().load()]);
-    for (const info of await api.sessionsAll()) useSessions.getState().setInfo(info);
   } catch {
     useSql.setState((state) => ({ sessions: Object.fromEntries(Object.entries(state.sessions).map(([id, session]) => [id, { ...session, state: "lost", message: "Status could not be refreshed. Reconnect before continuing." }])) }));
   }

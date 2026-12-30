@@ -51,15 +51,49 @@ Preserve standard SSH and tmux, existing identities and user settings. Never aut
 | SQLite migration | A disposable QEMU guest rebooted after abrupt cuts before rename, after rename and after directory sync. All recovered committed WAL data, passed integrity checks and preserved the source DB and WAL. | Evidence covers ext4 on a RAM-backed virtual disk only. |
 | Signed upgrade | No release attempted. | Before release, exercise signed installers, Gatekeeper, Windows replacement and cancellation with outstanding work on disposable machines. |
 
-Keep Git stash deletion disabled. Apply by object ID remains available. Run the new changes through three-platform CI before treating cross-platform checks as complete.
+Keep Git stash deletion disabled. Apply by object ID remains available. [CI for ed2aecf](https://github.com/aagzamov-dev/Rookery/actions/runs/52750905513) passed all four jobs, including native credential tests and Linux shutdown. This run predates P1–P11.
 
 ## Phase 3 — Performance and connection lifecycle
 
-Measure a baseline on the same machine before optimizing. Record idle CPU, memory after repeated tab churn, application bytes read, event payload sizes, queue depth and first usable window time. Compare one host with several hosts and foreground with background operation.
+### P1–P11 implemented and checked locally
 
-- Reconcile closed tabs with late SSH attachments and recover missing terminal exit events without replaying input. Isolate refresh failures by subsystem.
-- Reduce unchanged backup reads. Expire local Docker statistics and batch updates. Bound terminal input and search output without losing cancellation.
-- Report unknown command results accurately. Revalidate local image replacements before loading. Preserve unterminated log lines and discard stale search or workspace replies.
+| ID | Behavior | Verification |
+|---|---|---|
+| P1 | Pause relative-time labels while the window or tab is inactive or the workspace is locked. Resume immediately. | Inactive database modal clock went from 240 callbacks per minute to zero. Auto-lock still ran four times per minute. |
+| P2 | Refresh Dashboard ages only when visible with time-sensitive data. Keep sync and database jobs running. | Switching tabs and returning updates the displayed age without duplicate clocks. |
+| P3 | Index Docker samples by ID and reuse filtered groups across statistics updates. | Lookup uses the longest matching ID prefix. Recreating a container with the same name and a different ID no longer inherits the old sample. |
+| P4 | Batch local and remote Docker statistics on two-second ticks. Expire a sample on the first tick at or after six seconds. | Tests cover partial batches, empty snapshots, inventory failures and stream retries. |
+| P5 | Compare active and hidden display work. | Paired CPU and render counts below. Native desktop CPU remains a separate measurement. |
+| P6 | Limit SSH input to 1 MiB and 128 outstanding writes in the core, including work in progress. Serialize desktop writes with a separate 1 MiB bound. | Overflow keeps the shell alive. Enter cannot submit a truncated line. Wait for the queue to drain before using Ctrl+C to resume. The remote program can interpret Ctrl+C as an interrupt. |
+| P7 | Share a single 30-second grace timer per host. Recheck lease ownership with the transport locked. | Rapid releases, synchronous detach and acquisition racing with idle cleanup. |
+| P8 | Cancel late tab attachments and retries. Release late leases by their own ID. | Close during connect, reopen, retry during detach and stale session snapshot tests. |
+| P9 | After event loss, compare registered channels with the active SSH and local PTY IDs. Preserve the 128 most recent retryable SSH exit IDs. | Only a known transport failure is eligible for automatic recovery. Unknown and clean exits wait for explicit input. SQL failures no longer block SSH status refresh. Older snapshots cannot overwrite newer recovery requests. |
+| P10 | Let close and resize progress during stalled SSH writes. | Local exit releases the lease immediately. The terminal task keeps the close request until SSH accepts it or the transport ends. Loopback tests verify server receipt while a separate tab stays connected. |
+| P11 | Discard unsent desktop input on channel loss, disposal and vault lock. Never replay a command in a replacement channel. | Tests cover deferred writes, locked input, standard SSH, tmux and replacement channels. Input already accepted by the remote host cannot be withdrawn. |
+
+### Before and after P1–P11
+
+The comparison uses `ed2aecf` as the baseline on the same Linux machine. The figures describe specific test workloads and are not release targets.
+
+| Workload | Before | After |
+|---|---:|---:|
+| Visible Dashboard, CPU time / React commits | 109.70 ms / 20 | 109.78 ms / 20 |
+| Hidden Dashboard, CPU time / React commits | 108.21 ms / 20 | 0.02 ms / 0 |
+| Docker statistics update and lookup, 500 rows | 3.219 ms | 0.037 ms |
+| Docker statistics update and lookup, 1,000 rows | 14.494 ms | 0.077 ms |
+| Tasks retained after 1,000 failed acquisitions of one host | 1,000 | 1 |
+| Server receives resize during a stalled write | Timed out at 500 ms | 0.049 ms |
+| Local terminal exit event during a stalled write | Timed out at 500 ms | 0.071 ms |
+
+- Dashboard used React Profiler and Node process CPU time in happy-dom. Forty synthetic hosts and a last-sync timestamp were mounted for 20 separate simulated 30-second ticks per condition. The median covers eight alternating paired rounds after two warm-ups. The foreground difference is within run-to-run variation. These values exclude WebView rendering and OS window management.
+- Docker used 12-character statistics IDs against full IDs. Each of seven alternating rounds measured 12 complete store updates and lookups with matching checksums. The median excludes IPC, painting and the Docker daemon.
+- SSH timings are single observations on a private loopback server. The regression checks a 500 ms bound. A separate test holds the SSH queue full for over 250 ms and verifies that the pending close is delivered after the queue drains. Linux CI runs `cargo test --locked -p rookery-core --lib terminal::recovery:: -- --ignored --test-threads=1` for these cases.
+
+### Remaining Phase 3 work
+
+- **P12–P16** Measure and reduce unchanged backup reads, directory sorting and clean Git scans. Bound search output and measure vault authentication cost.
+- **P17–P21** Isolate the remaining refresh failures, discard stale replies, preserve unterminated log lines, revalidate local images before loading and report unknown remote outcomes.
+- Compare real visible and background windows on supported desktops. Check Docker statistics against a live daemon and run cross-platform CI on P1–P11.
 
 ### First Linux baseline
 

@@ -12,6 +12,7 @@ import { DatabaseFiles } from "./DatabaseFiles";
 import { tableKey, tableTotals } from "./dumpSelection";
 import { useSql } from "../../stores/sql";
 import { useDatabaseFiles } from "../../stores/databaseFiles";
+import { useUi } from "../../stores/ui";
 
 const details: DatabaseFileInfo = {
   target: "test-user@127.0.0.1:5432/shop", database: "shop", engine: "postgres", production: false, server_files: false,
@@ -23,13 +24,14 @@ beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   mocks.invoke.mockReset().mockImplementation(async (command: string) => command === "database_file_info" ? details : command === "database_file_start" ? "job" : []);
   mocks.confirm.mockReset().mockResolvedValue(true);
+  useUi.setState({ windowActive: true });
   useDatabaseFiles.setState({ jobs: {} });
   useSql.setState({ sessions: {} });
   useSql.getState().opened({ session_id: "session", engine: "postgres", server_version: "PostgreSQL 16", read_only: false, database: "shop", conn_key: "fixture" }, "tab");
   element = document.createElement("div"); document.body.append(element); root = createRoot(element);
   await act(async () => root.render(<DatabaseFiles sessionId="session" enabled />));
 });
-afterEach(async () => { await act(async () => root.unmount()); element.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+afterEach(async () => { await act(async () => root.unmount()); element.remove(); vi.restoreAllMocks(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 function button(label: string, last = false) {
   const buttons = [...document.querySelectorAll<HTMLButtonElement>("button")].filter((node) => node.textContent?.trim() === label);
   const found = last ? buttons.at(-1) : buttons[0]; expect(found).toBeDefined(); return found!;
@@ -128,6 +130,45 @@ it("uses pushed progress, local elapsed-time updates and explicit cancellation w
   await click("Close · job continues");
   await act(async () => vi.advanceTimersByTime(2000));
   expect(calls("database_file_status")).toHaveLength(1);
+});
+
+it("pauses the display clock while the window or SQL tab is inactive and keeps receiving job progress", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  const schedule = globalThis.setInterval;
+  let ticks = 0;
+  vi.spyOn(globalThis, "setInterval").mockImplementation((callback, delay, ...args) => schedule(() => {
+    if (delay === 250) ticks++;
+    callback(...args);
+  }, delay));
+  async function countTicks(ms: number) {
+    ticks = 0;
+    await act(async () => vi.advanceTimersByTime(ms));
+    return ticks;
+  }
+  await click("Export");
+  const job: DatabaseJob = { id: "elapsed", session_id: "session", state: "running", stage: "Export", bytes: 0, total: null, elapsed_ms: 0, started_at: Date.now(), error: null, log: [] };
+  await act(async () => useDatabaseFiles.getState().received(job));
+  const count = mocks.invoke.mock.calls.length;
+  const foreground = await countTicks(1000);
+  expect(document.body.textContent).toContain("1.0 s");
+
+  await act(async () => useUi.getState().setWindowActive(false));
+  const hiddenWindow = await countTicks(60_000);
+  await act(async () => useDatabaseFiles.getState().received({ ...job, bytes: 2 * 1024 * 1024, stage: "Writing archive" }));
+  expect(document.body.textContent).toContain("Writing archive");
+  const windowClockPaused = document.body.textContent?.includes("1.0 s") && !document.body.textContent?.includes("61.0 s");
+  await act(async () => useUi.getState().setWindowActive(true));
+  expect(document.body.textContent).toContain("61.0 s");
+
+  await act(async () => root.render(<DatabaseFiles sessionId="session" enabled active={false} />));
+  const hiddenTab = await countTicks(60_000);
+  const tabClockPaused = document.body.textContent?.includes("61.0 s");
+  await act(async () => root.render(<DatabaseFiles sessionId="session" enabled />));
+  expect(document.body.textContent).toContain("121.0 s");
+  expect(mocks.invoke).toHaveBeenCalledTimes(count);
+  expect({ foreground, hiddenWindow, hiddenTab, windowClockPaused, tabClockPaused }).toEqual({
+    foreground: 4, hiddenWindow: 0, hiddenTab: 0, windowClockPaused: true, tabClockPaused: true,
+  });
 });
 
 it("counts only data-selected storage and keeps dotted identifiers distinct", () => {

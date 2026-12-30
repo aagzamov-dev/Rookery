@@ -11,17 +11,23 @@ import { matchedImportRefs } from "../features/docker/images";
 import { useSessions } from "./sessions";
 import { sampleUpload, type UploadSample } from "./uploadProgress";
 
+interface DockerStats {
+  byId: ReadonlyMap<string, ContainerStats>;
+  idLengths: readonly number[];
+}
+
 export interface HostDocker {
   containers: Container[];
   error: string | null;
   /** ms epoch of the last list from the server; null = never loaded */
   at: number | null;
-  stats: Record<string, ContainerStats>;
+  stats: DockerStats;
   /** Container whose logs panel is open. */
   selected: string | null;
 }
 
-const empty = (): HostDocker => ({ containers: [], error: null, at: null, stats: {}, selected: null });
+const emptyStats: DockerStats = { byId: new Map(), idLengths: [] };
+const empty = (): HostDocker => ({ containers: [], error: null, at: null, stats: emptyStats, selected: null });
 
 interface DockerState {
   byHost: Record<string, HostDocker>;
@@ -40,12 +46,21 @@ export const useDocker = create<DockerState>((set) => ({
       const list = error && containers.length === 0 ? prev.containers : containers;
       // Close the logs panel only when its container is really gone.
       const selected = error || list.some((c) => c.id === prev.selected) ? prev.selected : null;
-      return { byHost: { ...s.byHost, [hostId]: { ...prev, containers: list, error, at: Date.now(), selected } } };
+      const stats = error ? emptyStats : prev.stats;
+      return { byHost: { ...s.byHost, [hostId]: { containers: list, error, at: Date.now(), stats, selected } } };
     }),
-  setStats: (hostId, stats) =>
+  setStats: (hostId, samples) =>
     set((s) => {
       const prev = s.byHost[hostId] ?? empty();
-      return { byHost: { ...s.byHost, [hostId]: { ...prev, stats: Object.fromEntries(stats.map((x) => [x.id, x])) } } };
+      if (prev.error || (!samples.length && prev.stats === emptyStats)) return s;
+      const byId = new Map<string, ContainerStats>();
+      const lengths = new Set<number>();
+      for (const sample of samples) {
+        byId.set(sample.id, sample);
+        lengths.add(sample.id.length);
+      }
+      const stats = samples.length ? { byId, idLengths: [...lengths].sort((a, b) => b - a) } : emptyStats;
+      return { byHost: { ...s.byHost, [hostId]: { ...prev, stats } } };
     }),
   select: (hostId, containerId) =>
     set((s) => ({ byHost: { ...s.byHost, [hostId]: { ...(s.byHost[hostId] ?? empty()), selected: containerId } } })),
@@ -57,13 +72,16 @@ export const useDocker = create<DockerState>((set) => ({
     }),
 }));
 
-/** Stats are keyed by full id; `docker stats` may report the short id. */
+/** Match the full ID or its longest reported prefix. A recreated container can reuse a name. */
 export function statsFor(d: HostDocker | undefined, c: Container): ContainerStats | undefined {
   if (!d) return undefined;
-  const all = Object.values(d.stats);
-  // Match by id first: a recreated container keeps its name, and a stale entry for the
-  // old one must not show its frozen numbers.
-  return d.stats[c.id] ?? all.find((s) => c.id.startsWith(s.id)) ?? all.find((s) => s.name === c.name);
+  const { byId, idLengths } = d.stats;
+  for (const length of idLengths) {
+    if (length > c.id.length) continue;
+    const sample = byId.get(c.id.slice(0, length));
+    if (sample) return sample;
+  }
+  return undefined;
 }
 
 export function isProblem(c: Container): boolean {

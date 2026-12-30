@@ -2,6 +2,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
+import { api } from "../../ipc/api";
 import { useFiles } from "../../stores/files";
 import { useImageImports } from "../../stores/docker";
 import { useSessions } from "../../stores/sessions";
@@ -20,11 +21,12 @@ vi.mock("../files/FileBrowser", () => ({
 }));
 
 it("holds the workspace on disconnect and offers to reconnect", async () => {
-  const attach = vi.fn().mockResolvedValue(undefined);
-  const detach = vi.fn().mockResolvedValue(undefined);
+  const attach = vi.spyOn(api, "sessionAttach").mockResolvedValueOnce("first").mockResolvedValueOnce("second");
+  const detach = vi.spyOn(api, "sessionDetach").mockResolvedValue(undefined);
   const hostId = "test-server";
   const session = { host_id: hostId, latency_ms: 1, leases: 1 };
-  useSessions.setState({ byHost: { [hostId]: { ...session, state: "connected", error: null } }, errors: {}, attach, detach });
+  vi.spyOn(api, "sessionInfo").mockResolvedValue({ ...session, state: "connected", error: null });
+  useSessions.setState({ byHost: { [hostId]: { ...session, state: "connected", error: null } }, errors: {}, attachIds: {}, attaching: {} });
   useTabs.setState({ tabs: [], activeTabId: null, views: {}, deferred: {} });
   useTabs.getState().openServer(hostId, "files");
   useVault.setState({ status: { initialised: true, unlocked: true, pin_set: false, pin_disabled: false, pin_length: null, pin_attempts_left: null } });
@@ -47,7 +49,8 @@ it("holds the workspace on disconnect and offers to reconnect", async () => {
     expect(element.querySelector('[role="status"]')?.textContent).toContain("Server unreachable");
     expect(element.querySelector('[role="status"]')?.textContent).toContain("SSH connection timed out");
     await act(async () => button("Reconnect")?.click());
-    expect(detach).toHaveBeenCalledWith(hostId);
+    expect(detach).toHaveBeenCalledExactlyOnceWith("first");
+    expect(useSessions.getState().attachIds[hostId]).toBe("second");
     expect(attach).toHaveBeenCalledTimes(2);
 
     await act(async () => useSessions.getState().setInfo({ ...session, state: "connected", error: null }));
@@ -69,6 +72,7 @@ it("holds the workspace on disconnect and offers to reconnect", async () => {
       useImageImports.setState({ jobs: {} });
     });
     element.remove();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   }
 });

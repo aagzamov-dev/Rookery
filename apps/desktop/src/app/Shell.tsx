@@ -50,6 +50,7 @@ import { useSubscriptionEngine } from "../subscriptions/useEngine";
 import { installKeyDispatcher, shellHooks } from "../keys/dispatcher";
 import { uploadToCurrentFolder } from "./uploadToCurrentFolder";
 import { useAutoLock } from "./useAutoLock";
+import { useDisplayTime } from "./useDisplayTime";
 import { closeTab, lockApp, requestWindowClose } from "./tabActions";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ServerTab } from "../features/server-tab/ServerTab";
@@ -249,11 +250,10 @@ function TitleBar({ onQuickConnect }: { onQuickConnect: (d: HostDraft) => void }
 function BackupChip() {
   const status = useBackup((s) => s.status);
   const notice = useBackup((s) => s.notice);
-  const [, tick] = useState(0);
-  useEffect(() => {
-    const t = setInterval(() => tick((n) => n + 1), 30_000);
-    return () => clearInterval(t);
-  }, []);
+  const lastSyncAt = !notice && status?.config.folder && !status.syncing && !status.last_error && status.has_password
+    ? status.last_sync_at
+    : null;
+  const now = useDisplayTime(!!lastSyncAt, 30_000);
   // "3 added from Laptop" fades after a few seconds.
   useEffect(() => {
     if (!notice) return;
@@ -275,7 +275,7 @@ function BackupChip() {
     } else if (!status.has_password) {
       text = "Sync: set a password";
       tone = "bg-[#44391A] text-[#F7CB6A]";
-    } else if (status.last_sync_at) text = `Synced ${ago(status.last_sync_at)}`;
+    } else if (lastSyncAt) text = `Synced ${ago(lastSyncAt, now)}`;
     else text = "Sync on";
   }
   return (

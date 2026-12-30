@@ -6,7 +6,7 @@
 //! - While leased, a watcher reconnects with exponential backoff if the link drops.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -229,7 +229,7 @@ struct Entry {
     events: broadcast::Sender<CoreEvent>,
     handle: tokio::sync::Mutex<Option<ConnectedSsh>>,
     leases: AtomicU32,
-    generation: AtomicU64,
+    grace: Mutex<Option<GraceTimer>>,
     info: Mutex<SessionInfo>,
     watcher: Mutex<Option<JoinHandle<()>>>,
     network_restored: Notify,
@@ -359,15 +359,80 @@ impl Entry {
         }));
     }
 
-    async fn close(&self) {
+    fn schedule_close(self: &Arc<Self>, rt: &tokio::runtime::Handle) {
+        let deadline = tokio::time::Instant::now() + SESSION_GRACE;
+        let mut slot = self.grace.lock();
+        if let Some(timer) = slot.as_mut().filter(|t| !t.task.is_finished()) {
+            timer.deadline = deadline;
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let task = rt.spawn(async move {
+            let mut next = deadline;
+            loop {
+                tokio::time::sleep_until(next).await;
+                let Some(entry) = weak.upgrade() else { return };
+                if let Some(extended) = entry.close_if_idle(Some(tokio::task::id())).await {
+                    next = extended;
+                } else {
+                    return;
+                }
+            }
+        });
+        *slot = Some(GraceTimer { deadline, task });
+    }
+
+    // Serialize the last idle check with ensure_connected so a reopened tab
+    // can never receive a transport that an old timer is about to close.
+    async fn close_if_idle(&self, timer_id: Option<tokio::task::Id>) -> Option<tokio::time::Instant> {
+        let mut handle = self.handle.lock().await;
+        {
+            let mut slot = self.grace.lock();
+            if let Some(id) = timer_id {
+                let timer = slot.as_ref().filter(|timer| timer.task.id() == id)?;
+                if timer.deadline > tokio::time::Instant::now() {
+                    return Some(timer.deadline);
+                }
+                slot.take();
+            }
+            if self.leases.load(Ordering::SeqCst) != 0 {
+                return None;
+            }
+            if let Some(timer) = slot.take() {
+                timer.task.abort();
+            }
+        }
+        self.stop_watcher();
+        self.disconnect(handle.take()).await;
+        None
+    }
+
+    fn stop_watcher(&self) {
         if let Some(w) = self.watcher.lock().take() {
             w.abort();
         }
-        if let Some(connection) = self.handle.lock().await.take() {
+    }
+
+    async fn close(&self) {
+        self.stop_watcher();
+        let mut handle = self.handle.lock().await;
+        if let Some(timer) = self.grace.lock().take() {
+            timer.task.abort();
+        }
+        self.disconnect(handle.take()).await;
+    }
+
+    async fn disconnect(&self, connection: Option<ConnectedSsh>) {
+        if let Some(connection) = connection {
             let _ = tokio::time::timeout(Duration::from_secs(2), connection.handle.disconnect(Disconnect::ByApplication, "", "en")).await;
         }
         self.set_state(SessionState::Idle, None, None);
     }
+}
+
+struct GraceTimer {
+    deadline: tokio::time::Instant,
+    task: JoinHandle<()>,
 }
 
 // ---------------------------------------------------------------------------
@@ -377,6 +442,8 @@ impl Entry {
 /// Keeps a host's session alive. Dropping the last lease starts the grace timer.
 pub struct Lease {
     entry: Arc<Entry>,
+    // Tab detachment can drop a lease on the synchronous desktop thread.
+    runtime: tokio::runtime::Handle,
 }
 
 impl Lease {
@@ -414,16 +481,7 @@ impl Drop for Lease {
         if prev != 1 {
             return;
         }
-        let gen = self.entry.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let entry = self.entry.clone();
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                tokio::time::sleep(SESSION_GRACE).await;
-                if entry.leases.load(Ordering::SeqCst) == 0 && entry.generation.load(Ordering::SeqCst) == gen {
-                    entry.close().await;
-                }
-            });
-        }
+        self.entry.schedule_close(&self.runtime);
     }
 }
 
@@ -457,7 +515,7 @@ impl ConnectionManager {
                     events: self.events.clone(),
                     handle: tokio::sync::Mutex::new(None),
                     leases: AtomicU32::new(0),
-                    generation: AtomicU64::new(0),
+                    grace: Mutex::new(None),
                     info: Mutex::new(SessionInfo {
                         host_id: host_id.to_string(),
                         state: SessionState::Idle,
@@ -479,8 +537,7 @@ impl ConnectionManager {
         if host_id == crate::computer::ID { return Err(Error::Other("This computer uses native tools, without SSH.".into())); }
         let entry = self.entry(host_id);
         entry.leases.fetch_add(1, Ordering::SeqCst);
-        entry.generation.fetch_add(1, Ordering::SeqCst); // cancels a pending grace close
-        let lease = Lease { entry: entry.clone() };
+        let lease = Lease { entry: entry.clone(), runtime: tokio::runtime::Handle::current() };
         entry.ensure_connected().await?; // on error `lease` drops and the count is restored
         // Always report the state: reusing an already-open session emits no transition,
         // and a UI that (re)loaded meanwhile would otherwise never learn it is connected.
@@ -545,7 +602,7 @@ impl ConnectionManager {
         let e = self.entries.lock().get(host_id).cloned();
         if let Some(e) = e {
             if e.leases.load(Ordering::SeqCst) == 0 {
-                e.close().await;
+                e.close_if_idle(None).await;
             }
         }
     }
@@ -940,6 +997,56 @@ async fn exec_bounded(handle: &SshHandle, cmd: &str, input: Option<Vec<u8>>, tim
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rapid_reacquisition_keeps_only_one_grace_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let before = metrics.num_alive_tasks();
+        // The missing profile exercises release after a failed acquisition without network access.
+        for _ in 0..1000 {
+            assert!(core.connections.acquire("unconfigured").await.is_err());
+        }
+        tokio::task::yield_now().await;
+        let pending = metrics.num_alive_tasks().saturating_sub(before);
+        println!("tasks retained after 1000 lease releases: {pending}");
+        assert!(pending <= 1, "{pending} pending tasks");
+        core.connections.close("unconfigured").await;
+        tokio::task::yield_now().await;
+        assert!(metrics.num_alive_tasks() <= before);
+    }
+
+    #[tokio::test]
+    async fn synchronous_tab_detach_still_schedules_idle_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        let entry = core.connections.entry("tab");
+        entry.leases.store(1, Ordering::SeqCst);
+        let lease = Lease { entry: entry.clone(), runtime: tokio::runtime::Handle::current() };
+        std::thread::spawn(move || drop(lease)).join().unwrap();
+        assert!(entry.grace.lock().is_some());
+        entry.close().await;
+    }
+
+    #[tokio::test]
+    async fn idle_cleanup_rechecks_ownership_after_waiting_for_the_transport() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        let entry = core.connections.entry("tab");
+        entry.set_state(SessionState::Connected, None, None);
+        let transport = entry.handle.lock().await;
+        let connections = core.connections.clone();
+        let closing = tokio::spawn(async move { connections.close_if_unused("tab").await });
+        tokio::task::yield_now().await;
+        entry.leases.fetch_add(1, Ordering::SeqCst);
+        drop(transport);
+        closing.await.unwrap();
+        assert_eq!(entry.info.lock().state, SessionState::Connected);
+        entry.leases.fetch_sub(1, Ordering::SeqCst);
+        core.connections.close_if_unused("tab").await;
+        assert_eq!(entry.info.lock().state, SessionState::Idle);
+    }
 
     #[test]
     fn output_cap_counts_stdout_and_stderr_before_allocation() {

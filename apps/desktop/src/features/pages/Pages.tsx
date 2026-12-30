@@ -17,7 +17,7 @@ import { HostsTable } from "../hosts/HostsTable";
 export function PageTab({ page, active, onEditHost }: { page: PageKind; active: boolean; onEditHost: (h: Host) => void }) {
   return (
     <div className={page === "snippets" ? "absolute inset-0 bg-bg" : "absolute inset-0 overflow-auto bg-bg"} style={{ display: active ? "block" : "none" }}>
-      {page === "dashboard" && <DashboardPage />}
+      {page === "dashboard" && <DashboardPage active={active} />}
       {page === "hosts" && <HostsPage onEditHost={onEditHost} />}
       {page === "snippets" && <SnippetsPage />}
       {page === "tunnels" && <Soon title="Tunnels" version="Planned" text="Port forwarding with on/off switches. Each tunnel keeps its server session alive." />}

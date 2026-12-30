@@ -18,9 +18,10 @@ const ipc = vi.hoisted(() => ({
   localTermWrite: vi.fn(async () => {}),
   termOpen: vi.fn(async (_req: { tmux_id: string | null }) => "channel"),
   tmuxSessions: vi.fn(),
+  termStatus: vi.fn(),
   termReady: vi.fn(async () => {}),
   termClose: vi.fn(async () => {}),
-  termWrite: vi.fn(async () => {}),
+  termWrite: vi.fn(async (_id: string, _data: string) => {}),
 }));
 vi.mock("../../../ipc/api", () => ({ api: ipc, asCoreError: (e: Error) => e }));
 vi.mock("@xterm/xterm", () => ({
@@ -278,7 +279,8 @@ it("stops broadcasting when a new shell joins and requires explicit re-enrollmen
     registry.sendRaw("k", "two");
     expect(ipc.localTermWrite).toHaveBeenCalledExactlyOnceWith("local", "two");
     registry.sendRaw("other", "three");
-    expect(ipc.termWrite).toHaveBeenLastCalledWith("channel", "three");
+    // Writes to one channel are serialized and adjacent input may share an IPC call.
+    await vi.waitFor(() => expect(ipc.termWrite.mock.calls).toEqual([["channel", "one"], ["channel", "twothree"]]));
     registry.onExit("channel", 0, null);
     expect(useTermUi.getState().broadcast.mode).toBe("off");
   } finally {
@@ -305,5 +307,91 @@ it("excludes paused computer terminals from the broadcast count and delivery", a
     useTermUi.getState().setBroadcast("off", null);
     registry.dispose("other");
     useKeys.setState(previous);
+  }
+});
+
+it.each(["active", "lost", "ended"])("reconciles missed exit events for a %s channel", async (state) => {
+  await open();
+  ipc.termStatus.mockResolvedValueOnce({ active: state === "active" ? ["channel"] : [], retryable: state === "lost" ? ["channel"] : [] });
+  await registry.markEventGap();
+  expect(registry.isExited("k")).toBe(state === "ended");
+  expect(ipc.termOpen).toHaveBeenCalledTimes(state === "lost" ? 2 : 1);
+  expect(ipc.termWrite).not.toHaveBeenCalled();
+});
+
+it("never applies a stale gap snapshot to a replacement shell", async () => {
+  await open();
+  let finish!: (status: unknown) => void;
+  ipc.termStatus.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  const gap = registry.markEventGap();
+  ipc.termOpen.mockResolvedValueOnce("next");
+  registry.onExit("channel", null, "connection lost");
+  await vi.waitFor(() => expect(ipc.termReady).toHaveBeenCalledTimes(2));
+  finish({ active: [], retryable: [] });
+  await gap;
+  registry.sendRaw("k", "new");
+  expect(ipc.termWrite).toHaveBeenCalledWith("next", "new");
+});
+
+it("discards unsent input if the old write resolves after reconnect", async () => {
+  await open();
+  let finish!: () => void;
+  ipc.termWrite.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+  registry.sendRaw("k", "first");
+  registry.runCommand("k", "dangerous");
+  ipc.termOpen.mockResolvedValueOnce("next");
+  registry.onExit("channel", null, "connection lost");
+  await vi.waitFor(() => expect(ipc.termReady).toHaveBeenCalledTimes(2));
+  finish();
+  await Promise.resolve();
+  expect(ipc.termWrite).toHaveBeenCalledExactlyOnceWith("channel", "first");
+});
+
+it("rejects an oversized UTF-8 command before sending any of its bytes", async () => {
+  await open();
+  registry.runCommand("k", "λ".repeat(524288));
+  expect(ipc.termWrite).not.toHaveBeenCalled();
+});
+
+it("stops Enter after overflow and resumes only after explicit Ctrl+C", async () => {
+  await open();
+  ipc.termWrite.mockRejectedValueOnce({ kind: "other", message: "terminal input queue is full" });
+  registry.sendRaw("k", "overflow");
+  await Promise.resolve();
+  registry.sendRaw("k", "\r");
+  expect(ipc.termWrite).toHaveBeenCalledTimes(1);
+  registry.sendRaw("k", "\x03");
+  await Promise.resolve();
+  registry.sendRaw("k", "new");
+  expect(ipc.termWrite.mock.calls).toEqual([["channel", "overflow"], ["channel", "\x03"], ["channel", "new"]]);
+});
+
+it("drops pending commands on lock, including while a write is in flight", async () => {
+  await open();
+  useVault.getState().setStatus(unlocked);
+  let finish!: () => void;
+  ipc.termWrite.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+  registry.sendRaw("k", "first");
+  registry.runCommand("k", "do not run");
+  useVault.getState().markLocked();
+  useVault.getState().setStatus({ ...unlocked });
+  finish();
+  await Promise.resolve();
+  expect(ipc.termWrite).toHaveBeenCalledExactlyOnceWith("channel", "first");
+  useVault.setState({ status: null });
+});
+
+it("does not forward input collected while the vault is locked", async () => {
+  await open();
+  useVault.getState().setStatus(unlocked);
+  useVault.getState().markLocked();
+  try {
+    registry.runCommand("k", "old");
+    registry.sendRaw("k", "old");
+    useVault.getState().setStatus({ ...unlocked });
+    await Promise.resolve();
+    expect(ipc.termWrite).not.toHaveBeenCalled();
+  } finally {
+    useVault.setState({ status: null });
   }
 });

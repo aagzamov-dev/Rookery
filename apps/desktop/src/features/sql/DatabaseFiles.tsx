@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { Loader2, MoreHorizontal, X } from "lucide-react";
+import { useDisplayTime } from "../../app/useDisplayTime";
 import { api, asCoreError } from "../../ipc/api";
 import type { DatabaseBackup } from "../../ipc/bindings/DatabaseBackup";
 import type { DatabaseFile } from "../../ipc/bindings/DatabaseFile";
@@ -47,13 +48,7 @@ export function DatabaseFiles({ sessionId, enabled, active = true, requestsActiv
   const [starting, setStarting] = useState<"confirming" | "submitting" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [trusted, setTrusted] = useState(false);
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    if (!mode || !running || !enabled) return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 250);
-    return () => window.clearInterval(timer);
-  }, [mode, running, enabled]);
+  const now = useDisplayTime(active && requestsActive && enabled && !!mode && running, 250);
   const current = useRef({ sessionId, enabled, requestsActive });
   current.current = { sessionId, enabled, requestsActive };
   const generation = useRef(0);

@@ -210,6 +210,7 @@ pub fn run() {
             commands::host_trust_key,
             commands::tmux_sessions,
             commands::term_open,
+            commands::term_status,
             commands::term_ready,
             commands::term_write,
             commands::term_resize,

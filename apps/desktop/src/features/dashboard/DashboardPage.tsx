@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import clsx from "clsx";
 import {
   AlertTriangle,
@@ -17,6 +17,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
+import { useDisplayTime } from "../../app/useDisplayTime";
 import type { Group } from "../../ipc/bindings/Group";
 import type { Host } from "../../ipc/bindings/Host";
 import type { Snapshot } from "../../ipc/bindings/Snapshot";
@@ -42,16 +43,6 @@ import { useTabs } from "../../stores/tabs";
 import { useContextMenu, type MenuItem } from "../../ui/ContextMenu";
 import { Button, EnvTag } from "../../ui/primitives";
 
-/** Re-render every 30 s so "synced X ago" stays honest. */
-function useNow(ms = 30_000) {
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), ms);
-    return () => clearInterval(t);
-  }, [ms]);
-  return now;
-}
-
 const topLevel = (groups: Group[]) => {
   const ids = new Set(groups.map((g) => g.id));
   return groups.filter((g) => !g.parent_id || !ids.has(g.parent_id)).sort((a, b) => Number(a.sort - b.sort) || a.name.localeCompare(b.name));
@@ -61,11 +52,10 @@ const topLevel = (groups: Group[]) => {
  * Renders from saved snapshots only. Opening it never connects; Sync / auto-sync do,
  * one short connection per server.
  */
-export function DashboardPage() {
+export function DashboardPage({ active }: { active: boolean }) {
   const hosts = useHosts((s) => s.hosts);
   const groups = useHosts((s) => s.groups);
   const sync = useSync();
-  const now = useNow();
   const [error, setError] = useState<string | null>(null);
   const [confirmAll, setConfirmAll] = useState<boolean | null>(null);
   const menu = useContextMenu();
@@ -75,6 +65,8 @@ export function DashboardPage() {
   const tabs = topLevel(groups);
   const tab: DashTab = sync.tab === "all" || sync.tab === UNGROUPED ? sync.tab : knownGroups.has(sync.tab) ? sync.tab : "all";
   const inScope = hostsInTab(tab, hosts, groups);
+  const hasTimedData = sync.lastDone !== null || inScope.some((h) => !!sync.snapshots[h.id]);
+  const now = useDisplayTime(active && hasTimedData, 30_000);
   const scopeName = tab === "all" ? "All servers" : tab === UNGROUPED ? "Ungrouped" : (groups.find((g) => g.id === tab)?.name ?? "");
 
   // Auto-sync switch for this scope: On / Off / Mixed (n of m).

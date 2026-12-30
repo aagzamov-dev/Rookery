@@ -275,6 +275,7 @@ export const api = {
     | { action: "terminate"; id: string; confirmed: true }
   ) => invoke<TmuxSession[] | null>("tmux_sessions", { hostId, req }),
   termOpen: (req: TermOpen) => invoke<string>("term_open", { req }),
+  termStatus: () => invoke<{ active: string[]; retryable: string[] }>("term_status"),
   termReady: (termId: string) => invoke<void>("term_ready", { termId }),
   termWrite: (termId: string, data: string) => invoke<void>("term_write", { termId, data }),
   termResize: (termId: string, cols: number, rows: number) => invoke<void>("term_resize", { termId, cols, rows }),

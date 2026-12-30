@@ -277,6 +277,19 @@ pub async fn term_open(s: State<'_, AppState>, req: TermOpen) -> Result<String> 
     s.core.terminals.open(req).await
 }
 
+#[derive(Serialize)]
+pub struct TerminalStatus {
+    active: Vec<String>,
+    retryable: Vec<String>,
+}
+
+#[tauri::command]
+pub fn term_status(s: State<'_, AppState>) -> TerminalStatus {
+    let (mut active, retryable) = s.core.terminals.status();
+    active.extend(s.core.local.active_ids());
+    TerminalStatus { active, retryable }
+}
+
 #[tauri::command]
 pub fn term_ready(s: State<'_, AppState>, term_id: String) -> Result<()> {
     s.core.terminals.ready(&term_id)
