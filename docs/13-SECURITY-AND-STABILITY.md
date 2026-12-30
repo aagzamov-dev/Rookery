@@ -158,6 +158,12 @@ The probe recorded the 30-second Dashboard timer, document visibility and focus.
 
 Both current runs cancelled the timer when hidden and scheduled exactly one new timer when restored. Hidden CPU fell by only two or three 10 ms accounting ticks. The runs establish timer behavior, with no clear improvement in foreground CPU or memory. Hardware rendering, Windows WebView2 and macOS WKWebView performance remain unmeasured.
 
+#### Repeatable native timer probe
+
+The optional `[desktop-probe]` marker in a push commit message runs an extra step on Windows and macOS in the main CI workflow. It builds a separate Tauri example and Vite page with the real Dashboard, window activity tracking and 40 synthetic snapshots. No server, vault or Rookery core is started. This probe measures timer behavior only. For full application CPU and memory, use the separate Linux comparison above.
+
+The native window stays open for 36 seconds after the Dashboard mounts, hides for 36 seconds and returns for four seconds. Read the `dashboard-result` line in the job log. Each entry gives milliseconds since navigation, event, document visibility and focus. Verify a focused tick, cancellation on hide or after the two-second blur grace period, no tick while hidden, and one live timer after restore. Job completion records a trace. Missing focus or visibility transitions make the affected interval inconclusive.
+
 #### Docker imports and statistics on Linux
 
 Two measured runs used a separate rootless Docker 29.10.1 engine with a private Unix socket, VFS storage on tmpfs and a synthetic 922,112-byte archive. No external image was pulled. Each run retained a second tag on the original layer. These are warm-layer timings, not estimates for large or uncached images.
@@ -174,6 +180,18 @@ Two measured runs used a separate rootless Docker 29.10.1 engine with a private 
 The stale approval preserved the replacement image ID. Fresh approval restored the selected archive's ID. A network-disabled sleeper produced a 12-character stats ID matching the 64-character inventory ID and 380 KiB of memory usage. This exercises real Rust subscriptions. The separate desktop store tests cover matching. The fixture used a private client profile with its own Docker socket link. It does not test automatic discovery of an arbitrary rootless Docker context. These runs did not measure the pre-P20 code. A third check passed after the fixture switched to a sleeper that exits after 60 seconds even when running as PID 1.
 
 To repeat, build the core test binary first. Use a dedicated Linux daemon in a private directory under `/tmp` with `docker.sock` and `data` directly below it. Set `ROOKERY_TEST_DOCKER_DIR` to that directory, `HOME` to its `client` subdirectory and `DOCKER_CONFIG` to `$HOME/.docker`. Link `$HOME/.docker/run/docker.sock` to the private socket. Run the binary with `--ignored --exact imageimport::tests::live::local_docker_import_and_stats --nocapture`. The test requires a static C toolchain and tar. It checks the socket and daemon data root, leaves its synthetic images in that isolated store and removes its container. Stop only the disposable daemon afterward.
+
+#### Large Docker archive with cold and retained layers
+
+Two independent Docker 29.10.1 rootless engines started with empty image stores on tmpfs using VFS. Each archive contained a different 128 MiB random payload and occupied 134,236,160 bytes. After loading it once, the test retained a second tag, removed only the target tag and loaded the same bytes again. The expected image ID matched after all four imports.
+
+| Operation | Cold 1 | Warm 1 | Cold 2 | Warm 2 |
+|---|---:|---:|---:|---:|
+| Inspect archive (ms) | 55.68 | 47.17 | 54.03 | 47.14 |
+| Check destination (ms) | 34.15 | 51.63 | 32.25 | 51.25 |
+| Import (ms) | 289.60 | 142.79 | 287.33 | 162.84 |
+
+These numbers compare layer reuse on one build. They do not measure disk performance or changes between releases. To repeat, use the private setup above with a fresh empty daemon for each pair and the test filter `--ignored --exact imageimport::tests::live::local_docker_large_cold_and_warm_import --nocapture`. The separate small fixture now explicitly marks its sleeper executable and passed under umask `077`.
 
 #### Search cancellation
 

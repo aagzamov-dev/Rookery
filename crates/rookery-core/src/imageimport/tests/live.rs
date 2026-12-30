@@ -1,7 +1,8 @@
 use super::*;
 use crate::computer::{self, ID as HOST};
 use crate::model::SubParams;
-use std::os::unix::fs::FileTypeExt;
+use std::io;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::process::Command;
 
 fn checked_output(command: &mut Command) -> String {
@@ -25,6 +26,16 @@ fn docker(endpoint: &str, args: &[&str]) -> String {
             .args(["--host", endpoint])
             .args(args),
     )
+}
+
+fn isolated_daemon_dir() -> PathBuf {
+    let dir = PathBuf::from(
+        std::env::var_os("ROOKERY_TEST_DOCKER_DIR").expect("set the disposable daemon directory"),
+    );
+    assert!(dir.starts_with("/tmp"));
+    let dir = dir.canonicalize().unwrap();
+    assert!(dir.starts_with("/tmp") && dir != Path::new("/tmp"));
+    dir
 }
 
 fn isolated_endpoint(dir: &Path) -> String {
@@ -63,6 +74,7 @@ fn fixture_rootfs(dir: &Path) -> PathBuf {
             .arg(&sleeper)
             .arg(&source),
     );
+    std::fs::set_permissions(&sleeper, std::fs::Permissions::from_mode(0o755)).unwrap();
     checked_output(
         Command::new("tar")
             .arg("-cf")
@@ -194,12 +206,7 @@ async fn verify_stats(core: &crate::Core, name: &str) {
 #[tokio::test]
 #[ignore = "requires a disposable Linux Docker daemon, private client HOME, cc and tar"]
 async fn local_docker_import_and_stats() {
-    let dir = PathBuf::from(
-        std::env::var_os("ROOKERY_TEST_DOCKER_DIR").expect("set the disposable daemon directory"),
-    );
-    assert!(dir.starts_with("/tmp"));
-    let dir = dir.canonicalize().unwrap();
-    assert!(dir.starts_with("/tmp") && dir != Path::new("/tmp"));
+    let dir = isolated_daemon_dir();
     let endpoint = isolated_endpoint(&dir);
     let fixture = tempfile::tempdir_in(&dir).unwrap();
     let core = crate::Core::init(fixture.path().join("profile")).unwrap();
@@ -278,4 +285,83 @@ async fn local_docker_import_and_stats() {
     assert!(id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
     verify_stats(&core, &repo).await;
     docker(&endpoint, &["container", "rm", "--force", id]);
+}
+
+fn large_archive(dir: &Path, tag: &str, arch: &str) -> (PathBuf, String, String) {
+    const PAYLOAD_BYTES: u64 = 128 * 1024 * 1024;
+    let mut random = File::open("/dev/urandom").unwrap().take(PAYLOAD_BYTES);
+    let mut payload = File::create(dir.join("payload")).unwrap();
+    assert_eq!(io::copy(&mut random, &mut payload).unwrap(), PAYLOAD_BYTES);
+    checked_output(
+        Command::new("tar")
+            .current_dir(dir)
+            .args(["-cf", "layer.tar", "payload"]),
+    );
+    let mut hash = Sha256::new();
+    io::copy(&mut File::open(dir.join("layer.tar")).unwrap(), &mut hash).unwrap();
+    let diff_id = format!("sha256:{:x}", hash.finalize());
+    let config = serde_json::json!({
+        "architecture": arch,
+        "os": "linux",
+        "config": {},
+        "rootfs": {"type": "layers", "diff_ids": [&diff_id]}
+    })
+    .to_string();
+    let config_hash = sha(config.as_bytes());
+    let config_name = format!("{config_hash}.json");
+    std::fs::write(dir.join(&config_name), config).unwrap();
+    let manifest = serde_json::json!([{
+        "Config": config_name,
+        "RepoTags": [tag],
+        "Layers": ["layer.tar"]
+    }]);
+    std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+    checked_output(Command::new("tar").current_dir(dir).args([
+        "-cf",
+        "image.tar",
+        "manifest.json",
+        &config_name,
+        "layer.tar",
+    ]));
+    (
+        dir.join("image.tar"),
+        format!("sha256:{config_hash}"),
+        diff_id,
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable Linux Docker daemon on tmpfs, private client HOME and tar"]
+async fn local_docker_large_cold_and_warm_import() {
+    let dir = isolated_daemon_dir();
+    let endpoint = isolated_endpoint(&dir);
+    assert!(docker(&endpoint, &["image", "ls", "--all", "--quiet"])
+        .trim()
+        .is_empty());
+    let arch = docker(&endpoint, &["version", "--format", "{{.Server.Arch}}"]);
+    let fixture = tempfile::tempdir_in(&dir).unwrap();
+    let core = crate::Core::init(fixture.path().join("profile")).unwrap();
+    let repo = format!("rookery-large-{}", new_id());
+    let target = format!("{repo}:target");
+    let retained = format!("{repo}:retained");
+    let (archive, expected_id, diff_id) = large_archive(fixture.path(), &target, arch.trim());
+
+    for condition in ["cold", "warm"] {
+        eprintln!("{condition} layer: {diff_id}");
+        let (preview, preflight) = confirm(&core, &archive, &target).await;
+        assert!(preflight
+            .images
+            .iter()
+            .all(|image| image.reference != target));
+        let loaded = import(&core, preview).await;
+        assert_eq!(loaded.state, "done", "{:?}", loaded.error);
+        assert_eq!(loaded.loaded, [target.as_str()]);
+        assert_eq!(image_id(&endpoint, &target), expected_id);
+        if condition == "cold" {
+            docker(&endpoint, &["tag", &target, &retained]);
+            let untag = docker(&endpoint, &["image", "rm", "--no-prune", &target]);
+            assert!(!untag.lines().any(|line| line.starts_with("Deleted:")));
+            assert_eq!(image_id(&endpoint, &retained), expected_id);
+        }
+    }
 }

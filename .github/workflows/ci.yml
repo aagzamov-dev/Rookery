@@ -46,6 +46,13 @@ jobs:
       - run: npm --workspace apps/desktop run build
       - run: cargo build --locked -p rookery-tauri
       - run: cargo test --locked -p rookery-tauri --lib
+      - name: Measure native Dashboard timers on hosted desktops
+        if: github.event_name == 'push' && runner.os != 'Linux' && contains(github.event.head_commit.message, '[desktop-probe]')
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          node scripts/build-dashboard-probe.mjs "$RUNNER_TEMP/dashboard-assets"
+          cargo run --locked -p rookery-tauri --example dashboard_probe -- "$RUNNER_TEMP/dashboard-assets"
       - name: Exercise native PIN storage and last-window shutdown on an isolated desktop
         if: runner.os == 'Linux'
         env:
