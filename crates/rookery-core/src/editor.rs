@@ -861,14 +861,18 @@ impl Backups {
         idx.host_id = host_id.into();
         idx.path = path.into();
         let sha = sha256_hex(bytes);
-        // The same version twice (save, save again): one copy is enough.
+        // A duplicate counts only if it survives retention and its body is still intact.
+        let mut removed = prune(&mut idx.entries, now, BACKUPS_KEEP, BACKUP_MAX_AGE_MS);
+        idx.entries.retain(|e| {
+            e.sha256 != sha || self.read(host_id, path, &e.id).is_ok_and(|body| body == bytes)
+        });
         if !idx.entries.iter().any(|e| e.sha256 == sha) {
             let id = format!("{now}-{}", &new_id()[..6]);
             std::fs::write(dir.join(format!("{id}.bak")), bytes)?;
             // Stable timestamp sorting must retain capture order when several saves share a millisecond.
             idx.entries.insert(0, EditorBackup { id, at: now, size: bytes.len() as u64, sha256: sha });
         }
-        let removed = prune(&mut idx.entries, now, BACKUPS_KEEP, BACKUP_MAX_AGE_MS);
+        removed.extend(idx.entries.drain(BACKUPS_KEEP.min(idx.entries.len())..));
         let tmp = dir.join("index.json.tmp");
         std::fs::write(&tmp, serde_json::to_vec(&idx)?)?;
         std::fs::rename(&tmp, dir.join("index.json"))?;
@@ -974,6 +978,27 @@ mod tests {
     #[test]
     fn sha256_matches_known_value() {
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn captures_again_when_the_only_matching_backup_expired_or_is_damaged() {
+        for defect in ["expired", "missing", "corrupt"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Backups::new(tmp.path().to_path_buf());
+            store.add_at("host", "/config", b"original", 1).unwrap();
+            let id = store.list("host", "/config").unwrap()[0].id.clone();
+            let body = store.dir("host", "/config").join(format!("{id}.bak"));
+            match defect {
+                "missing" => std::fs::remove_file(body).unwrap(),
+                "corrupt" => std::fs::write(body, b"modified").unwrap(),
+                _ => {}
+            }
+            let now = if defect == "expired" { BACKUP_MAX_AGE_MS + 2 } else { 2 };
+            store.add_at("host", "/config", b"original", now).unwrap();
+            let entries = store.list("host", "/config").unwrap();
+            assert_eq!(entries.len(), 1, "{defect}");
+            assert_eq!(store.read("host", "/config", &entries[0].id).unwrap(), b"original", "{defect}");
+        }
     }
 
     #[test]

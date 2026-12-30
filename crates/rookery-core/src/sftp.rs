@@ -6,6 +6,7 @@
 //! and preserve remote-version conflict checks.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use parking_lot::Mutex;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{broadcast, Semaphore};
+use tokio::sync::{broadcast, OnceCell, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::model::{FileEntry, FileKind, Transfer, TransferState};
@@ -48,6 +49,14 @@ struct EditWatch {
     local: PathBuf,
 }
 
+impl Drop for EditWatch {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+type EditKey = (String, String);
+
 pub struct Sftp {
     conns: Arc<ConnectionManager>,
     db: Arc<crate::db::Db>,
@@ -58,7 +67,7 @@ pub struct Sftp {
     transfers: Mutex<HashMap<String, JoinHandle<()>>>,
     uploads: Mutex<HashMap<String, Arc<AtomicBool>>>,
     stopping_uploads: AtomicBool,
-    edits: Mutex<HashMap<String, EditWatch>>,
+    edits: Mutex<HashMap<EditKey, Arc<OnceCell<EditWatch>>>>,
     transfer_slots: Arc<Semaphore>,
     status: Mutex<HashMap<String, Transfer>>,
     /// Running ZIP / tar.gz jobs by the id the UI gave them, for Cancel.
@@ -642,14 +651,29 @@ impl Sftp {
 
     // --------------------------------------------------------- edit locally
 
-    fn edit_key(host_id: &str, remote: &str) -> String {
-        format!("{host_id}|{remote}")
+    fn edit_key(host_id: &str, remote: &str) -> EditKey {
+        (host_id.to_owned(), remote.to_owned())
     }
 
-    fn local_copy_path(&self, host_id: &str, remote: &str) -> PathBuf {
-        let (dir, name) = remote.rsplit_once('/').unwrap_or(("", remote));
-        let safe_dir: String = dir.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
-        self.cache_dir.join("edit").join(host_id).join(safe_dir).join(name)
+    async fn create_edit_copy(&self, remote: &str, data: &[u8]) -> Result<PathBuf> {
+        let root = self.cache_dir.join("edit-copies");
+        tokio::fs::create_dir_all(&root).await?;
+        // Each editing session owns a new directory. Existing drafts and legacy
+        // paths can never become the destination of another download.
+        let dir = root.join(new_id());
+        let mut builder = tokio::fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(&dir).await?;
+        let path = dir.join(local_edit_name(remote));
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&path).await?;
+        file.write_all(data).await?;
+        file.flush().await?;
+        Ok(path)
     }
 
     async fn remote_mtime(&self, host_id: &str, remote: &str) -> Result<i64> {
@@ -685,6 +709,13 @@ impl Sftp {
 
     /// Download `remote` to the edit cache, start watching it, return the local path to open.
     pub async fn edit_open(self: &Arc<Self>, host_id: &str, remote: &str) -> Result<PathBuf> {
+        if !self.vault.lock().is_unlocked() {
+            return Err(Error::VaultLocked);
+        }
+        self.open_edit_with(host_id, remote, || self.read_edit_source(host_id, remote)).await
+    }
+
+    async fn read_edit_source(&self, host_id: &str, remote: &str) -> Result<(Vec<u8>, i64)> {
         let c = self.conn(host_id).await?;
         let r = c.s.metadata(remote).await;
         let meta = self.on_err(host_id, r).await?;
@@ -695,18 +726,49 @@ impl Sftp {
         let mut data = Vec::new();
         src.take(EDIT_MAX_BYTES + 1).read_to_end(&mut data).await?;
         if data.len() as u64 > EDIT_MAX_BYTES { return Err(Error::Other("file is larger than 20 MB — download it or use Database → Import".into())); }
-        let local = self.local_copy_path(host_id, remote);
-        if let Some(p) = local.parent() {
-            tokio::fs::create_dir_all(p).await?;
-        }
-        tokio::fs::write(&local, &data).await?;
+        Ok((data, meta.mtime.unwrap_or(0) as i64))
+    }
 
-        self.edit_stop(host_id, remote);
-        let base_mtime = Arc::new(Mutex::new(meta.mtime.unwrap_or(0) as i64));
-        let me = self.clone();
+    async fn open_edit_with<F>(
+        self: &Arc<Self>,
+        host_id: &str,
+        remote: &str,
+        read: impl FnOnce() -> F,
+    ) -> Result<PathBuf>
+    where
+        F: Future<Output = Result<(Vec<u8>, i64)>>,
+    {
+        let key = Self::edit_key(host_id, remote);
+        let entry = self.edits.lock().entry(key.clone()).or_default().clone();
+        let is_current = || self.edits.lock().get(&key).is_some_and(|current| Arc::ptr_eq(current, &entry));
+        let watch = entry.get_or_try_init(|| async {
+            let (data, mtime) = read().await?;
+            if !is_current() {
+                return Err(Error::Other("Local editing was stopped".into()));
+            }
+            let local = self.create_edit_copy(remote, &data).await?;
+            let initial_mtime = local_mtime(&local).await;
+            Ok(self.watch_edit(host_id, remote, local, mtime, initial_mtime))
+        }).await;
+        match watch {
+            Ok(watch) if is_current() => Ok(watch.local.clone()),
+            Ok(_) => Err(Error::Other("Local editing was stopped".into())),
+            Err(error) => {
+                let mut edits = self.edits.lock();
+                if Arc::strong_count(&entry) == 2 && edits.get(&key).is_some_and(|current| Arc::ptr_eq(current, &entry)) {
+                    edits.remove(&key);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn watch_edit(&self, host_id: &str, remote: &str, local: PathBuf, mtime: i64, initial_mtime: Option<SystemTime>) -> EditWatch {
+        let base_mtime = Arc::new(Mutex::new(mtime));
+        let events = self.events.clone();
         let (host, rem, path) = (host_id.to_string(), remote.to_string(), local.clone());
         let task = tokio::spawn(async move {
-            let mut last_local = local_mtime(&path).await;
+            let mut last_local = initial_mtime;
             loop {
                 tokio::time::sleep(EDIT_POLL).await;
                 let now = local_mtime(&path).await;
@@ -714,11 +776,10 @@ impl Sftp {
                     continue;
                 }
                 last_local = now;
-                let _ = me.events.send(CoreEvent::EditSync { host_id: host.clone(), remote: rem.clone(), state: "pending".into(), message: Some("Local changes await upload. Review and upload from Files.".into()) });
+                let _ = events.send(CoreEvent::EditSync { host_id: host.clone(), remote: rem.clone(), state: "pending".into(), message: Some("Local changes await upload. Review and upload from Files.".into()) });
             }
         });
-        self.edits.lock().insert(Self::edit_key(host_id, remote), EditWatch { task, base_mtime, local: local.clone() });
-        Ok(local)
+        EditWatch { task, base_mtime, local }
     }
 
     async fn sync_edit(&self, host_id: &str, remote: &str, local: &Path, base: &Arc<Mutex<i64>>, force: bool, confirmed: bool) -> Result<()> {
@@ -757,6 +818,7 @@ impl Sftp {
             let edits = self.edits.lock();
             let w = edits
                 .get(&Self::edit_key(host_id, remote))
+                .and_then(|entry| entry.get())
                 .ok_or_else(|| Error::NotFound("this file is not open for editing".into()))?;
             (w.local.clone(), w.base_mtime.clone())
         };
@@ -764,21 +826,12 @@ impl Sftp {
     }
 
     pub fn edit_stop(&self, host_id: &str, remote: &str) {
-        if let Some(w) = self.edits.lock().remove(&Self::edit_key(host_id, remote)) {
-            w.task.abort();
-        }
+        self.edits.lock().remove(&Self::edit_key(host_id, remote));
     }
 
     /// Server tab closed: stop edit watchers and drop the SFTP channel.
     pub async fn close(&self, host_id: &str) {
-        let prefix = format!("{host_id}|");
-        self.edits.lock().retain(|k, w| {
-            let keep = !k.starts_with(&prefix);
-            if !keep {
-                w.task.abort();
-            }
-            keep
-        });
+        self.edits.lock().retain(|(host, _), _| host != host_id);
         self.sessions.lock().await.remove(host_id);
     }
 }
@@ -863,6 +916,27 @@ async fn publish_upload(c: &Conn, staging: &str, remote: &str, original: &str, s
 
 async fn local_mtime(p: &Path) -> Option<SystemTime> {
     tokio::fs::metadata(p).await.ok()?.modified().ok()
+}
+
+fn local_edit_name(remote: &str) -> String {
+    let mut name = String::new();
+    for c in remote.rsplit('/').next().unwrap_or_default().chars() {
+        let c = if c.is_control() || "<>:\"\\|?*".contains(c) { '_' } else { c };
+        if name.len() + c.len_utf8() > 240 {
+            break;
+        }
+        name.push(c);
+    }
+    let name = name.trim_end_matches([' ', '.']);
+    if name.is_empty() {
+        return "file".into();
+    }
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let dos_device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")).is_some_and(|suffix| {
+            matches!(suffix, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        });
+    if dos_device { format!("edit-{name}") } else { name.into() }
 }
 
 #[cfg(test)]
@@ -1013,6 +1087,78 @@ mod guard_tests {
     use super::*;
     use crate::model::{EnvLabel, Host, RefreshSetting, StartView};
 
+    #[tokio::test]
+    async fn edit_copies_isolate_remote_paths_and_keep_legacy_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        let legacy = core.sftp.cache_dir.join("edit/host/_a_b/config.toml");
+        tokio::fs::create_dir_all(legacy.parent().unwrap()).await.unwrap();
+        tokio::fs::write(&legacy, b"legacy draft").await.unwrap();
+        let first = core.sftp.open_edit_with("host", "/a/b/config.toml", || async { Ok((b"first".to_vec(), 1)) }).await.unwrap();
+        let second = core.sftp.open_edit_with("host", "/a_b/config.toml", || async { Ok((b"second".to_vec(), 1)) }).await.unwrap();
+        let third = core.sftp.open_edit_with("other", "/a/b/config.toml", || async { Ok((b"third".to_vec(), 1)) }).await.unwrap();
+        assert_ne!(first, second);
+        assert_ne!(first, third);
+        assert_eq!(first.file_name().unwrap(), "config.toml");
+        assert_eq!(tokio::fs::read(first).await.unwrap(), b"first");
+        assert_eq!(tokio::fs::read(second).await.unwrap(), b"second");
+        assert_eq!(tokio::fs::read(third).await.unwrap(), b"third");
+        assert_eq!(tokio::fs::read(legacy).await.unwrap(), b"legacy draft");
+    }
+
+    #[tokio::test]
+    async fn edit_copies_reopen_without_resetting_the_active_watch_or_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        let remote = "/draft.txt";
+        let path = core.sftp.open_edit_with("host", remote, || async { Ok((b"remote".to_vec(), 1)) }).await.unwrap();
+        let key = Sftp::edit_key("host", remote);
+        let task = core.sftp.edits.lock().get(&key).unwrap().get().unwrap().task.id();
+        tokio::fs::write(&path, b"unsaved draft").await.unwrap();
+        let reopened = core.sftp.open_edit_with("host", remote, || async { Err(Error::Other("reopen does not need the server".into())) }).await.unwrap();
+        let edits = core.sftp.edits.lock();
+        let watch = edits.get(&key).unwrap().get().unwrap();
+        assert_eq!(watch.task.id(), task);
+        assert_eq!(*watch.base_mtime.lock(), 1);
+        assert_eq!(reopened, path);
+        drop(edits);
+        assert_eq!(tokio::fs::read(path).await.unwrap(), b"unsaved draft");
+    }
+
+    #[tokio::test]
+    async fn edit_copies_concurrent_first_opens_share_one_download() {
+        use std::sync::atomic::AtomicUsize;
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        let calls = AtomicUsize::new(0);
+        let read = || async {
+            calls.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            Ok((b"remote".to_vec(), 1))
+        };
+        let (first, second) = tokio::join!(
+            core.sftp.open_edit_with("host", "/draft.txt", read),
+            core.sftp.open_edit_with("host", "/draft.txt", read),
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(first.unwrap(), second.unwrap());
+        assert_eq!(core.sftp.edits.lock().len(), 1);
+    }
+
+    #[test]
+    fn edit_copies_keep_a_portable_filename() {
+        for (remote, expected) in [
+            ("/root/.env", ".env"),
+            ("/root/my file.json", "my file.json"),
+            ("/root/..", "file"),
+            ("/root/a:b\\file.json", "a_b_file.json"),
+            ("/root/NUL.txt", "edit-NUL.txt"),
+            ("/root/LPT¹.log", "edit-LPT¹.log"),
+        ] {
+            assert_eq!(local_edit_name(remote), expected);
+        }
+    }
+
     #[test]
     fn new_names_allow_no_extension_and_dot_files_only() {
         for ok in ["Dockerfile", "Makefile", ".env", "a.b.c", "файл", "with space"] {
@@ -1057,7 +1203,8 @@ mod guard_tests {
         let error = core.sftp.sync_edit(&host.id, "/remote", &local, &base, false, false).await.unwrap_err();
         assert!(error.to_string().contains("production"));
         assert!(core.connections.all_info().is_empty());
-        core.sftp.edits.lock().insert(Sftp::edit_key(&host.id, "/remote"), EditWatch { task: tokio::spawn(std::future::pending()), base_mtime: base, local: local.clone() });
+        let watch = EditWatch { task: tokio::spawn(std::future::pending()), base_mtime: base, local: local.clone() };
+        core.sftp.edits.lock().insert(Sftp::edit_key(&host.id, "/remote"), Arc::new(OnceCell::new_with(Some(watch))));
         core.lock(false).await;
         assert!(core.sftp.edits.lock().contains_key(&Sftp::edit_key(&host.id, "/remote")));
         assert_eq!(tokio::fs::read_to_string(local).await.unwrap(), "local changes");

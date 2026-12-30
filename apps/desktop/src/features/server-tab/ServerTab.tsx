@@ -33,6 +33,7 @@ import { useUi } from "../../stores/ui";
 import { useVault } from "../../stores/vault";
 import { Button } from "../../ui/primitives";
 import { bytes, pct, rate, uptime } from "../../ui/format";
+import { BroadcastBanner } from "./terminal/BroadcastBanner";
 import { SessionMenu } from "./terminal/SessionMenu";
 import { TerminalPane } from "./terminal/TerminalPane";
 import { SnippetBar } from "../snippets/SnippetBar";
@@ -342,22 +343,11 @@ function ViewBar({ hostId, current, disconnected, onSelect }: { hostId: string; 
 function TerminalView({ hostId, visible, active, disconnected }: { hostId: string; visible: boolean; active: boolean; disconnected: boolean }) {
   const views = useTabs((s) => s.views[hostId]);
   const panelOpen = useFiles((s) => s.byHost[hostId]?.panelOpen ?? false);
-  const broadcast = useTermUi((s) => s.broadcast);
-  const setBroadcast = useTermUi((s) => s.setBroadcast);
-  const broadcasting = broadcast.mode === "all" || (broadcast.mode === "tab" && broadcast.hostId === hostId);
   if (!views) return null;
   return (
     <div className="absolute inset-0 flex" style={{ display: visible ? "flex" : "none" }}>
       <div className="relative min-w-0 flex-1">
-        {broadcasting && (
-          <div className="absolute inset-x-0 top-0 z-10 flex items-center gap-2 border-b border-[#6A5828] bg-[#352F20] px-3 py-1 text-xs text-[#F7CB6A]">
-            <Radio size={12} /> Broadcasting — what you type goes to {terminalRegistry.broadcastTargets()} terminals
-            {broadcast.mode === "all" ? " in all tabs" : " in this tab"}
-            <button onClick={() => setBroadcast("off", null)} className="ml-auto text-text underline">
-              Stop
-            </button>
-          </div>
-        )}
+        <BroadcastBanner hostId={hostId} />
         {views.terminals.map((t) => (
           hostId === COMPUTER_ID ? <ComputerTerminal key={t.key} termKey={t.key} visible={visible && views.activeTerminal === t.key} active={active && views.activeTerminal === t.key} cwd={t.cwd} container={t.container} /> : <TerminalPane key={t.key} termKey={t.key} hostId={hostId} visible={visible && views.activeTerminal === t.key} active={active && views.activeTerminal === t.key} disconnected={disconnected} opts={{ cwd: t.cwd, container: t.container, mode: t.mode, tmuxId: t.tmuxId }} />
         ))}

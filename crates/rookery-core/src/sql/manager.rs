@@ -829,8 +829,8 @@ impl SqlManager {
                 break;
             };
 
-            // Writes on a protected session always go into a transaction.
-            if protected && !read_only && info.changes_data() && !info.no_tx && !tx_open {
+            // Start a transaction for changes that normally participate in one.
+            if protected && !read_only && info.starts_protected_transaction(engine) && !tx_open {
                 if let Err(e) = conn.tx("BEGIN").await {
                     sink.error(e.message, None);
                     break;
@@ -897,8 +897,7 @@ impl SqlManager {
                                 ended_tx = true;
                             }
                             Kind::Write if st.tx_open => st.tx_rows += done.affected.unwrap_or(0),
-                            // MySQL commits DDL at once.
-                            Kind::Ddl if engine == DbEngine::Mysql && st.tx_open => {
+                            Kind::Ddl if engine == DbEngine::Mysql && info.commits_mysql_transaction() && st.tx_open => {
                                 st.tx_open = false;
                                 st.tx_rows = 0;
                                 ended_tx = true;
@@ -1738,7 +1737,8 @@ mod tests {
         // allow changes: writes go into a transaction; rollback undoes them
         core.sql.allow_writes(&sid, 15).await.unwrap();
         let values: Vec<String> = (1..=37).map(|i| format!("({i})")).collect();
-        let script = format!("create temporary table t (a int); insert into t values {}", values.join(","));
+        let storage = if pg { "" } else { " ENGINE=InnoDB" };
+        let script = format!("create temporary table t (a int){storage}; insert into t values {}", values.join(","));
         let ev = run_and_collect(&core, &mut rx, &sid, &script, None).await;
         assert_eq!(first_error(&ev), None);
         {
@@ -1755,10 +1755,24 @@ mod tests {
         }
         let ev = run_and_collect(&core, &mut rx, &sid, "select count(*) from t", None).await;
         assert_eq!(first_cell(&ev).as_deref(), Some("37"));
+        if !pg {
+            for ddl in ["create temporary table scratch (a int)", "drop temporary table scratch"] {
+                let ev = run_and_collect(&core, &mut rx, &sid, ddl, None).await;
+                assert_eq!(first_error(&ev), None);
+                let sess = core.sql.session(&sid).unwrap();
+                let st = sess.st.lock();
+                assert!(st.tx_open, "{ddl} ended the transaction");
+                assert_eq!(st.tx_rows, 37, "{ddl} reset the pending row count");
+            }
+            let ev = run_and_collect(&core, &mut rx, &sid, "insert into t values (38)", None).await;
+            assert_eq!(first_error(&ev), None);
+        }
         core.sql.tx(&sid, TxAction::Rollback).await.unwrap();
         let ev = run_and_collect(&core, &mut rx, &sid, "select count(*) from t", None).await;
         if pg {
             assert!(first_error(&ev).is_some(), "the table was created in the rolled-back transaction");
+        } else {
+            assert_eq!(first_cell(&ev).as_deref(), Some("0"), "temporary DDL did not commit pending rows");
         }
         // writes off again
         core.sql.allow_writes(&sid, 0).await.unwrap();

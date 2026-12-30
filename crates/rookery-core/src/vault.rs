@@ -37,20 +37,20 @@ pub const PIN_COOLDOWN_MS: i64 = 30_000;
 const MASTER_KDF: KdfParams = KdfParams { m_kib: 64 * 1024, t: 3, p: 1 };
 const PIN_KDF: KdfParams = KdfParams { m_kib: 19 * 1024, t: 2, p: 1 };
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct KdfParams {
     m_kib: u32,
     t: u32,
     p: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Sealed {
     nonce: String,
     ct: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct VaultFile {
     version: u32,
     vault_id: String,
@@ -320,20 +320,22 @@ impl Vault {
     pub fn set(&mut self, id: &str, value: &str) -> Result<()> {
         let vk = self.vk.as_ref().ok_or(Error::VaultLocked)?;
         let sealed = seal(vk, value.as_bytes(), id.as_bytes())?;
-        let file = self.file.as_mut().ok_or(Error::VaultNotInitialised)?;
-        file.secrets.insert(id.to_string(), sealed);
-        self.save()
+        self.update_secrets(|secrets| {
+            secrets.insert(id.to_string(), sealed);
+        })
     }
 
     pub fn delete(&mut self, id: &str) -> Result<()> {
         if self.vk.is_none() {
             return Err(Error::VaultLocked);
         }
-        let file = self.file.as_mut().ok_or(Error::VaultNotInitialised)?;
-        if file.secrets.remove(id).is_some() {
-            self.save()?;
+        let file = self.file.as_ref().ok_or(Error::VaultNotInitialised)?;
+        if !file.secrets.contains_key(id) {
+            return Ok(());
         }
-        Ok(())
+        self.update_secrets(|secrets| {
+            secrets.remove(id);
+        })
     }
 
     /// Remove every secret whose id starts with `prefix` (e.g. `identity:<id>:`).
@@ -341,13 +343,25 @@ impl Vault {
         if self.vk.is_none() {
             return Err(Error::VaultLocked);
         }
-        let file = self.file.as_mut().ok_or(Error::VaultNotInitialised)?;
-        let before = file.secrets.len();
-        file.secrets.retain(|k, _| !k.starts_with(prefix));
-        if file.secrets.len() != before {
-            self.save()?;
+        let file = self.file.as_ref().ok_or(Error::VaultNotInitialised)?;
+        if !file.secrets.keys().any(|id| id.starts_with(prefix)) {
+            return Ok(());
         }
-        Ok(())
+        self.update_secrets(|secrets| secrets.retain(|id, _| !id.starts_with(prefix)))
+    }
+
+    fn update_secrets(&mut self, update: impl FnOnce(&mut BTreeMap<String, Sealed>)) -> Result<()> {
+        let work = |vault: &mut Self| {
+            let file = vault.file.as_mut().ok_or(Error::VaultNotInitialised)?;
+            update(&mut file.secrets);
+            Ok(())
+        };
+        if self.defer_save {
+            // The surrounding batch owns rollback and persistence.
+            work(self)
+        } else {
+            self.atomic(work)
+        }
     }
 
     /// Every secret whose id starts with `prefix`, decrypted (backup export).
@@ -382,9 +396,11 @@ impl Vault {
         let before = self.file.clone();
         let result = work(self);
         if let Err(error) = &result {
-            self.file = before;
-            if let Err(restore) = self.save() {
-                return Err(Error::Other(format!("Import failed: {error}. Vault rollback could not be persisted: {restore}. Keep the original backup and retry after fixing storage access")));
+            if self.file != before {
+                self.file = before;
+                if let Err(restore) = self.save() {
+                    return Err(Error::Other(format!("{error}. Vault rollback could not be persisted: {restore}")));
+                }
             }
         }
         result
@@ -397,6 +413,7 @@ impl Vault {
         let result = work(self);
         self.defer_save = false;
         match result {
+            Ok(value) if self.file == before => Ok(value),
             Ok(value) => match self.save() {
                 Ok(()) => Ok(value),
                 Err(error) => { self.file = before; Err(error) }
@@ -517,6 +534,39 @@ mod tests {
 
     fn new_vault(dir: &tempfile::TempDir, pins: MemPins) -> Vault {
         Vault::with_pin_store(dir.path().join("vault.bin"), Box::new(pins)).unwrap()
+    }
+
+    #[test]
+    fn failed_set_keeps_existing_secrets() {
+        failed_secret_write(|vault| vault.set("identity:a:password", "replacement"));
+    }
+
+    #[test]
+    fn failed_delete_keeps_existing_secrets() {
+        failed_secret_write(|vault| vault.delete("identity:a:password"));
+    }
+
+    #[test]
+    fn failed_delete_prefix_keeps_existing_secrets() {
+        failed_secret_write(|vault| vault.delete_prefix("identity:a:"));
+    }
+
+    fn failed_secret_write(change: impl FnOnce(&mut Vault) -> Result<()>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = new_vault(&dir, MemPins::default());
+        vault.create("test master password").unwrap();
+        vault.set("identity:a:password", "test password").unwrap();
+        vault.set("identity:a:sudo", "test sudo").unwrap();
+        vault.set("identity:b:password", "other test password").unwrap();
+        let original = std::fs::read(&vault.path).unwrap();
+        let original_path = vault.path.clone();
+        vault.path = dir.path().join("missing").join("vault.bin");
+
+        assert!(change(&mut vault).is_err());
+        assert_eq!(vault.get("identity:a:password").unwrap().as_deref().map(String::as_str), Some("test password"));
+        assert_eq!(vault.get("identity:a:sudo").unwrap().as_deref().map(String::as_str), Some("test sudo"));
+        assert_eq!(vault.get("identity:b:password").unwrap().as_deref().map(String::as_str), Some("other test password"));
+        assert_eq!(std::fs::read(&original_path).unwrap(), original);
     }
 
     #[test]

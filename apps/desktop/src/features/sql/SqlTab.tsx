@@ -218,7 +218,7 @@ export function SqlTab({ tabKey, sessionId, extra, label, env, visible = true, r
       if (risk.mysqlDdl && meta.txOpen) {
         const ok = await askConfirm({
           title: "Commit the open transaction?",
-          body: "ALTER / CREATE / DROP commit immediately on MySQL. Your uncommitted changes are committed first.",
+          body: "This SQL includes a statement that commits your open MySQL transaction before running.",
           confirmLabel: "Run and commit",
           danger: true,
         });

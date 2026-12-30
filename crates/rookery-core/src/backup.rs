@@ -14,6 +14,8 @@
 //! Merge: per item, newest version wins; deletions travel as tombstones.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -440,18 +442,33 @@ fn open_file(header: &Header, header_bytes: &[u8], ct: &[u8], key: &[u8; 32]) ->
     Ok(serde_json::from_slice(&plain)?)
 }
 
-fn read_limited(path: &Path) -> Result<Vec<u8>> {
-    if std::fs::metadata(path)?.len() > MAX_FILE {
+fn check_file_size(len: u64) -> Result<()> {
+    if len > MAX_FILE {
         return Err(Error::Other("file is too large to be a Rookery backup".into()));
     }
-    Ok(std::fs::read(path)?)
+    Ok(())
+}
+
+fn read_limited(path: &Path) -> Result<Vec<u8>> {
+    let file = File::open(path)?;
+    check_file_size(file.metadata()?.len())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+    check_file_size(bytes.len() as u64)?;
+    Ok(bytes)
 }
 
 /// Atomic write next to the target (cloud clients never upload a half-written file).
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("rookery-tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
+    check_file_size(bytes.len() as u64)?;
+    let tmp = path.with_file_name(format!(".rookery-{}.tmp", new_id()));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let written = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) = written.and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -640,6 +657,7 @@ impl Backup {
             collect(&self.db, &v)?
         };
         let plain = Zeroizing::new(serde_json::to_vec(&payload)?);
+        check_file_size(plain.len() as u64)?;
         let cfg = self.config()?;
         let salt = match password {
             Some(_) => B64.encode(random::<16>()),
@@ -756,7 +774,6 @@ impl Backup {
         let mut total = MergeSummary::default();
         let mut merged_any = false;
         let mut peers = Vec::new();
-        let mut stale_own = Vec::new();
         for entry in std::fs::read_dir(folder)? {
             let path = entry?.path();
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
@@ -766,7 +783,7 @@ impl Backup {
             let Ok(bytes) = read_limited(&path) else { continue };
             let Ok((header, _, _)) = split_file(&bytes) else { continue };
             if header.device_id == cfg.device_id {
-                stale_own.push(path); // written under an old device name
+                // Renamed exports and cloud conflict copies can carry our device ID.
                 continue;
             }
             let stamp = mtime(&path);
@@ -802,10 +819,6 @@ impl Backup {
         }
         peers.sort_by(|a, b| a.device_name.cmp(&b.device_name));
         self.state.lock().peers = peers;
-        for p in stale_own {
-            let _ = std::fs::remove_file(p);
-        }
-
         // Push: our file, when our data changed (or it is missing).
         let rev = self.db.data_revision()?;
         let need = force_push || !own_path.exists() || self.state.lock().pushed.as_deref() != Some(rev.as_str());
@@ -1129,6 +1142,72 @@ mod tests {
         let (sum, _) = merge(&laptop, &p).unwrap();
         assert_eq!(sum.updated, 0);
         assert_eq!(laptop.get_db_connection("c1").unwrap().name, "renamed here");
+    }
+
+    #[test]
+    fn oversized_backup_does_not_replace_existing_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("previous.rookerybackup");
+        std::fs::write(&path, b"keep this backup").unwrap();
+        let too_large = vec![0; MAX_FILE as usize + 1];
+        assert!(write_atomic(&path, &too_large).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep this backup");
+    }
+
+    #[test]
+    fn backup_size_limit_includes_its_boundary() {
+        assert!(check_file_size(MAX_FILE - 1).is_ok());
+        assert!(check_file_size(MAX_FILE).is_ok());
+        assert!(check_file_size(MAX_FILE + 1).is_err());
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("too-large.rookerybackup");
+        File::create(&path).unwrap().set_len(MAX_FILE + 1).unwrap();
+        assert!(read_limited(&path).is_err());
+    }
+
+    #[test]
+    fn backup_publication_leaves_unrelated_staging_file_intact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("export.rookerybackup");
+        let other = path.with_extension("rookery-tmp");
+        std::fs::write(&path, b"old backup").unwrap();
+        std::fs::write(&other, b"other work").unwrap();
+        write_atomic(&path, b"new backup").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new backup");
+        assert_eq!(std::fs::read(&other).unwrap(), b"other work");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn sync_preserves_same_device_backups_when_publication_fails_and_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("sync");
+        std::fs::create_dir(&folder).unwrap();
+        let core = crate::Core::init(tmp.path().join("app")).unwrap();
+        core.vault.lock().create("master password").unwrap();
+        core.backup.set_password("sync password").unwrap();
+        core.backup.set_config(None, false, "Before".into()).unwrap();
+        let before = core.backup.config().unwrap();
+        core.backup.sync_inner(&folder, &before, false).unwrap();
+        let previous = std::fs::read_dir(&folder).unwrap().next().unwrap().unwrap().path();
+        let archive = folder.join("rookery-manual.rookerybackup");
+        std::fs::copy(&previous, &archive).unwrap();
+        let original = std::fs::read(&previous).unwrap();
+
+        core.backup.set_config(None, false, "After".into()).unwrap();
+        let after = core.backup.config().unwrap();
+        let destination = folder.join(format!("rookery-after-{}.rookerybackup", &after.device_id[..8]));
+        std::fs::create_dir(&destination).unwrap();
+        assert!(core.backup.sync_inner(&folder, &after, true).is_err());
+        assert_eq!(std::fs::read(&previous).unwrap(), original);
+        assert_eq!(std::fs::read(&archive).unwrap(), original);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 3);
+
+        std::fs::remove_dir(&destination).unwrap();
+        core.backup.sync_inner(&folder, &after, true).unwrap();
+        assert_eq!(core.backup.inspect_file(&destination, None).unwrap().device_name, "After");
+        assert_eq!(std::fs::read(&previous).unwrap(), original);
+        assert_eq!(std::fs::read(&archive).unwrap(), original);
     }
 
     #[test]

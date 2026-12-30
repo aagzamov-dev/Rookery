@@ -26,3 +26,12 @@ test('draft releases and unfinished asset uploads are not offered', () => {
   assert.deepEqual(selectDownloads([{ tag_name: 'v1.3.0', draft: true, assets: [asset('x.deb')] }]).downloads, {});
   assert.deepEqual(selectDownloads([{ tag_name: 'v1.3.0', assets: [{ ...asset('x.deb'), state: 'starter' }] }]).downloads, {});
 });
+
+test('first-install guidance keeps operating system warnings intact', () => {
+  const { readFileSync } = require('node:fs');
+  const { join } = require('node:path');
+  for (const file of ['index.html', 'main.js', 'llms.txt', '../.github/release-notes.md', '../docs/06-AUTO-UPDATE.md']) {
+    const text = readFileSync(join(__dirname, file), 'utf8');
+    assert.doesNotMatch(text, /com\.apple\.quarantine|run anyway|updates install by themselves/i, file);
+  }
+});

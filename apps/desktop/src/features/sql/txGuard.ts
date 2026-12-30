@@ -2,6 +2,7 @@
 // switching database), ask: Commit / Rollback / Cancel (docs/07 §6).
 import { api, asCoreError } from "../../ipc/api";
 import { askChoice, askConfirm } from "../../stores/dialogs";
+import { useVault } from "../../stores/vault";
 import { useHosts } from "../../stores/hosts";
 import { useSql, type SqlSessionMeta } from "../../stores/sql";
 import { useTabs } from "../../stores/tabs";
@@ -32,6 +33,7 @@ export function openTransactions(tabKeys?: string[]): SqlSessionMeta[] {
  */
 export async function settleTransactions(metas: SqlSessionMeta[], action: string): Promise<boolean> {
   if (metas.length === 0) return true;
+  const workspace = useVault.getState().status;
   const list = metas.map((m) => `• ${sessionLabel(m)}${m.txRows ? ` · ${m.txRows} rows` : ""}`).join("\n");
   const choice = await askChoice({
     title: "Uncommitted changes",
@@ -43,6 +45,8 @@ export async function settleTransactions(metas: SqlSessionMeta[], action: string
   });
   if (!choice) return false;
   for (const m of metas) {
+    // A session ID can outlive the transaction the user reviewed.
+    if (useVault.getState().status !== workspace || useSql.getState().sessions[m.sessionId] !== m) return false;
     try {
       await api.sqlTx(m.sessionId, choice as "commit" | "rollback");
     } catch (e) {

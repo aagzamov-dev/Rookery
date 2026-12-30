@@ -1,9 +1,8 @@
 import { useState } from "react";
 import { ArrowUpCircle, PartyPopper, X } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { askConfirm } from "../stores/dialogs";
 import { anyImageImportRunning, useImageImports } from "../stores/docker";
-import { hasActiveUpload, openWork, RELEASES_URL, useUpdate } from "../stores/update";
+import { hasActiveUpload, RELEASES_URL, updateInProgress, useUpdate } from "../stores/update";
 import { useFiles } from "../stores/files";
 import { Button } from "../ui/primitives";
 
@@ -29,23 +28,9 @@ export function UpdateBanner() {
     );
   }
 
-  const busy = u.phase === "downloading" || u.phase === "installing";
+  const busy = updateInProgress(u.phase);
   if (!u.available || (u.dismissed && !busy)) return null;
   const pct = u.progress?.total ? Math.round((100 * u.progress.done) / u.progress.total) : null;
-
-  const start = async () => {
-    const w = openWork();
-    if (w.terminals + w.transfers > 0) {
-      const parts = [w.terminals && `${w.terminals} terminal${w.terminals === 1 ? "" : "s"}`, w.transfers && `${w.transfers} file transfer${w.transfers === 1 ? "" : "s"}`].filter(Boolean);
-      const ok = await askConfirm({
-        title: `Update to ${u.available!.version} now?`,
-        body: `Rookery restarts to update: ${parts.join(" and ")} will close. Your servers and data are kept.`,
-        confirmLabel: "Update and restart",
-      });
-      if (!ok) return;
-    }
-    void u.install();
-  };
 
   return (
     <div className="flex flex-col border-b border-line bg-accent-bg text-[13px]">
@@ -56,6 +41,8 @@ export function UpdateBanner() {
             ? `Installing Rookery ${u.available.version}… the app restarts in a moment.`
             : u.phase === "downloading"
               ? `Downloading Rookery ${u.available.version}${pct != null ? ` · ${pct}%` : "…"}`
+              : u.phase === "confirming"
+                ? "Update downloaded. Checking for unfinished work…"
               : u.phase === "error"
                 ? `Update failed: ${u.error}`
                 : `Rookery ${u.available.version} is available (you have ${u.current}).`}
@@ -72,7 +59,7 @@ export function UpdateBanner() {
               className="h-7"
               disabled={importing || uploading}
               title={importing || uploading ? "Finish or cancel active uploads before updating." : undefined}
-              onClick={() => void start()}
+              onClick={() => void u.install()}
             >
               {u.phase === "error" ? "Try again" : "Update"}
             </Button>

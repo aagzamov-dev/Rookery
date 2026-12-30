@@ -45,7 +45,7 @@ import { useHosts } from "../../stores/hosts";
 import { useKeys } from "../../stores/keys";
 import { QuickOpen } from "./QuickOpen";
 import { isMac } from "../../keys/chord";
-import { applyPrefs, checkServer, close, hooks, mounted, openFileOrSudo, pendingReveal, rebase, reload, replaceText, saveRaw, stateOf, textOf } from "./actions";
+import { applyPrefs, checkServer, close, hooks, isCurrentRevision, mounted, openFileOrSudo, pendingReveal, rebase, reload, replaceText, revisionOf, saveRaw, stateOf, type EditorRevision } from "./actions";
 import { states } from "./docs";
 import { HistoryDialog, MergeDialog, ReviewDialog, when, type MergeInput } from "./Dialogs";
 import { formatText } from "./format";
@@ -53,6 +53,7 @@ import { canFormat, LANG_LABEL } from "./lang";
 import { FileTree } from "./FileTree";
 
 type Note = { kind: "ok" | "error" | "info"; text: string } | null;
+type MergeRequest = MergeInput & { revision: EditorRevision };
 
 interface Pos {
   line: number;
@@ -94,8 +95,8 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
   const [note, setNote] = useState<Note>(null);
   const [pos, setPos] = useState<Pos | null>(null);
   const [saving, setSaving] = useState<string | null>(null);
-  const [merge, setMerge] = useState<MergeInput | null>(null);
-  const [review, setReview] = useState<{ key: string; text: string; mode: SaveMode } | null>(null);
+  const [merge, setMerge] = useState<MergeRequest | null>(null);
+  const [review, setReview] = useState<{ key: string; revision: EditorRevision; mode: SaveMode } | null>(null);
   const [history, setHistory] = useState(false);
   const [quick, setQuick] = useState(false);
   const tabMenu = useContextMenu();
@@ -205,12 +206,25 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
   // ------------------------------------------------------------ save
   const getDoc = (key: string) => useEditor.getState().byHost[hostId]?.docs.find((d) => d.key === key);
 
+  const canApplyRevision = (key: string, revision: EditorRevision) => {
+    if (isCurrentRevision(key, revision)) return true;
+    flash({ kind: "info", text: "The draft changed. Review your current edits and try again." });
+    return false;
+  };
+
+  const canApplyMerge = (request: MergeRequest) => {
+    if (canApplyRevision(request.key, request.revision)) return true;
+    setMerge((current) => current === request ? null : current);
+    return false;
+  };
+
   const save = async (key: string, asked: SaveMode = "normal", reviewed = false): Promise<boolean> => {
     const d = getDoc(key);
-    if (!d || d.readOnly || savingKeys.current.has(key)) return false;
+    const revision = revisionOf(key);
+    if (!d || !revision || d.readOnly || savingKeys.current.has(key)) return false;
     // Opened with sudo: it can only be written with sudo.
     const mode: SaveMode = d.sudo && asked === "normal" ? "sudo" : asked;
-    const text = textOf(key);
+    const text = revision.text.toString();
     if (asked === "normal" && text === d.baseText) {
       flash({ kind: "info", text: "No changes to save." }, 2000);
       return true;
@@ -220,7 +234,7 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
       return false;
     }
     if (isProd && !reviewed) {
-      setReview({ key, text, mode });
+      setReview({ key, revision, mode });
       return false;
     }
     savingKeys.current.add(key);
@@ -239,6 +253,7 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
       flash({ kind: "ok", text: `Saved ${d.name}: ${METHOD[out.method] ?? out.method}.` });
       return true;
     }
+    if (!canApplyRevision(key, revision)) return false;
     if (out.kind === "conflict") {
       if (out.deleted) {
         const c = await askChoice({
@@ -246,9 +261,9 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
           body: `${d.realPath} no longer exists. Nothing was written.\n\nCreate it again with your text?`,
           choices: [{ id: "create", label: "Create it again", variant: "primary" }],
         });
-        return c === "create" ? save(key, "overwrite", true) : false;
+        return c === "create" && canApplyRevision(key, revision) ? save(key, "overwrite", true) : false;
       }
-      setMerge({ key, mine: text, theirs: out.theirs, theirsVersion: out.theirs_version });
+      setMerge({ key, revision, mine: text, theirs: out.theirs, theirsVersion: out.theirs_version });
       return false;
     }
     const ok = await askConfirm({
@@ -257,15 +272,18 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
       confirmLabel: "Save with sudo",
       danger: isProd,
     });
-    return ok ? save(key, "sudo", true) : false;
+    return ok && canApplyRevision(key, revision) ? save(key, "sudo", true) : false;
   };
 
   const format = async (key: string) => {
     const d = getDoc(key);
-    if (!d || d.readOnly) return;
+    const revision = revisionOf(key);
+    if (!d || !revision || d.readOnly) return;
     if (!canFormat(d.lang)) return flash({ kind: "info", text: `No formatter for ${LANG_LABEL[d.lang]} files.` });
     try {
-      replaceText(key, await formatText(d.lang, textOf(key)));
+      const formatted = await formatText(d.lang, revision.text.toString());
+      if (!canApplyRevision(key, revision) || getDoc(key)?.lang !== d.lang) return;
+      replaceText(key, formatted);
       flash({ kind: "ok", text: "Formatted. Not saved yet." }, 2500);
     } catch (e) {
       // Prettier puts a code frame after the first line.
@@ -291,8 +309,9 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
   // ------------------------------------------------------------ tabs
   const closeDoc = async (key: string) => {
     const d = getDoc(key);
-    if (!d) return;
-    if (d.dirty) {
+    const before = revisionOf(key);
+    if (!d || !before) return;
+    if (d.dirty || before.text.toString() !== d.baseText) {
       const c = await askChoice({
         title: `Save changes to ${d.name}?`,
         body: "Your changes are lost if you don't save them.",
@@ -302,16 +321,39 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
         ],
       });
       if (!c) return;
-      if (c === "save" && !(await save(key))) return;
+      if (!isCurrentRevision(key, before)) {
+        flash({ kind: "info", text: "The editor changed while you were deciding. Review it before closing." });
+        return;
+      }
+      if (c === "save") {
+        if (!(await save(key))) return;
+        const current = getDoc(key);
+        const after = revisionOf(key);
+        if (!current || after?.instance !== before.instance) return;
+        if (after.text.toString() !== current.baseText) {
+          flash({ kind: "info", text: "Your newer edits are still open. Save again before closing." });
+          return;
+        }
+      }
     }
     close(key);
   };
 
   const compare = async (d: EditorDoc) => {
-    if (disconnected) return;
+    const revision = revisionOf(d.key);
+    if (disconnected || !revision) return;
     try {
       const f = d.sudo ? await api.editorOpenSudo(hostId, d.realPath) : await api.editorOpen(hostId, d.realPath);
-      setMerge({ key: d.key, mine: textOf(d.key), theirs: f.content, theirsVersion: f.version, compare: true });
+      if (!canApplyRevision(d.key, revision)) return;
+      setMerge({ key: d.key, revision, mine: revision.text.toString(), theirs: f.content, theirsVersion: f.version, compare: true });
+    } catch (e) {
+      setNote({ kind: "error", text: asCoreError(e).message });
+    }
+  };
+
+  const reloadRevision = async (key: string, before: EditorRevision) => {
+    try {
+      if (!(await reload(key, before))) flash({ kind: "info", text: "The editor changed while reloading. Your current text was kept." });
     } catch (e) {
       setNote({ kind: "error", text: asCoreError(e).message });
     }
@@ -319,11 +361,13 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
 
   const dropMine = async (d: EditorDoc) => {
     if (disconnected) return;
-    if (d.dirty) {
+    const before = revisionOf(d.key);
+    if (!before) return;
+    if (d.dirty || before.text.toString() !== d.baseText) {
       const ok = await askConfirm({ title: `Reload ${d.name} from ${location}?`, body: "Your unsaved changes in this tab are lost.", confirmLabel: "Reload", danger: true });
       if (!ok) return;
     }
-    await reload(d.key).catch((e) => setNote({ kind: "error", text: asCoreError(e).message }));
+    await reloadRevision(d.key, before);
   };
 
   /** Quick open: ⌘P on macOS (Ctrl+P moves the cursor up there), Ctrl+P elsewhere; before the editor sees it. */
@@ -548,6 +592,7 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
           input={merge}
           onCancel={() => setMerge(null)}
           onSave={(text) => {
+            if (!canApplyMerge(merge)) return;
             const key = merge.key;
             rebase(key, merge.theirsVersion, merge.theirs);
             replaceText(key, text);
@@ -555,20 +600,21 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
             void save(key, "normal", true);
           }}
           onTakeTheirs={async () => {
-            const d = getDoc(merge.key)!;
+            if (!canApplyMerge(merge)) return;
             const ok = await askConfirm({ title: "Use the stored version?", body: `Your changes in this tab are replaced by the file as it is on ${location} now.`, confirmLabel: "Use theirs", danger: true });
-            if (!ok) return;
+            if (!ok || !canApplyMerge(merge)) return;
             setMerge(null);
-            await reload(d.key).catch((e) => setNote({ kind: "error", text: asCoreError(e).message }));
+            await reloadRevision(merge.key, merge.revision);
           }}
           onOverwrite={async () => {
+            if (!canApplyMerge(merge)) return;
             const ok = await askConfirm({
               title: "Overwrite the stored version with yours?",
               body: `Their changes are lost on ${location}. Their version is kept in History on this PC.`,
               confirmLabel: "Overwrite",
               danger: true,
             });
-            if (!ok) return;
+            if (!ok || !canApplyMerge(merge)) return;
             const key = merge.key;
             setMerge(null);
             void save(key, "overwrite", true);
@@ -578,13 +624,13 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
       {review && !disconnected && getDoc(review.key) && (
         <ReviewDialog
           doc={getDoc(review.key)!}
-          text={review.text}
+          text={review.revision.text.toString()}
           hostName={hostId === COMPUTER_ID ? "This computer" : host?.name ?? "server"}
           onCancel={() => setReview(null)}
           onSave={() => {
             const r = review;
             setReview(null);
-            void save(r.key, r.mode, true);
+            if (canApplyRevision(r.key, r.revision)) void save(r.key, r.mode, true);
           }}
         />
       )}

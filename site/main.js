@@ -5,7 +5,6 @@
 
   const REPO = "aagzamov-dev/Rookery";
   const RELEASES = `https://github.com/${REPO}/releases/latest`;
-  const COMMAND = 'xattr -dr com.apple.quarantine "/Applications/Rookery.app"';
   const $ = (s, root = document) => root.querySelector(s);
   const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 
@@ -37,14 +36,6 @@
     say(done);
   }
 
-  $$("[data-copy-cmd]").forEach((b) =>
-    b.addEventListener("click", () => {
-      copy(COMMAND, "Command copied. Paste it into Terminal.");
-      const label = b.textContent;
-      b.textContent = "Copied";
-      setTimeout(() => (b.textContent = label), 1500);
-    }),
-  );
   $$("[data-copy-link]").forEach((b) => b.addEventListener("click", () => copy(location.href.split("#")[0], "Link copied.")));
 
   // ------------------------------------------------------------ latest release

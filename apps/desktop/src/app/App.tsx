@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useHosts } from "../stores/hosts";
 import { trackWindowActivity } from "../stores/ui";
 import { needsLockScreen, useVault } from "../stores/vault";
+import { ModalsSuspended } from "../ui/primitives";
 import { LockScreen } from "./LockScreen";
 import { Shell } from "./Shell";
 
@@ -31,7 +32,11 @@ export function App() {
   // scrollback survive locking (subscriptions are stopped by the core).
   return (
     <>
-      {everUnlocked && <div className={locked ? "hidden" : "relative isolate h-full"} aria-hidden={locked || undefined}><Shell /></div>}
+      {everUnlocked && (
+        <div className={locked ? "hidden" : "relative isolate h-full"} hidden={locked} aria-hidden={locked || undefined}>
+          <ModalsSuspended.Provider value={locked}><Shell /></ModalsSuspended.Provider>
+        </div>
+      )}
       {locked && <LockScreen />}
     </>
   );

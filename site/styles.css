@@ -571,26 +571,6 @@ h3 {
   font-size: 14px;
   font-weight: 600;
 }
-.cmd {
-  margin-top: 10px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  background: var(--term);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 10px 10px 10px 14px;
-}
-.cmd code {
-  flex: 1;
-  min-width: 0;
-  font-family: var(--mono);
-  font-size: 13px;
-  color: var(--text);
-  /* Always the whole command, wrapped if needed: nothing hidden behind a scrollbar. */
-  overflow-wrap: anywhere;
-}
-
 /* ---------------------------------------------------------------- security, faq, cta */
 
 .facts {
@@ -900,10 +880,6 @@ h3 {
   }
   .panel {
     padding: 20px;
-  }
-  .cmd {
-    flex-direction: column;
-    align-items: stretch;
   }
   .cta {
     padding: 40px 20px;

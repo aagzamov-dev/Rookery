@@ -58,7 +58,7 @@ Migrations with `rusqlite_migration`; schema version stored in `settings`.
 - Settings → Security → Change PIN requires the current PIN or master password. Forgot PIN on the lock screen resets it with the master password in one verified operation. Existing PINs cannot be replaced through the first-run setup command. Failed verification or keychain writes preserve the previous lock state and PIN; current-PIN attempts use the same cooldown/disable policy as unlocking.
 - 4–6 digits (user choice). Auto-submit on last digit; no Enter; autofocus on show.
 - Attempts: 5 wrong → 30 s cooldown; 10 wrong → PIN entry disabled, master password required and PIN must be set again. Counter stored in keychain item metadata (not editable by deleting a file).
-- Auto-lock: idle (default 10 min), OS lock/sleep, app start. Optional "close SSH sessions on lock".
+- The idle timer defaults to 10 minutes. The workspace and its modal dialogs hide immediately when locking starts. The user can retry a failed lock while the workspace stays covered. Unlock becomes available after cleanup. Check OS sleep and lock behavior separately on each desktop platform.
 
 ### 2.4 Threat notes
 - Memory: secrets wrapped in `zeroize`/`secrecy` types; terminal buffers are not secret.
@@ -145,10 +145,10 @@ plaintext = { format:"rookery-data", version:1, groups, hosts, identities (+ the
 
 ### 5.3 Sync folder
 - The user picks a folder that Google Drive for desktop / OneDrive / Dropbox syncs: the same folder on each computer.
-- Each device writes **its own** file `rookery-<device-name>-<id8>.rookerybackup`, so two devices never write the same file and the cloud never makes "conflicted copies". Writes are atomic (temp file + rename).
-- **Sync** = read every other device's file whose (mtime, size) changed → merge → write our file if our data revision changed. Revision = a few MAX / COUNT queries.
-- **Auto sync:** on by default once a folder and password are set. Checks every 10 s; the checks are local file stats only. No network of its own: the cloud app moves the files.
-- The page lists the other devices in the folder with "wrote X ago" and any error. Renaming this device removes its old file.
+- Each device writes its own `rookery-<device-name>-<id8>.rookerybackup`. A new file is written to an exclusively created sibling and renamed after a successful write. Backup publication and reading share a 64 MiB limit.
+- Sync scans candidate files, checks their headers and merges changed peer backups. The device publishes when its revision changes or its own file is missing.
+- **Auto sync** checks every 10 seconds when enabled and configured. It reads local candidates before comparing timestamps. The cloud app handles network transport.
+- Renaming a device leaves its old file intact. Sync ignores other copies bearing its own device ID and preserves manual archives and cloud conflict copies.
 - After a merge the UI reloads hosts, snippets, shortcuts and dashboard settings. The title bar briefly shows "Synced · 3 added".
 
 ### 5.4 Backup file
@@ -169,6 +169,9 @@ plaintext = { format:"rookery-data", version:1, groups, hosts, identities (+ the
 ---
 
 ## 7. Importers (P1, v0.5)
+
+A username and key path may share a fresh login within one import. Imports never match existing credentials by username. Choose an existing login explicitly afterward. Entries without a username still respect configured group defaults.
+
 - `~/.ssh/config`: Host, HostName, User, Port, IdentityFile, ProxyJump → hosts + identities (key by path).
 - MobaXterm `.mxtsessions` (INI): sessions/folders → hosts/groups; passwords are not importable (MobaXterm encrypts them) → mark "needs password".
 - PuTTY: registry `HKCU\Software\SimonTatham\PuTTY\Sessions` → hosts.

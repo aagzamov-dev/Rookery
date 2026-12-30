@@ -1,0 +1,302 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { EditorFile } from "../../ipc/bindings/EditorFile";
+import type { SaveOutcome } from "../../ipc/bindings/SaveOutcome";
+
+const ipc = vi.hoisted(() => ({ open: vi.fn(), stat: vi.fn(), save: vi.fn(), choose: vi.fn(), confirm: vi.fn(), format: vi.fn() }));
+vi.mock("../../ipc/api", () => ({
+  api: { editorOpen: ipc.open, editorStat: ipc.stat, editorSave: ipc.save, settingGet: async () => null },
+  asCoreError: (cause: Error) => cause,
+}));
+vi.mock("../../stores/dialogs", () => ({ askChoice: ipc.choose, askConfirm: ipc.confirm, askText: vi.fn() }));
+vi.mock("./FileTree", () => ({ FileTree: () => null }));
+vi.mock("./languages", () => ({ supportFor: async () => [] }));
+vi.mock(import("./format"), async (original) => ({ ...await original(), formatText: ipc.format }));
+
+import { useEditor } from "../../stores/editor";
+import { emptyHost, useHosts } from "../../stores/hosts";
+import { checkServer, close, forgetHost, hooks, noteChange, openFile, reload, replaceText, saveRaw, textOf } from "./actions";
+import { EditorWorkspace } from "./EditorWorkspace";
+
+const hostId = "host";
+const original: EditorFile = {
+  path: "/draft.txt", real_path: "/draft.txt", content: "original",
+  version: { size: 8, mtime: 1, sha256: "original" }, eol: "lf", bom: false, mixed_eol: false,
+  read_only: false, read_only_reason: null, owned: true, mode: "644", sudo: false,
+};
+const remote: EditorFile = {
+  ...original, content: "remote update",
+  version: { size: 13, mtime: 2, sha256: "remote" },
+};
+const saved: SaveOutcome = { kind: "saved", version: { size: 5, mtime: 3, sha256: "draft" }, method: "atomic" };
+const conflict: SaveOutcome = { kind: "conflict", theirs: "draft", theirs_version: remote.version, deleted: false };
+
+function pending<T>() {
+  let finish!: (value: T) => void;
+  const result = new Promise<T>((resolve) => { finish = resolve; });
+  return { result, finish };
+}
+
+function edit(key: string, text: string) {
+  replaceText(key, text);
+  noteChange(key);
+}
+
+async function withWorkspace(test: (element: HTMLElement) => Promise<void>) {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const element = document.createElement("div");
+  document.body.append(element);
+  const root = createRoot(element);
+  try {
+    await act(async () => root.render(<EditorWorkspace hostId={hostId} visible={false} />));
+    await test(element);
+  } finally {
+    await act(async () => root.unmount());
+    element.remove();
+    vi.unstubAllGlobals();
+  }
+}
+
+function dialogButton(element: HTMLElement, label: string): HTMLButtonElement {
+  const buttons = [...element.querySelectorAll<HTMLButtonElement>("[role=dialog] button")];
+  return buttons.find((button) => button.textContent?.trim() === label)!;
+}
+
+beforeEach(() => {
+  ipc.open.mockReset().mockResolvedValue(original);
+  ipc.stat.mockReset().mockResolvedValue({ exists: true, ...original.version });
+  ipc.save.mockReset().mockResolvedValue(saved);
+  ipc.choose.mockReset().mockResolvedValue("save");
+  ipc.confirm.mockReset().mockResolvedValue(false);
+  ipc.format.mockReset();
+  useHosts.setState({ hosts: [] });
+});
+afterEach(() => {
+  for (const { key } of useEditor.getState().byHost[hostId]?.docs ?? []) close(key);
+  forgetHost(hostId);
+});
+
+it.each([
+  { name: "conflict", outcome: conflict },
+  { name: "deleted file", outcome: { ...conflict, deleted: true } },
+  { name: "sudo", outcome: { kind: "needs_sudo", message: "access denied" } },
+] satisfies { name: string; outcome: SaveOutcome }[])("does not ask about a delayed $name after the draft changes", async ({ outcome }) => {
+  const { key } = await openFile(hostId, original.path);
+  edit(key, "draft");
+  const write = pending<SaveOutcome>();
+  ipc.save.mockReturnValueOnce(write.result);
+  await withWorkspace(async (element) => {
+    await act(async () => hooks.get(hostId)!.save(key));
+    expect(ipc.save).toHaveBeenCalledOnce();
+    await act(async () => edit(key, "later changes"));
+    await act(async () => write.finish(outcome));
+    expect(element.querySelector("[role=dialog]")).toBeNull();
+    expect(ipc.choose).not.toHaveBeenCalled();
+    expect(ipc.confirm).not.toHaveBeenCalled();
+    expect(textOf(key)).toBe("later changes");
+  });
+});
+
+it("keeps newer edits when an open merge is accepted", async () => {
+  const { key } = await openFile(hostId, original.path);
+  edit(key, "draft");
+  ipc.save.mockResolvedValueOnce(conflict);
+  await withWorkspace(async (element) => {
+    await act(async () => hooks.get(hostId)!.save(key));
+    const button = dialogButton(element, "Save merged");
+    expect(button.disabled).toBe(false);
+    await act(async () => edit(key, "later changes"));
+    await act(async () => button.click());
+    expect(textOf(key)).toBe("later changes");
+    expect(ipc.save).toHaveBeenCalledOnce();
+  });
+});
+
+it.each(["Overwrite with mine…", "Use the stored version"])("drops a stale merge confirmation for %s after reopen", async (label) => {
+  const { key } = await openFile(hostId, original.path);
+  edit(key, "draft");
+  ipc.save.mockResolvedValueOnce(conflict);
+  const confirm = pending<boolean>();
+  ipc.confirm.mockReturnValueOnce(confirm.result);
+  await withWorkspace(async (element) => {
+    await act(async () => hooks.get(hostId)!.save(key));
+    await act(async () => dialogButton(element, label).click());
+    expect(ipc.confirm).toHaveBeenCalledOnce();
+    await act(async () => {
+      close(key);
+      await openFile(hostId, original.path);
+      edit(key, "new file instance");
+    });
+    await act(async () => confirm.finish(true));
+    expect(ipc.save).toHaveBeenCalledOnce();
+    expect(ipc.open).toHaveBeenCalledTimes(2);
+    expect(textOf(key)).toBe("new file instance");
+  });
+});
+
+it.each(["Overwrite with mine…", "Use the stored version"])("does not ask to %s for an outdated merge", async (label) => {
+  const { key } = await openFile(hostId, original.path);
+  edit(key, "draft");
+  ipc.save.mockResolvedValueOnce(conflict);
+  await withWorkspace(async (element) => {
+    await act(async () => hooks.get(hostId)!.save(key));
+    await act(async () => edit(key, "later changes"));
+    await act(async () => dialogButton(element, label).click());
+    expect(ipc.confirm).not.toHaveBeenCalled();
+    expect(textOf(key)).toBe("later changes");
+  });
+});
+
+it.each(["deleted", "sudo"] as const)("does not retry a %s save after typing during confirmation", async (mode) => {
+  const { key } = await openFile(hostId, original.path);
+  edit(key, "draft");
+  const choosing = pending<string>();
+  const confirming = pending<boolean>();
+  if (mode === "deleted") {
+    ipc.save.mockResolvedValueOnce({ ...conflict, deleted: true });
+    ipc.choose.mockReturnValueOnce(choosing.result);
+  } else {
+    ipc.save.mockResolvedValueOnce({ kind: "needs_sudo", message: "access denied" });
+    ipc.confirm.mockReturnValueOnce(confirming.result);
+  }
+  await withWorkspace(async () => {
+    await act(async () => hooks.get(hostId)!.save(key));
+    expect(mode === "deleted" ? ipc.choose : ipc.confirm).toHaveBeenCalledOnce();
+    await act(async () => edit(key, "later changes"));
+    await act(async () => {
+      if (mode === "deleted") choosing.finish("create");
+      else confirming.finish(true);
+    });
+    expect(ipc.save).toHaveBeenCalledOnce();
+  });
+});
+
+it.each([false, true])("saves only the reviewed production revision (edited during review: %s)", async (edited) => {
+  useHosts.setState({ hosts: [{ ...emptyHost(), id: hostId, name: "Production", env_label: "prod" }] });
+  const { key } = await openFile(hostId, original.path);
+  edit(key, "draft");
+  await withWorkspace(async (element) => {
+    await act(async () => hooks.get(hostId)!.save(key));
+    expect(ipc.save).not.toHaveBeenCalled();
+    if (edited) await act(async () => edit(key, "unreviewed changes"));
+    await act(async () => dialogButton(element, "Save to PROD").click());
+    if (edited) {
+      expect(ipc.save).not.toHaveBeenCalled();
+      expect(textOf(key)).toBe("unreviewed changes");
+    } else {
+      expect(ipc.save).toHaveBeenCalledExactlyOnceWith(hostId, original.path, "draft", "lf", false, original.version, "normal", true);
+    }
+  });
+});
+
+it.each([false, true])("formats only the current draft (edited while formatting: %s)", async (edited) => {
+  const json = { ...original, path: "/draft.json", real_path: "/draft.json" };
+  ipc.open.mockResolvedValueOnce(json);
+  const { key } = await openFile(hostId, json.path);
+  const formatted = pending<string>();
+  ipc.format.mockReturnValueOnce(formatted.result);
+  edit(key, '{"value":1}');
+  await withWorkspace(async () => {
+    await act(async () => hooks.get(hostId)!.format(key));
+    expect(ipc.format).toHaveBeenCalledExactlyOnceWith("json", '{"value":1}');
+    if (edited) await act(async () => edit(key, '{"value":2}'));
+    await act(async () => formatted.finish('{"value": 1}\n'));
+    expect(textOf(key)).toBe(edited ? '{"value":2}' : '{"value": 1}\n');
+  });
+});
+
+it("keeps edits made after a reload began", async () => {
+  const { key } = await openFile(hostId, original.path);
+  const read = pending<EditorFile>();
+  ipc.open.mockReturnValueOnce(read.result);
+  const reloading = reload(key);
+  edit(key, "new draft");
+  read.finish(remote);
+  await reloading;
+  expect(textOf(key)).toBe("new draft");
+  expect(useEditor.getState().byHost[hostId].docs[0]).toMatchObject({ dirty: true, base: original.version });
+});
+
+it("automatically reloads a changed clean file using a single read", async () => {
+  const { key } = await openFile(hostId, original.path);
+  ipc.stat.mockResolvedValue({ exists: true, ...remote.version });
+  ipc.open.mockResolvedValue(remote);
+  await checkServer(hostId);
+  expect(ipc.open).toHaveBeenCalledTimes(2); // Initial open plus one refresh.
+  expect(textOf(key)).toBe(remote.content);
+  expect(useEditor.getState().byHost[hostId].docs[0]).toMatchObject({ dirty: false, base: remote.version });
+});
+
+it("shows the remote change without replacing edits made during the automatic read", async () => {
+  const { key } = await openFile(hostId, original.path);
+  const read = pending<EditorFile>();
+  ipc.stat.mockResolvedValue({ exists: true, ...remote.version });
+  ipc.open.mockReturnValueOnce(read.result);
+  const checking = checkServer(hostId);
+  await Promise.resolve();
+  expect(ipc.open).toHaveBeenCalledTimes(2);
+  edit(key, "new draft");
+  read.finish(remote);
+  await checking;
+  expect(textOf(key)).toBe("new draft");
+  expect(useEditor.getState().byHost[hostId].docs[0]).toMatchObject({
+    dirty: true, base: original.version, changed: { exists: true, mtime: remote.version.mtime },
+  });
+});
+
+it("does not apply a delayed reload to a tab reopened at the same path", async () => {
+  const { key } = await openFile(hostId, original.path);
+  const read = pending<EditorFile>();
+  ipc.open.mockReturnValueOnce(read.result);
+  const reloading = reload(key);
+  close(key);
+  await openFile(hostId, original.path);
+  read.finish(remote);
+  await reloading;
+  expect(textOf(key)).toBe(original.content);
+});
+
+it("does not apply a delayed save result to a tab reopened at the same path", async () => {
+  const { key } = await openFile(hostId, original.path);
+  const write = pending<SaveOutcome>();
+  ipc.save.mockReturnValueOnce(write.result);
+  edit(key, "draft");
+  const saving = saveRaw(key, "draft", "normal");
+  close(key);
+  await openFile(hostId, original.path);
+  write.finish(saved);
+  await saving;
+  expect(textOf(key)).toBe(original.content);
+  expect(useEditor.getState().byHost[hostId].docs[0]).toMatchObject({ dirty: false, base: original.version });
+});
+
+it.each([false, true])("closes only when save includes the latest text (typed while saving: %s)", async (typeWhileSaving) => {
+  const { key } = await openFile(hostId, original.path);
+  edit(key, "draft");
+  const write = pending<SaveOutcome>();
+  ipc.save.mockReturnValueOnce(write.result);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const element = document.createElement("div");
+  document.body.append(element);
+  const root = createRoot(element);
+  try {
+    await act(async () => root.render(<EditorWorkspace hostId={hostId} visible={false} />));
+    const button = element.querySelector<HTMLButtonElement>('button[aria-label="Close draft.txt (unsaved changes)"]')!;
+    await act(async () => button.click());
+    expect(ipc.save).toHaveBeenCalledExactlyOnceWith(hostId, original.path, "draft", "lf", false, original.version, "normal", false);
+    if (typeWhileSaving) await act(async () => edit(key, "later changes"));
+    await act(async () => write.finish(saved));
+    if (typeWhileSaving) {
+      expect(textOf(key)).toBe("later changes");
+      expect(useEditor.getState().byHost[hostId].docs[0]).toMatchObject({ dirty: true, baseText: "draft" });
+    } else {
+      expect(useEditor.getState().byHost[hostId].docs).toHaveLength(0);
+    }
+  } finally {
+    await act(async () => root.unmount());
+    element.remove();
+    vi.unstubAllGlobals();
+  }
+});

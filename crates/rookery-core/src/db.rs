@@ -209,16 +209,17 @@ impl Db {
         let _gate = self.gate.lock();
         self.connection().execute_batch("SAVEPOINT rookery_import")?;
         let result = work();
+        let conn = self.connection();
         match result {
             Ok(value) => {
-                if let Err(error) = self.connection().execute_batch("RELEASE SAVEPOINT rookery_import") {
-                    let _ = self.connection().execute_batch("ROLLBACK TO SAVEPOINT rookery_import; RELEASE SAVEPOINT rookery_import");
+                if let Err(error) = conn.execute_batch("RELEASE SAVEPOINT rookery_import") {
+                    let _ = conn.execute_batch("ROLLBACK TO SAVEPOINT rookery_import; RELEASE SAVEPOINT rookery_import");
                     return Err(error.into());
                 }
                 Ok(value)
             }
             Err(error) => {
-                self.connection().execute_batch("ROLLBACK TO SAVEPOINT rookery_import; RELEASE SAVEPOINT rookery_import")?;
+                conn.execute_batch("ROLLBACK TO SAVEPOINT rookery_import; RELEASE SAVEPOINT rookery_import")?;
                 Err(error)
             }
         }
@@ -1198,6 +1199,33 @@ pub(crate) mod tests {
             auto_sync_enabled: false,
             updated_at: 0,
         }
+    }
+
+    #[test]
+    fn failed_savepoint_release_rolls_back_without_hanging() {
+        let (done, result) = std::sync::mpsc::channel();
+        // A separate thread puts an upper limit on the test when the database locks itself.
+        std::thread::spawn(move || {
+            let db = Db::open_in_memory().unwrap();
+            db.connection().execute_batch(
+                "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE child (
+                    parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED
+                 );",
+            )
+            .unwrap();
+            let save = db.atomic(|| {
+                db.connection().execute("INSERT INTO child VALUES (42)", [])?;
+                Ok(())
+            });
+            let conn = db.connection();
+            let rows: u64 = conn.query_row("SELECT COUNT(*) FROM child", [], |row| row.get(0)).unwrap();
+            done.send((save.is_err(), rows, conn.is_autocommit())).unwrap();
+        });
+        assert_eq!(
+            result.recv_timeout(std::time::Duration::from_secs(5)).expect("savepoint cleanup did not finish"),
+            (true, 0, true),
+        );
     }
 
     #[test]

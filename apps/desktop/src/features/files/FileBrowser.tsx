@@ -35,9 +35,10 @@ import { api, asCoreError } from "../../ipc/api";
 import type { FileEntry } from "../../ipc/bindings/FileEntry";
 import { SHELL_INTEGRATION_PREVIEW } from "./shellIntegration";
 import { askConfirm } from "../../stores/dialogs";
-import { parentPath, useFiles } from "../../stores/files";
+import { editKey, parentPath, useFiles } from "../../stores/files";
 import { useHosts } from "../../stores/hosts";
 import { useTabs } from "../../stores/tabs";
+import { useVault } from "../../stores/vault";
 import { terminalRegistry, } from "../server-tab/terminal/registry";
 import { shellQuote } from "./quote";
 import { bytes } from "../../ui/format";
@@ -204,13 +205,23 @@ export function FileBrowser({ hostId, visible, disconnected = false, variant }: 
   };
 
   const editLocally = async (e: FileEntry) => {
+    const workspace = useVault.getState().status;
+    if (!workspace?.unlocked) return;
     setNote(null);
     if (local) { await openPath(e.path).catch((e: unknown) => setNote(asCoreError(e).message)); return; }
     try {
-      const local = await api.editOpen(hostId, e.path);
-      useFiles.getState().setEdit({ hostId, remote: e.path, local, state: "open", message: null, at: Date.now() });
+      const localPath = await api.editOpen(hostId, e.path);
+      if (useVault.getState().status !== workspace) return;
+      const files = useFiles.getState();
+      const previous = files.edits[editKey(hostId, e.path)];
+      if (!previous || (previous.local && previous.local !== localPath)) {
+        files.setEdit({ hostId, remote: e.path, local: localPath, state: "open", message: null, at: Date.now() });
+      } else if (!previous.local) {
+        // A save event can arrive before the initial open response.
+        files.setEdit({ ...previous, local: localPath });
+      }
       setNote("Local saves stay on this computer. Use Review upload in Files to send changes to the server.");
-      await openPath(local);
+      await openPath(localPath);
     } catch (x) {
       setNote(asCoreError(x).message);
     }

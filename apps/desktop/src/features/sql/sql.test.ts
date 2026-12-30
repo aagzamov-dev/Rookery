@@ -80,6 +80,27 @@ describe("classifySql", () => {
     expect(risk("delete from orders -- where id = 4").reasons).toHaveLength(1);
   });
 
+  it.each(["postgres", "mysql"] as const)("checks WHERE on the outer write in %s", (dialect) => {
+    const withFilteredCte = "with chosen as (select id from src where active = 1)";
+    expect(risk(`${withFilteredCte} delete from target`, dialect).reasons).toEqual([
+      expect.stringContaining("DELETE without WHERE"),
+    ]);
+    expect(risk("update target set a = (select a from src where id = 1)", dialect).reasons).toEqual([
+      expect.stringContaining("UPDATE without WHERE"),
+    ]);
+    expect(risk(`${withFilteredCte} update target set a = 1 where id in (select id from chosen)`, dialect).reasons).toEqual([]);
+    expect(risk("delete from target where (id > 1)", dialect).reasons).toEqual([]);
+    expect(risk("update target set a = ') where id = 1 ('", dialect).reasons).toEqual([
+      expect.stringContaining("UPDATE without WHERE"),
+    ]);
+  });
+
+  it("skips CTE names, optional columns, and materialized bodies before finding the main command", () => {
+    const sql = "with merge (id) as (select id from src), x as not materialized (select id from merge) delete from target";
+    expect(risk(sql).reasons).toEqual([expect.stringContaining("DELETE without WHERE")]);
+    expect(risk(`${sql} where id in (select id from x)`).reasons).toEqual([]);
+  });
+
   it("asks for DROP, TRUNCATE, ALTER, GRANT / REVOKE", () => {
     expect(risk("drop table t").reasons[0]).toMatch(/DROP/);
     expect(risk("truncate t").reasons[0]).toMatch(/TRUNCATE/);
@@ -95,6 +116,15 @@ describe("classifySql", () => {
     expect(risk("alter table t add c int", "mysql").mysqlDdl).toBe(true);
     expect(risk("create temporary table t (a int)", "mysql").mysqlDdl).toBe(false);
     expect(risk("alter table t add c int").mysqlDdl).toBe(false);
+  });
+
+  it("distinguishes temporary table creation and removal from implicit commits in MySQL", () => {
+    const drop = risk("drop /* some comment */ temporary table if exists t", "mysql");
+    expect(drop.mysqlDdl).toBe(false);
+    expect(drop.reasons).toEqual([expect.stringContaining("DROP")]);
+    expect(risk("drop table t", "mysql").mysqlDdl).toBe(true);
+    expect(risk("create table t (temporary int)", "mysql").mysqlDdl).toBe(true);
+    expect(risk("alter table temporary add c int", "mysql").mysqlDdl).toBe(true);
   });
 
   it("knows statement kinds", () => {
@@ -114,4 +144,10 @@ describe("csv", () => {
     expect(toTsv([["a\tb", "line1\nline2", null]])).toBe("a b\tline1 line2\t");
     expect(numericColumns([false, false, true], [["1.5", "x", "a"], [null, "2", "b"], ["-3e2", "3", "c"]])).toEqual([true, false, true]);
   });
+});
+
+it("requires review of a write inside a CTE even when the outer query has a filter", () => {
+  expect(risk("with moved as (delete from t returning *) select * from moved where id=1").reasons).not.toEqual([]);
+  expect(risk("with moved as (update t set x=0 returning id) delete from u where id in (select id from moved)").reasons).not.toEqual([]);
+  expect(risk("with c as (select 'delete from t') select * from c").reasons).toEqual([]);
 });

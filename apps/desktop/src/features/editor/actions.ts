@@ -1,14 +1,15 @@
 // What the editor does, outside React: open, track unsaved changes, notice changes on the server,
 // reload, save. The UI (EditorWorkspace) handles the dialogs (review, merge, sudo).
-import type { EditorState, Extension, TransactionSpec } from "@codemirror/state";
+import type { EditorState, Extension, Text, TransactionSpec } from "@codemirror/state";
 import { EditorView, type ViewUpdate } from "@codemirror/view";
 import { api, asCoreError } from "../../ipc/api";
 import { askConfirm } from "../../stores/dialogs";
 import { COMPUTER_ID } from "../local/target";
+import type { EditorFile } from "../../ipc/bindings/EditorFile";
 import type { SaveMode } from "../../ipc/bindings/SaveMode";
 import type { SaveOutcome } from "../../ipc/bindings/SaveOutcome";
 import { docKey, langOfFile, useEditor, type EditorDoc } from "../../stores/editor";
-import { createState, hide, hideExt, lang, readOnly, readOnlyExt, states, whitespace, whitespaceExt, wrap, wrapExt } from "./docs";
+import { createState, documentInstance, hide, hideExt, lang, readOnly, readOnlyExt, states, whitespace, whitespaceExt, wrap, wrapExt } from "./docs";
 import type { LangId } from "./lang";
 import { useTabs } from "../../stores/tabs";
 import { useGit } from "../../stores/git";
@@ -47,6 +48,28 @@ export function stateOf(key: string): EditorState | undefined {
 }
 
 export const textOf = (key: string): string => stateOf(key)?.doc.toString() ?? "";
+
+export interface EditorRevision {
+  instance: symbol;
+  text: Text;
+  base: EditorDoc["base"];
+}
+
+export function revisionOf(key: string): EditorRevision | undefined {
+  const state = stateOf(key);
+  const base = getDoc(key)?.base;
+  const instance = state?.field(documentInstance, false);
+  if (state && instance && base) return { instance, text: state.doc, base };
+}
+
+function hasSameBase(current: EditorRevision | undefined, expected: EditorRevision): boolean {
+  return current?.instance === expected.instance && current.base === expected.base;
+}
+
+export function isCurrentRevision(key: string, expected: EditorRevision): boolean {
+  const current = revisionOf(key);
+  return hasSameBase(current, expected) && current?.text === expected.text;
+}
 
 /** Apply a transaction to a file's state, on screen or not. */
 export function dispatchTo(key: string, spec: TransactionSpec) {
@@ -183,11 +206,17 @@ export async function openInEditor(hostId: string, path: string) {
   if (await openFileOrSudo(hostId, path)) useTabs.getState().setView(hostId, "editor");
 }
 
-/** Re-read from the server, dropping unsaved changes (the caller asked first). */
-export async function reload(key: string, note = false) {
+/** Re-read from the server, replacing only the revision the caller agreed to discard. */
+export async function reload(key: string, expected = revisionOf(key)): Promise<boolean> {
   const d = getDoc(key);
-  if (!d) return;
+  if (!d || !expected || !isCurrentRevision(key, expected)) return false;
   const f = d.sudo ? await api.editorOpenSudo(d.hostId, d.realPath) : await api.editorOpen(d.hostId, d.realPath);
+  if (!isCurrentRevision(key, expected)) return false;
+  applyReload(key, f, false);
+  return true;
+}
+
+function applyReload(key: string, f: EditorFile, note: boolean) {
   useEditor.getState().patch(key, {
     base: f.version,
     baseText: f.content,
@@ -243,9 +272,11 @@ export async function checkServer(hostId: string, keys?: string[], active: () =>
   await Promise.all(
     docs.map(async (d) => {
       try {
-        if (!active()) return;
+        const initial = revisionOf(d.key);
+        if (!active() || !initial) return;
         const st = await api.editorStat(hostId, d.realPath);
-        if (!active()) return;
+        const beforeRead = revisionOf(d.key);
+        if (!active() || !beforeRead || !hasSameBase(beforeRead, initial)) return;
         const same = st.exists && st.size === d.base.size && st.mtime === d.base.mtime;
         const cur = getDoc(d.key);
         if (!cur) return;
@@ -254,12 +285,19 @@ export async function checkServer(hostId: string, keys?: string[], active: () =>
           return;
         }
         // Opened with sudo: only show the banner (re-reading asks sudo; Reload does it on request).
-        if (!cur.dirty && st.exists && !cur.sudo) {
+        if (!cur.dirty && beforeRead.text.toString() === cur.baseText && st.exists && !cur.sudo) {
           // Only the time changed (e.g. `touch`)? Then the content is the same: just take the new version.
           const f = await api.editorOpen(hostId, d.realPath);
-          if (f.version.sha256 === cur.base.sha256) useEditor.getState().patch(d.key, { base: f.version, changed: null });
-          else if (active() && !getDoc(d.key)?.dirty) await reload(d.key, true);
-          return;
+          const latest = revisionOf(d.key);
+          if (!active() || !latest || !hasSameBase(latest, beforeRead)) return;
+          if (f.version.sha256 === cur.base.sha256) {
+            useEditor.getState().patch(d.key, { base: f.version, changed: null });
+            return;
+          }
+          if (latest.text === beforeRead.text) {
+            applyReload(d.key, f, true);
+            return;
+          }
         }
         useEditor.getState().patch(d.key, { changed: { size: st.size, mtime: st.mtime, exists: st.exists } });
       } catch {
@@ -274,11 +312,13 @@ export async function checkServer(hostId: string, keys?: string[], active: () =>
 /** One save attempt. `text` is what is saved (the editor may change meanwhile). */
 export async function saveRaw(key: string, text: string, mode: SaveMode, confirmed = false): Promise<SaveOutcome> {
   const d = getDoc(key);
-  if (!d) throw new Error("The file is no longer open.");
+  const before = revisionOf(key);
+  if (!d || !before) throw new Error("The file is no longer open.");
   const out = await api.editorSave(d.hostId, d.realPath, text, d.eol, d.bom, d.base, mode, confirmed);
   if (out.kind === "saved") {
-    useEditor.getState().patch(key, { base: out.version, baseText: text, changed: null, reloadedAt: null, mixedEol: false });
-    useEditor.getState().patch(key, { dirty: textOf(key) !== text });
+    if (hasSameBase(revisionOf(key), before)) {
+      useEditor.getState().patch(key, { base: out.version, baseText: text, changed: null, reloadedAt: null, mixedEol: false, dirty: textOf(key) !== text });
+    }
     useGit.getState().invalidate(d.hostId, d.path);
     if (d.path !== d.realPath) useGit.getState().invalidate(d.hostId, d.realPath);
   }

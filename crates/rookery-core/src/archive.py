@@ -5,6 +5,7 @@ import signal
 import stat
 import sys
 import tarfile
+import tempfile
 import zipfile
 
 # Rookery's ZIP / tar.gz helper. argv: source, destination name (beside the source), mode.
@@ -119,8 +120,10 @@ def run():
     if mode not in ("zip", "unzip", "targz", "untargz"):
         raise ValueError("Unknown archive mode.")
 
-    temp = os.path.join(parent, ".%s.%d.rookery-part" % (name, os.getpid()))
-    try:
+    # Keep cleanup confined to an exclusively created sibling directory. A PID
+    # can be reused while an older job's partial output is still on the host.
+    with tempfile.TemporaryDirectory(prefix=".rookery-part-", dir=parent) as staging:
+        temp = os.path.join(staging, "output")
         if extract:
             os.mkdir(temp, 0o755)
             (extract_zip if mode == "unzip" else extract_tar)(source, temp)
@@ -140,14 +143,6 @@ def run():
                 if os.path.lexists(destination):
                     raise ValueError("Destination already exists. Choose a different name.")
                 os.rename(temp, destination)
-            else:
-                os.unlink(temp)
-    except BaseException:
-        if os.path.isdir(temp) and not os.path.islink(temp):
-            shutil.rmtree(temp, ignore_errors=True)
-        elif os.path.lexists(temp):
-            os.unlink(temp)
-        raise
 
 
 signal.signal(signal.SIGHUP, stop)

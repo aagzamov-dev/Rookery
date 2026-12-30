@@ -1,12 +1,18 @@
 // @vitest-environment happy-dom
 import { afterEach, expect, it, vi } from "vitest";
 import { emptyHost, useHosts } from "../../../stores/hosts";
+import { useTermUi } from "../../../stores/termui";
+import { useKeys } from "../../../stores/keys";
+import { COMPUTER_ID } from "../../local/target";
 import { useSessions } from "../../../stores/sessions";
 import { useTabs } from "../../../stores/tabs";
 import { useNotifications } from "../../../stores/notifications";
 import { terminalRegistry as registry, type TermOptions } from "./registry";
 
 const ipc = vi.hoisted(() => ({
+  localTermOpen: vi.fn(async () => "local"),
+  localTermClose: vi.fn(async () => {}),
+  localTermWrite: vi.fn(async () => {}),
   termOpen: vi.fn(async (_req: { tmux_id: string | null }) => "channel"),
   tmuxSessions: vi.fn(),
   termReady: vi.fn(async () => {}),
@@ -23,7 +29,9 @@ vi.mock("@xterm/xterm", () => ({
     loadAddon() {}
     onResize() {}
     onSelectionChange() {}
-    onData() {}
+    private input?: (data: string) => void;
+    onData(handler: (data: string) => void) { this.input = handler; }
+    paste(data: string) { this.input?.(data); }
     dispose() {}
     write() {}
   },
@@ -187,4 +195,65 @@ it("rejects offline input while the initial channel is still opening", async () 
   finish("channel");
   await vi.waitFor(() => expect(ipc.termReady).toHaveBeenCalledOnce());
   expect(ipc.termWrite).not.toHaveBeenCalled();
+});
+
+it("keeps a targeted snippet paste and its following Enter on one terminal", async () => {
+  await open();
+  try {
+    registry.attach("other", "local-tab", document.createElement("div"), { localShell: "sh" });
+    await vi.waitFor(() => expect(ipc.localTermOpen).toHaveBeenCalledOnce());
+    useTermUi.getState().setBroadcast("all", "h");
+    registry.typeText("k", "target only");
+    expect(ipc.termWrite).toHaveBeenCalledExactlyOnceWith("channel", "target only");
+    expect(ipc.localTermWrite).not.toHaveBeenCalled();
+    expect(useTermUi.getState().broadcast.mode).toBe("off");
+    registry.sendRaw("k", "\r");
+    expect(ipc.localTermWrite).not.toHaveBeenCalled();
+  } finally {
+    useTermUi.getState().setBroadcast("off", null);
+    registry.dispose("other");
+  }
+});
+
+it("stops broadcasting when a new shell joins and requires explicit re-enrollment", async () => {
+  await open();
+  useTermUi.getState().setBroadcast("all", "h");
+  try {
+    registry.attach("other", "local-tab", document.createElement("div"), { localShell: "sh" });
+    await vi.waitFor(() => expect(ipc.localTermOpen).toHaveBeenCalledOnce());
+    registry.sendRaw("k", "one");
+    expect(ipc.localTermWrite).not.toHaveBeenCalled();
+    expect(useTermUi.getState().broadcast.mode).toBe("off");
+    useTermUi.getState().setBroadcast("all", "h");
+    registry.sendRaw("k", "two");
+    expect(ipc.localTermWrite).toHaveBeenCalledExactlyOnceWith("local", "two");
+    registry.sendRaw("other", "three");
+    expect(ipc.termWrite).toHaveBeenLastCalledWith("channel", "three");
+    registry.onExit("channel", 0, null);
+    expect(useTermUi.getState().broadcast.mode).toBe("off");
+  } finally {
+    useTermUi.getState().setBroadcast("off", null);
+    registry.dispose("other");
+  }
+});
+
+it("excludes paused computer terminals from the broadcast count and delivery", async () => {
+  await open();
+  const previous = useKeys.getState();
+  try {
+    useKeys.setState({ loaded: true, app: { ...previous.app, showThisComputer: false } });
+    registry.attach("other", COMPUTER_ID, document.createElement("div"), { localShell: "sh" });
+    await vi.waitFor(() => expect(ipc.localTermOpen).toHaveBeenCalledOnce());
+    useTermUi.getState().setBroadcast("all", "h");
+    registry.sendRaw("k", "deploy");
+    expect(ipc.localTermWrite).not.toHaveBeenCalled();
+    expect(registry.broadcastTargets()).toBe(1);
+    useKeys.setState({ app: { ...previous.app, showThisComputer: true } });
+    registry.sendRaw("k", "deploy");
+    expect(ipc.localTermWrite).not.toHaveBeenCalled();
+  } finally {
+    useTermUi.getState().setBroadcast("off", null);
+    registry.dispose("other");
+    useKeys.setState(previous);
+  }
 });

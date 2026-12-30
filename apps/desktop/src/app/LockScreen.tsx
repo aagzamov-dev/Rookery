@@ -10,6 +10,9 @@ type Mode = "create" | "pin" | "master" | "set-pin" | "reset-pin";
 /** First run: create vault → set PIN. Later: PIN (auto-submit on last digit) or master password. */
 export function LockScreen() {
   const status = useVault((s) => s.status)!;
+  const lockPhase = useVault((s) => s.lockPhase);
+  const closeRequiresUnlock = useVault((s) => s.closeRequiresUnlock);
+  const lock = useVault((s) => s.lock);
   const setStatus = useVault((s) => s.setStatus);
   const skipPin = useVault((s) => s.skipPin);
   const initial: Mode = !status.initialised
@@ -31,11 +34,19 @@ export function LockScreen() {
         <span aria-hidden className="grid h-12 w-12 place-items-center rounded-xl bg-accent font-mono text-lg font-bold text-bg">
           &gt;_
         </span>
-        {mode === "create" && <CreateVault onDone={(s) => { setStatus(s); setMode("set-pin"); }} />}
-        {mode === "set-pin" && <SetPin onDone={setStatus} onSkip={skipPin} />}
-        {mode === "pin" && <PinUnlock pinLength={status.pin_length ?? 4} onDone={setStatus} onUseMaster={() => setMode("master")} onReset={() => setMode("reset-pin")} />}
-        {mode === "reset-pin" && <><Title title="Reset your PIN" sub="Use your master password if you forgot your PIN." /><PinChangeForm recovery onDone={setStatus} onCancel={() => setMode(status.pin_disabled ? "master" : "pin")} />{status.unlocked && <Button type="button" variant="ghost" onClick={skipPin}>Continue without resetting PIN</Button>}</>}
-        {mode === "master" && (
+        {closeRequiresUnlock && <p role="status" className="m-0 text-center text-xs text-muted">Unlock to review unfinished work before closing Rookery</p>}
+        {lockPhase === "locking" && <div role="status"><Title title="Locking Rookery" sub="Finishing cleanup before you can unlock" /></div>}
+        {lockPhase === "failed" && (
+          <>
+            <div role="alert"><Title title="Lock could not be confirmed" sub="The workspace is hidden. Retry to finish locking Rookery." /></div>
+            <Button variant="primary" onClick={() => void lock()}>Retry lock</Button>
+          </>
+        )}
+        {lockPhase === "idle" && mode === "create" && <CreateVault onDone={(s) => { setStatus(s); setMode("set-pin"); }} />}
+        {lockPhase === "idle" && mode === "set-pin" && <SetPin onDone={setStatus} onSkip={skipPin} />}
+        {lockPhase === "idle" && mode === "pin" && <PinUnlock pinLength={status.pin_length ?? 4} onDone={setStatus} onUseMaster={() => setMode("master")} onReset={() => setMode("reset-pin")} />}
+        {lockPhase === "idle" && mode === "reset-pin" && <><Title title="Reset your PIN" sub="Use your master password if you forgot your PIN." /><PinChangeForm recovery onDone={setStatus} onCancel={() => setMode(status.pin_disabled ? "master" : "pin")} />{status.unlocked && <Button type="button" variant="ghost" onClick={skipPin}>Continue without resetting PIN</Button>}</>}
+        {lockPhase === "idle" && mode === "master" && (
           <MasterUnlock
             disabledPin={status.pin_disabled}
             onDone={(s) => {

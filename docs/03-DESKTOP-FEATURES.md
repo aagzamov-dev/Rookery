@@ -105,7 +105,7 @@ Drag the sidebar edge or focus it and use Left/Right to resize. Width is saved o
 - Local tab kind: PowerShell / cmd / WSL / zsh via portable-pty. Appears in tab bar with a terminal icon, no stats bar.
 
 ### 3.6 Broadcast
-- Toggle: input goes to all terminals in the current split group (or to selected server tabs in a picker). Clear visual banner while active.
+- Cycle between the current tab, all tabs and off. Local and remote terminals show the recipient count and a **Stop** control. Paused local workspaces and disconnected shells do not receive input. Opening, closing or reconnecting a shell in scope stops broadcast so a new shell cannot join without a new decision. Pasting a snippet into one terminal stops broadcast in that scope so the paste and the next Enter stay in the selected pane.
 
 ### 3.7 Command finished notification
 - With shell integration (OSC 133), a command that ran > N s (default 20) and finishes while the app/tab is not focused sends a desktop notification with exit status.
@@ -150,12 +150,12 @@ Drag the sidebar edge or focus it and use Left/Right to resize. Width is saved o
 - One SFTP channel per server via `russh-sftp`, opened on first use, closed when the tab closes. Listings cached 60 s.
 - Uploads: toolbar button (file picker) or drag files from the OS onto the browser. Folders are skipped for now.
 - Downloads: save dialog, written to `<name>.rookerypart` and renamed when complete.
-- Edit locally: files ≤ 20 MB are copied to the app cache and opened with the OS default app; local saves remain pending until Review upload. If the server copy changed since opening, nothing is overwritten — the strip offers "Overwrite server copy" or "Reopen server copy".
+- **Edit locally** opens a private working copy for files up to 20 MiB. Reopening the same host and remote path while the editing session is active preserves pending changes. If there is a conflict, **Open local copy** keeps the draft. Use **Download** to compare a separate server copy before deciding whether to overwrite. A new editing session creates a fresh copy and leaves prior copies intact.
 - Delete asks first; folders are deleted with `rm -rf` on the server after a red confirmation.
 
 ### 4.4 Edit locally
 - The built-in way is now the **Editor** view (double-click a file in Files): see [08-EDITOR.md](08-EDITOR.md). Edit locally stays for big files and your own programs.
-- Double-click text file → download to a temp dir → open in built-in CodeMirror tab or external editor (setting). A local watcher reports pending saves without contacting the server. Review upload sends changes explicitly; production requires confirmation and conflict checks use the original remote mtime. Locking preserves local drafts and prevents uploading.
+- Double-click text file → download to a temp dir → open in built-in CodeMirror tab or external editor (setting). A local watcher reports pending saves without contacting the server. Review upload sends changes explicitly; production requires confirmation and conflict checks use the original remote mtime. Locking preserves local drafts and prevents uploading. If a download finishes after lock, reopen the file explicitly after unlocking.
 
 ---
 

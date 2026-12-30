@@ -148,6 +148,65 @@ impl Core {
         self.events.subscribe()
     }
 
+    /// Save login metadata and apply supplied secrets. Empty values remove existing secrets.
+    pub fn save_identity(
+        &self,
+        identity: model::Identity,
+        password: Option<&str>,
+        key: Option<&str>,
+        passphrase: Option<&str>,
+        sudo: Option<&str>,
+    ) -> Result<model::Identity> {
+        let updates = [("password", password), ("key", key), ("passphrase", passphrase), ("sudo", sudo)];
+        if updates.iter().all(|(_, value)| value.is_none()) {
+            return self.db.save_identity(identity);
+        }
+        self.update_credentials(|vault| {
+            let saved = self.db.save_identity(identity)?;
+            for (kind, value) in updates {
+                apply_secret(vault, &saved.secret_id(kind), value)?;
+            }
+            Ok(saved)
+        })
+    }
+
+    pub fn delete_identity(&self, id: &str) -> Result<()> {
+        self.update_credentials(|vault| {
+            self.db.delete_identity(id)?;
+            vault.delete_prefix(&format!("identity:{id}:"))
+        })
+    }
+
+    /// Save connection metadata and apply the password when supplied.
+    pub fn save_db_connection(&self, connection: model::DbConnection, password: Option<&str>) -> Result<model::DbConnection> {
+        if password.is_none() {
+            let vault = self.vault.lock();
+            let mut saved = self.db.save_db_connection(connection)?;
+            saved.has_password = vault.has(&saved.secret_id());
+            return Ok(saved);
+        }
+        self.update_credentials(|vault| {
+            let mut saved = self.db.save_db_connection(connection)?;
+            apply_secret(vault, &saved.secret_id(), password)?;
+            saved.has_password = vault.has(&saved.secret_id());
+            Ok(saved)
+        })
+    }
+
+    pub fn delete_db_connection(&self, id: &str) -> Result<()> {
+        self.update_credentials(|vault| {
+            self.db.delete_db_connection(id)?;
+            vault.delete(&model::db_secret_id(id))
+        })
+    }
+
+    /// Take locks in the same order as backups. Compensate a failed SQLite
+    /// commit after writing the vault file. This does not cover process crashes.
+    fn update_credentials<T>(&self, update: impl FnOnce(&mut vault::Vault) -> Result<T>) -> Result<T> {
+        let mut vault = self.vault.lock();
+        vault.restore_on_error(|vault| self.db.atomic(|| vault.atomic(update)))
+    }
+
     /// Lock the vault, stop every subscription and (optionally) close sessions.
     /// SQL sessions always close (an open transaction rolls back).
     pub async fn lock(&self, close_sessions: bool) {
@@ -174,6 +233,14 @@ impl Core {
             self.connections.close_all().await;
         }
         let _ = self.events.send(CoreEvent::VaultLocked);
+    }
+}
+
+fn apply_secret(vault: &mut vault::Vault, id: &str, value: Option<&str>) -> Result<()> {
+    match value {
+        None => Ok(()),
+        Some("") => vault.delete(id),
+        Some(value) => vault.set(id, value),
     }
 }
 
@@ -231,6 +298,118 @@ pub fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn identity(name: &str) -> model::Identity {
+        model::Identity {
+            id: String::new(),
+            name: name.into(),
+            username: "example".into(),
+            auth: model::AuthKind::Password,
+            key_path: None,
+            has_password: false,
+            has_key: false,
+            has_passphrase: false,
+            has_sudo: false,
+            updated_at: 0,
+        }
+    }
+
+    fn credential_store() -> (tempfile::TempDir, Core) {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = Core::init(tmp.path()).unwrap();
+        core.vault.lock().create("test master password").unwrap();
+        (tmp, core)
+    }
+
+    #[test]
+    fn credential_save_failure_rolls_back_identity_metadata() {
+        let (tmp, core) = credential_store();
+        let mut login = core.save_identity(identity("Original"), Some("test login"), None, None, None).unwrap();
+        let id = login.id.clone();
+        let vault_file = tmp.path().join("vault.bin");
+        let original = std::fs::read(&vault_file).unwrap();
+        std::fs::create_dir(vault_file.with_extension("bin.tmp")).unwrap();
+        login.name = "Changed".into();
+        assert!(core.save_identity(login, Some("new login"), None, None, Some("test sudo")).is_err());
+        assert_eq!(core.db.get_identity(&id).unwrap().name, "Original");
+        let vault = core.vault.lock();
+        assert_eq!(vault.get(&format!("identity:{id}:password")).unwrap().unwrap().as_str(), "test login");
+        assert!(!vault.has(&format!("identity:{id}:sudo")));
+        assert_eq!(std::fs::read(&vault_file).unwrap(), original);
+    }
+
+    #[test]
+    fn credential_save_failure_rolls_back_connection_metadata() {
+        let (tmp, core) = credential_store();
+        let mut connection = core.save_db_connection(db::tests::db_conn("Original"), Some("test password")).unwrap();
+        assert!(connection.has_password);
+        let id = connection.id.clone();
+        let secret_id = connection.secret_id();
+        let vault_file = tmp.path().join("vault.bin");
+        let original = std::fs::read(&vault_file).unwrap();
+        std::fs::create_dir(vault_file.with_extension("bin.tmp")).unwrap();
+        connection.name = "Changed".into();
+        assert!(core.save_db_connection(connection, Some("")).is_err());
+        assert_eq!(core.db.get_db_connection(&id).unwrap().name, "Original");
+        assert_eq!(core.vault.lock().get(&secret_id).unwrap().unwrap().as_str(), "test password");
+        assert_eq!(std::fs::read(&vault_file).unwrap(), original);
+    }
+
+    fn fail_credential_delete_on_commit(core: &Core, table: &str) {
+        let conn = rusqlite::Connection::open(core.data_dir.join(DB_FILE)).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE credential_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE credential_child(parent_id INTEGER REFERENCES credential_parent(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER fail_credential_delete AFTER DELETE ON {table}
+             BEGIN INSERT INTO credential_child VALUES (42); END;"
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn credential_delete_failure_restores_identity_secrets() {
+        let (tmp, core) = credential_store();
+        let login = core.save_identity(identity("Original"), Some("test login"), None, None, Some("test sudo")).unwrap();
+        let path = tmp.path().join("vault.bin");
+        let original = std::fs::read(&path).unwrap();
+        fail_credential_delete_on_commit(&core, "identities");
+        assert!(core.delete_identity(&login.id).is_err());
+        assert_eq!(core.db.get_identity(&login.id).unwrap().name, "Original");
+        let vault = core.vault.lock();
+        assert_eq!(vault.get(&login.secret_id("password")).unwrap().unwrap().as_str(), "test login");
+        assert_eq!(vault.get(&login.secret_id("sudo")).unwrap().unwrap().as_str(), "test sudo");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn credential_delete_failure_restores_connection_password() {
+        let (tmp, core) = credential_store();
+        let connection = core.save_db_connection(db::tests::db_conn("Original"), Some("test password")).unwrap();
+        let path = tmp.path().join("vault.bin");
+        let original = std::fs::read(&path).unwrap();
+        fail_credential_delete_on_commit(&core, "db_connections");
+        assert!(core.delete_db_connection(&connection.id).is_err());
+        assert_eq!(core.db.get_db_connection(&connection.id).unwrap().name, "Original");
+        assert_eq!(core.vault.lock().get(&connection.secret_id()).unwrap().unwrap().as_str(), "test password");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn credential_metadata_only_saves_leave_locked_vault_untouched() {
+        let (tmp, core) = credential_store();
+        let mut login = core.save_identity(identity("Original"), Some("test login"), None, None, None).unwrap();
+        let mut connection = core.save_db_connection(db::tests::db_conn("Original"), Some("test password")).unwrap();
+        let path = tmp.path().join("vault.bin");
+        let original = std::fs::read(&path).unwrap();
+        core.vault.lock().lock();
+        login.name = "Updated login".into();
+        connection.name = "Updated connection".into();
+        assert_eq!(core.save_identity(login, None, None, None, None).unwrap().name, "Updated login");
+        let saved = core.save_db_connection(connection, None).unwrap();
+        assert_eq!(saved.name, "Updated connection");
+        assert!(saved.has_password);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
 
     #[test]
     fn old_rook_data_moves_to_rookery() {

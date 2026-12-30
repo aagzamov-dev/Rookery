@@ -18,6 +18,7 @@ import { useKeys } from "../../../stores/keys";
 import { useTabs, type TerminalSlot } from "../../../stores/tabs";
 import { COMPUTER_ID } from "../../local/target";
 import { useSessions } from "../../../stores/sessions";
+import { useVault } from "../../../stores/vault";
 import { useTermUi } from "../../../stores/termui";
 import { resolveTheme } from "./themes";
 import { compileTriggers, scanTerminal } from "./triggers";
@@ -102,10 +103,22 @@ class TerminalRegistry {
   private utf8 = new TextDecoder();
 
   constructor() {
+    useVault.subscribe((s, prev) => {
+      if (prev.status?.unlocked && !s.status?.unlocked) useTermUi.getState().setBroadcast("off", null);
+    });
+    useTabs.subscribe((s, prev) => {
+      if (s.deferred[COMPUTER_ID] !== prev.deferred[COMPUTER_ID]) this.stopBroadcastFor(COMPUTER_ID);
+    });
     // Input queued for a first open belongs to that attempt only. A pane may
     // still be unmounted when its SSH connection fails.
     useSessions.subscribe((s, prev) => {
       if (s.byHost === prev.byHost) return;
+      const bc = useTermUi.getState().broadcast;
+      if (bc.mode !== "off") {
+        for (const { hostId } of this.byTermId.values()) {
+          if (s.byHost[hostId]?.state !== prev.byHost[hostId]?.state) this.stopBroadcastFor(hostId);
+        }
+      }
       const interrupted = (hostId: string) => {
         const state = s.byHost[hostId]?.state;
         return state === "reconnecting" || state === "error" || (prev.byHost[hostId]?.state === "connected" && state !== "connected");
@@ -124,6 +137,9 @@ class TerminalRegistry {
       }
     });
     useKeys.subscribe((s, prev) => {
+      if (s.loaded !== prev.loaded || s.app.showThisComputer !== prev.app.showThisComputer) {
+        this.stopBroadcastFor(COMPUTER_ID);
+      }
       const a = s.terminal;
       const b = prev.terminal;
       if (
@@ -365,6 +381,10 @@ class TerminalRegistry {
   }
 
   private canInput(e: Entry) {
+    if (e.hostId === COMPUTER_ID) {
+      const { loaded, app } = useKeys.getState();
+      if (!loaded || !app.showThisComputer || useTabs.getState().deferred[COMPUTER_ID]) return false;
+    }
     return !e.term.options.disableStdin && (e.local || useSessions.getState().byHost[e.hostId]?.state === "connected");
   }
 
@@ -389,24 +409,30 @@ class TerminalRegistry {
     else if (!e.blockInput) e.pending += data;
   }
 
-  /** Broadcast: mirror typed input to the other terminals in scope. */
+  private inBroadcastScope(hostId: string) {
+    const { mode, hostId: selected } = useTermUi.getState().broadcast;
+    return mode === "all" || (mode === "tab" && selected === hostId);
+  }
+
+  // A new or reconnected shell must never silently inherit a broadcast.
+  private stopBroadcastFor(hostId: string) {
+    if (this.inBroadcastScope(hostId)) useTermUi.getState().setBroadcast("off", null);
+  }
+
+  private broadcastMember(e: Entry) {
+    return e.termId && !e.exited && !e.blockInput && this.inBroadcastScope(e.hostId) && this.canInput(e);
+  }
+
   private broadcastFrom(src: Entry, data: string) {
-    const bc = useTermUi.getState().broadcast;
-    if (bc.mode === "off") return;
-    if (src.blockInput) return;
-    if (bc.mode === "tab" && src.hostId !== bc.hostId) return;
-    for (const e of this.byKey.values()) {
-      if (e === src || e.exited || !e.termId) continue;
-      if (bc.mode === "tab" && e.hostId !== bc.hostId) continue;
-      this.write(e, data);
+    if (!this.broadcastMember(src)) return;
+    for (const e of this.byTermId.values()) {
+      if (e !== src && this.broadcastMember(e)) this.write(e, data);
     }
   }
 
   broadcastTargets(): number {
-    const bc = useTermUi.getState().broadcast;
-    if (bc.mode === "off") return 0;
     let n = 0;
-    for (const e of this.byKey.values()) if (!e.exited && e.termId && (bc.mode === "all" || e.hostId === bc.hostId)) n++;
+    for (const e of this.byTermId.values()) if (this.broadcastMember(e)) n++;
     return n;
   }
 
@@ -464,6 +490,7 @@ class TerminalRegistry {
         else void api.termClose(termId); // disposed while opening
         return;
       }
+      this.stopBroadcastFor(e.hostId);
       e.termId = termId;
       e.lost = false;
       e.blockInput = false;
@@ -558,6 +585,7 @@ class TerminalRegistry {
   onExit(termId: string, code: number | null, reason: string | null) {
     const e = this.byTermId.get(termId);
     if (!e) return;
+    this.stopBroadcastFor(e.hostId);
     this.byTermId.delete(termId);
     e.termId = null;
     e.exited = true;
@@ -582,6 +610,8 @@ class TerminalRegistry {
     const e = this.byKey.get(key);
     if (e && !this.canInput(e)) return;
     if (e?.termId) {
+      // xterm emits onData for a targeted paste. Keep it and the next Enter local to this pane.
+      this.stopBroadcastFor(e.hostId);
       e.term.paste(text);
       e.lineBuf = null;
     } else if (e) {
@@ -779,7 +809,10 @@ class TerminalRegistry {
 
   setInputBlocked(key: string, blocked: boolean) {
     const entry = this.byKey.get(key);
-    if (entry) entry.term.options.disableStdin = blocked;
+    if (entry && !!entry.term.options.disableStdin !== blocked) {
+      this.stopBroadcastFor(entry.hostId);
+      entry.term.options.disableStdin = blocked;
+    }
   }
 
   fit(key: string) {
@@ -809,6 +842,7 @@ class TerminalRegistry {
     if (!e) return;
     this.byKey.delete(key);
     if (e.termId) {
+      this.stopBroadcastFor(e.hostId);
       this.byTermId.delete(e.termId);
       if (e.local) void api.localTermClose(e.termId);
       else void api.termClose(e.termId);

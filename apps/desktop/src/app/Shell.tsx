@@ -50,9 +50,8 @@ import { useSubscriptionEngine } from "../subscriptions/useEngine";
 import { installKeyDispatcher, shellHooks } from "../keys/dispatcher";
 import { uploadToCurrentFolder } from "./uploadToCurrentFolder";
 import { useAutoLock } from "./useAutoLock";
-import { closeTab, lockApp, settleEditor } from "./tabActions";
+import { closeTab, lockApp, requestWindowClose } from "./tabActions";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { dirtyDocs } from "../stores/editor";
 import { ServerTab } from "../features/server-tab/ServerTab";
 import { CommandPalette } from "../features/palette/CommandPalette";
 import { NotificationCenter } from "../ui/NotificationCenter";
@@ -87,22 +86,19 @@ export function Shell() {
     return installKeyDispatcher();
   }, []);
 
-  // Closing the window with unsaved files in the Editor asks first (docs/08 §4).
+  // Window close and updates use the same review of unfinished work.
   useEffect(() => {
+    const window = getCurrentWindow();
     let unlisten: (() => void) | undefined;
-    let closing = false;
-    void getCurrentWindow()
+    let disposed = false;
+    void window
       .onCloseRequested(async (e) => {
-        if (closing || dirtyDocs().length === 0) return;
         e.preventDefault();
-        if (await settleEditor(null, "closing Rookery")) {
-          closing = true;
-          await getCurrentWindow().destroy();
-        }
+        if (!disposed) await requestWindowClose(() => window.destroy());
       })
-      .then((u) => (unlisten = u))
+      .then((u) => { if (disposed) u(); else unlisten = u; })
       .catch(() => {});
-    return () => unlisten?.();
+    return () => { disposed = true; unlisten?.(); };
   }, []);
 
   useSessionPersistence();

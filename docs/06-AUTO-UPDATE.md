@@ -55,8 +55,8 @@ The `workflow_run` publisher executes code from the default branch; merge these 
 6. **After restart.** Run DB migrations (already automatic) and show a toast: "Updated to 0.2.0 — what's new".
 
 ### 1.4 Before installing
-- Warn when terminals or transfers are open: "3 terminals and 1 upload will close. Update now / After I'm done". The "after I'm done" choice installs on next quit.
-- Never update while the vault is mid-write (keep the existing atomic save).
+- Download first. Before installing, check again for active uploads, database jobs and queries. Show the open terminal and transfer count, including This computer, and settle drafts and transactions. Canceling keeps the downloaded update available for retry. The update never installs automatically on quit.
+- Still required before release: coordinate native installation with outstanding vault writes and block new work during final shutdown.
 
 ---
 
@@ -108,9 +108,10 @@ Each release:
    Only the tag starts a release; pushing `main` alone runs CI only. The tag must match the version in `tauri.conf.json`. Each platform uploads independently to the same release. Completed platforms are skipped on retries; do not move a published tag or delete its release.
 4. As each platform finishes, the serialized publisher adds its manifests and makes its downloads available. Other platforms continue building. Existing `latest.json` clients wait for Windows + macOS only; upgraded clients use their platform manifest.
 
-macOS without Apple notarization: the first download shows "damaged / unidentified developer". Run `xattr -dr com.apple.quarantine "/Applications/Rookery.app"` once (it removes the "downloaded from the internet" mark); updates afterwards install normally, because the updater downloads them itself.
-
-Windows without a code-signing certificate: SmartScreen warns on the first install (More info → Run anyway). Updates install silently.
+- Download Rookery from the [official releases](https://github.com/aagzamov-dev/Rookery/releases). Check the platform, version and filename. Compare the SHA-256 digest with the release asset digest when available.
+- **Windows** uses a per-user installer. If SmartScreen warns you, pause installation until you can verify the unsigned file.
+- **macOS** uses a disk image. Drag Rookery to Applications. If macOS reports damage, stop and review [Apple’s guidance](https://support.apple.com/en-us/102445). Keep system protections enabled and report persistent warnings to the maintainers.
+- Rookery offers updates in the app. You choose when to install them.
 
 ## 3. Rules
 

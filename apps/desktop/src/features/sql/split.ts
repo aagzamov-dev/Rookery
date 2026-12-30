@@ -11,6 +11,8 @@ export interface Stmt {
   text: string;
   /** Words outside strings / quoted names / comments, original case. */
   words: string[];
+  /** Top-level words, commas and the boundaries of parenthesized groups. */
+  outerTokens: string[];
 }
 
 export interface SplitResult {
@@ -25,6 +27,8 @@ export function splitSql(text: string, dialect: Dialect): SplitResult {
   const mysql = dialect === "mysql";
   const out: Stmt[] = [];
   let words: string[] = [];
+  let outerTokens: string[] = [];
+  let depth = 0;
   let start = 0;
   let i = 0;
   const n = text.length;
@@ -34,8 +38,9 @@ export function splitSql(text: string, dialect: Dialect): SplitResult {
     const raw = text.slice(s, e);
     const lead = raw.length - raw.trimStart().length;
     const trail = raw.length - raw.trimEnd().length;
-    out.push({ from: s + lead, to: e - trail, text: raw.trim(), words });
+    out.push({ from: s + lead, to: e - trail, text: raw.trim(), words, outerTokens });
     words = [];
+    outerTokens = [];
   };
 
   const skipLine = (p: number) => {
@@ -73,13 +78,17 @@ export function splitSql(text: string, dialect: Dialect): SplitResult {
     const c = text[i];
     if (c === ";") {
       finish(start, i);
+      depth = 0;
       start = ++i;
     } else if (c === "-" && text[i + 1] === "-") i = skipLine(i);
     else if (c === "#" && mysql) i = skipLine(i);
     else if (c === "/" && text[i + 1] === "*") i = skipBlock(i);
     else if (c === "'") {
       const eString = !mysql && words.length > 0 && words[words.length - 1].toLowerCase() === "e" && i > 0 && /[eE]/.test(text[i - 1]);
-      if (eString) words.pop();
+      if (eString) {
+        words.pop();
+        if (depth === 0) outerTokens.pop();
+      }
       i = skipQuoted(i, "'", mysql || eString);
     } else if (c === '"') i = skipQuoted(i, '"', mysql);
     else if (c === "`" && mysql) i = skipQuoted(i, "`", false);
@@ -89,6 +98,15 @@ export function splitSql(text: string, dialect: Dialect): SplitResult {
         const end = text.indexOf(m[0], i + m[0].length);
         i = end < 0 ? n : end + m[0].length;
       } else i++;
+    } else if (c === "(") {
+      if (depth++ === 0) outerTokens.push(c);
+      i++;
+    } else if (c === ")") {
+      if (depth > 0 && --depth === 0) outerTokens.push(c);
+      i++;
+    } else if (c === ",") {
+      if (depth === 0) outerTokens.push(c);
+      i++;
     } else if (isWordStart(c)) {
       const s = i;
       while (i < n && isWord(text[i])) i++;
@@ -97,6 +115,7 @@ export function splitSql(text: string, dialect: Dialect): SplitResult {
         return { statements: out, error: "DELIMITER is a mysql command-line feature and is not supported here; separate statements with ;" };
       }
       words.push(w);
+      if (depth === 0) outerTokens.push(w);
     } else i++;
   }
   finish(start, n);

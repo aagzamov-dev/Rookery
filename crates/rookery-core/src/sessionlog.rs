@@ -58,8 +58,16 @@ impl SessionLog {
             Some(c) => format!("{stamp}_{}.log", slug(c)),
             None => format!("{stamp}.log"),
         };
-        let path = folder.join(name);
-        let mut out = BufWriter::new(File::create(&path)?);
+        let mut path = folder.join(name);
+        let file = match File::create_new(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                path.set_extension(format!("{}.log", crate::new_id()));
+                File::create_new(&path)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = BufWriter::new(file);
         let pretty = now
             .format(format_description!("[year]-[month]-[day] [hour]:[minute]:[second]"))
             .unwrap_or_default();
@@ -193,6 +201,17 @@ mod tests {
         let body: Vec<&str> = text.lines().skip(1).map(|l| l.split_once("] ").map(|x| x.1).unwrap_or(l)).collect();
         assert_eq!(body, vec!["user@host:~$ ls", "100%", "ac", "bold", "# ended: closed"]);
         assert!(path.parent().unwrap().ends_with("prod-api"));
+    }
+
+    #[test]
+    fn concurrent_logs_never_share_the_same_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut paths = std::collections::HashSet::new();
+        for _ in 0..4 {
+            let log = SessionLog::create(tmp.path(), "web", "127.0.0.1", Some("app")).unwrap();
+            assert!(paths.insert(log.path().to_owned()));
+            log.finish("closed");
+        }
     }
 
     #[test]
