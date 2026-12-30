@@ -277,7 +277,7 @@ impl Sftp {
              if [ -e {dst} ] || [ -L {dst} ]; then echo 'A file or folder with this name already exists; nothing was replaced.'; exit 1; fi; \
              cp -p -- {src} {dst} 2>&1"
         );
-        let out = exec(&h, &command, Duration::from_secs(600)).await?;
+        let out = crate::ssh::action_reply(exec(&h, &command, Duration::from_secs(600)).await)?;
         if out.exit != Some(0) {
             return Err(Error::Other(out.stdout.trim().to_string()));
         }
@@ -395,14 +395,17 @@ impl Sftp {
                 },
                 // Dropping the receiver closes the channel: the server sends SIGHUP and the
                 // script deletes its temporary file or folder.
-                _ = cancel.notified() => return Err(Error::Other("Cancelled; nothing was created.".into())),
-                _ = &mut deadline => return Err(Error::Other("Stopped after 3 hours; nothing was created.".into())),
+                _ = cancel.notified() => return Err(Error::Other(format!("Cancelled. {}", crate::ssh::UNKNOWN_OUTCOME))),
+                _ = &mut deadline => return Err(Error::Other(format!("Stopped after 3 hours. {}", crate::ssh::UNKNOWN_OUTCOME))),
             }
+        }
+        if exit.is_none() {
+            return Err(Error::Ssh(crate::ssh::UNKNOWN_OUTCOME.into()));
         }
         if exit != Some(0) {
             let text = String::from_utf8_lossy(&output).replace('\r', "");
             let message = text.trim();
-            return Err(Error::Other(if message.is_empty() { "The archive was not created (the connection closed).".into() } else { message.to_string() }));
+            return Err(Error::Other(if message.is_empty() { "The remote archive command failed.".into() } else { message.to_string() }));
         }
         Ok(())
     }
@@ -423,8 +426,8 @@ impl Sftp {
         if recursive {
             let lease = self.conns.acquire(host_id).await?;
             let h = lease.handle().await?;
-            let out = exec(&h, &format!("rm -rf -- {} 2>&1", shell_quote(p)), Duration::from_secs(120)).await?;
-            if out.exit.unwrap_or(0) != 0 {
+            let out = crate::ssh::action_reply(exec(&h, &format!("rm -rf -- {} 2>&1", shell_quote(p)), Duration::from_secs(120)).await)?;
+            if out.exit != Some(0) {
                 return Err(Error::Other(out.stdout.trim().to_string()));
             }
             return Ok(());
@@ -481,7 +484,7 @@ impl Sftp {
         }
         let lease = self.conns.acquire(host_id).await?;
         let h = lease.handle().await?;
-        let out = exec(&h, &format!("rm -f -- {} 2>&1", shell_quote(remote)), Duration::from_secs(30)).await?;
+        let out = crate::ssh::action_reply(exec(&h, &format!("rm -f -- {} 2>&1", shell_quote(remote)), Duration::from_secs(30)).await)?;
         if out.exit == Some(0) { Ok(()) } else { Err(Error::Other(out.stdout.trim().chars().take(200).collect())) }
     }
 

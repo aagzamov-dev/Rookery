@@ -91,7 +91,9 @@ The comparison uses `ed2aecf` as the baseline on the same Linux machine. The fig
 - Docker used 12-character statistics IDs against full IDs. Each of seven alternating rounds measured 12 complete store updates and lookups with matching checksums. The median excludes IPC, painting and the Docker daemon.
 - SSH timings are single observations on a private loopback server. The regression checks a 500 ms bound. A separate test holds the SSH queue full for over 250 ms and verifies that the pending close is delivered after the queue drains. Linux CI runs `cargo test --locked -p rookery-core --lib terminal::recovery:: -- --ignored --test-threads=1` for these cases.
 
-### P12–P16 local results
+### P12–P16 on main
+
+[CI for f177119](https://github.com/aagzamov-dev/Rookery/actions/runs/52758380050) passed Linux, Windows, macOS and SQL integration. The first macOS job was cancelled before it ran. Retrying that job on the same commit passed, including native credential storage.
 
 These Linux measurements compare with `36fab03` on RAM-backed fixtures. Timings describe the named operation and exclude desktop rendering.
 
@@ -114,10 +116,31 @@ These Linux measurements compare with `36fab03` on RAM-backed fixtures. Timings 
 
 Run the ignored core tests `unchanged_peer_scan_uses_bounded_memory` (Linux), `measure_search_collector` and `benchmark_ssh_vault_freshness` separately with `--ignored --nocapture --test-threads=1`. Keep the memory sampler isolated from other tests.
 
-### Remaining Phase 3 work
+### P17–P21 local results
 
-- **P17–P21** Isolate the remaining refresh failures, discard stale replies, preserve unterminated log lines, revalidate local images before loading and report unknown remote outcomes.
-- Compare real visible and background windows on supported desktops. Check Docker statistics against a live daemon and run cross-platform CI on P12–P16.
+These checks compare local changes with `f177119`. They use simulated desktop IPC, isolated subprocesses and a loopback SSH server. Counts measure requests and correctness. Only the line splitter benchmark measures elapsed time.
+
+| Workload | Before | After |
+|---|---|---|
+| P17 six overlapping event gaps | Six database status reads in flight. Failure could skip other services. | One active read plus one follow-up per service in this burst. |
+| P18 database progress and Git refresh races | Delayed replies overwrote progress or restored removed folders. | Newer events and replacement requests win, including canonical Git folders. |
+| P19 200 batches of 16 KiB, two-byte lines | 122.28 ms | 28.31 ms |
+| P19 2,000 batches of about 16 KiB, 47-byte lines | 88.07 ms | 52.17 ms |
+| P19 200 unterminated 272 KiB lines in 16 KiB chunks | 195.87 ms | 83.80 ms |
+| P20 successful local Docker import in the fixture | Three CLI calls during preflight and one after confirmation | Five during preflight and four after confirmation |
+| P21 nine remote actions with missing exit status, including a two-image removal | Four false successes and ten requests | Zero false successes and nine requests. The second removal was skipped. |
+
+- **P17–P18** Database jobs, active queries, SQL sessions, dashboard sync and backup status each recover independently. A failed session status read marks only unchanged connected SQL sessions lost. A terminal database snapshot takes priority over running progress. For queries, a second absence confirms completion even when queued rows arrive during both reads. The latest rows are retained. No query is replayed. Stale replies cannot undo live backup and sync updates. Regression tests use deferred replies in `events.recovery.test.ts` and `git.test.ts`.
+- **P19** Linux medians of five optimized runs on extracted splitter code. The parser scans incoming chunks without draining the front of the buffer for each line. Local Docker now delivers a final line on each pipe's EOF, even if the other pipe stays open or the process fails. SSH log follow already flushes on exit and close.
+- **P20** The local CLI checks daemon identity around each inventory and rejects newly conflicting tags, malformed results and changed archive bytes. The job hashes the original bytes without repeating decompression, then passes the verified file to Docker on stdin. This still reads the archive twice after confirmation, once for verification and once for loading. A path replacement cannot redirect that open file. A concurrent in-place write or daemon state change after the last check remains possible. Fake Docker tests do not measure real daemon latency.
+- **P21** Restarting a container, signalling a process, installing shell integration and recursive deletion all require an exit status. File copy, archive, Git and image actions report missing confirmation even if stdout looks successful. The loopback fixture captures requests without executing them and distinguishes a refused command, a nonzero exit and a confirmed success. The desktop keeps uncertain archive cancellations visible.
+
+The Linux verification covered 509 passing core tests across the main run and targeted reruns. Two restart fixtures could not launch their child process when a concurrent build replaced the executable. Both passed once the build finished. Nine ignored cases and seven environment-specific filters were outside that run. Four Tauri tests and 425 desktop tests passed. Review found two completion races. Both new tests failed before correction and passed afterward in a focused 27-test run. TypeScript and generated binding comparisons passed.
+
+### Remaining Phase 3 verification
+
+- Run cross-platform CI on P17–P21. Check local Docker imports and statistics against a live daemon in a disposable environment.
+- Compare visible and background windows on supported desktops. Verify Windows search process cleanup and cancellation during SSH setup separately.
 
 ### First Linux baseline
 

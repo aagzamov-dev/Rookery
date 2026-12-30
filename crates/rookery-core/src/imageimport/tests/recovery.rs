@@ -26,8 +26,17 @@ struct ImportShutdownGates {
     release_cleanup: Notify,
 }
 
+#[derive(Clone, Copy)]
+enum ActionReply {
+    Missing,
+    Refused,
+    Exit(u32),
+}
+
 #[derive(Default)]
 struct Remote {
+    action_reply: Option<ActionReply>,
+    action_count: usize,
     shutdown_gates: Option<Arc<ImportShutdownGates>>,
     logins: usize,
     data: Vec<u8>,
@@ -116,6 +125,22 @@ impl russh::server::Handler for Client {
     async fn exec_request(&mut self, id: ChannelId, command: &[u8], session: &mut Session) -> Result<(), Self::Error> {
         let cmd = String::from_utf8_lossy(command);
         let mut remote = self.remote.lock();
+        if let Some(reply) = remote.action_reply {
+            remote.action_count += 1;
+            if matches!(reply, ActionReply::Refused) {
+                session.channel_failure(id)?;
+                return session.close(id);
+            }
+            session.channel_success(id)?;
+            // Partial stdout must never stand in for the exit status.
+            let text = if matches!(reply, ActionReply::Exit(1)) { "permission denied" } else { "rook-ok 1" };
+            session.data(id, text.as_bytes().to_vec())?;
+            if let ActionReply::Exit(code) = reply {
+                session.exit_status_request(id, code)?;
+            }
+            session.eof(id)?;
+            return session.close(id);
+        }
         // Drop only the reply, after the server has processed the request.
         let mut lose_reply = false;
         let mut disconnect = false;
@@ -486,6 +511,43 @@ async fn connect(core: &Core, remote: Shared) -> String {
     };
     core.connections.trust_pending_key(&host.id, &fingerprint).unwrap();
     host.id
+}
+
+#[tokio::test]
+async fn remote_actions_require_an_exit_status_and_never_replay() {
+    use crate::{actions, git, images};
+    let tmp = tempfile::tempdir().unwrap();
+    let core = Core::init(tmp.path()).unwrap();
+    let remote = Arc::new(Mutex::new(Remote { action_reply: Some(ActionReply::Missing), ..Default::default() }));
+    let host = connect(&core, remote.clone()).await;
+    let conns = &core.connections;
+    let results = [
+        actions::docker_action(conns, &core.sudo, &host, "demo", actions::DockerAction::Restart).await,
+        actions::process_kill(conns, &host, 123, false).await,
+        actions::install_shell_integration(conns, &host).await.map(drop),
+        core.sftp.delete(&host, "/demo", true, true).await,
+        core.sftp.duplicate(&host, "/demo", "/copy").await,
+        core.sftp.archive(&host, "/demo", "demo.zip", "zip", "fixture").await,
+        git::mutate(&core.db, conns, &host, "/repo", &git::GitAction::Stage { paths: vec!["a".into()] }, true).await.map(drop),
+        images::prune(conns, &core.sudo, &host, false).await.map(drop),
+    ];
+    let removed = images::remove(conns, &core.sudo, &host, &["demo:a".into(), "demo:b".into()]).await.unwrap();
+    for result in results {
+        assert!(result.unwrap_err().to_string().contains("outcome is unknown"));
+    }
+    assert!(removed.removed.is_empty());
+    assert!(removed.failed[0].message.contains("outcome is unknown"));
+    assert!(removed.failed[1].message.contains("not attempted"));
+    assert_eq!(remote.lock().action_count, 9);
+    remote.lock().action_reply = Some(ActionReply::Exit(1));
+    let error = actions::process_kill(conns, &host, 123, false).await.unwrap_err();
+    assert_eq!(error.to_string(), "permission denied");
+    remote.lock().action_reply = Some(ActionReply::Exit(0));
+    actions::process_kill(conns, &host, 123, false).await.unwrap();
+    remote.lock().action_reply = Some(ActionReply::Refused);
+    let refused = actions::process_kill(conns, &host, 123, false).await.unwrap_err();
+    assert!(refused.to_string().contains("refused"));
+    assert_eq!(remote.lock().action_count, 12);
 }
 
 #[tokio::test]

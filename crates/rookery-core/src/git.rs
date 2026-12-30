@@ -171,6 +171,7 @@ async fn run(handle: &SshHandle, command: &str, seconds: u64) -> Result<String> 
             match message {
                 ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
                 ChannelMsg::ExtendedData { data, .. } => stderr.extend_from_slice(&data),
+                ChannelMsg::Failure => return Err(Error::Other("The SSH server refused the command.".into())),
                 ChannelMsg::ExitStatus { exit_status } => exit = Some(exit_status),
                 ChannelMsg::Close => break,
                 _ => {}
@@ -181,6 +182,9 @@ async fn run(handle: &SshHandle, command: &str, seconds: u64) -> Result<String> 
                     "Git output exceeds 4 MB. Narrow the selection or use the terminal.".into(),
                 ));
             }
+        }
+        if exit.is_none() {
+            return Err(Error::Ssh(crate::ssh::UNKNOWN_OUTCOME.into()));
         }
         if exit != Some(0) {
             let message = format!(

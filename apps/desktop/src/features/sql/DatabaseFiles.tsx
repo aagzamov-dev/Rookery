@@ -64,9 +64,8 @@ export function DatabaseFiles({ sessionId, enabled, active = true, requestsActiv
     const active = () => request === generation.current && current.current.enabled && current.current.sessionId === sessionId;
     setMode(next); setInfo(null); setBackups([]); setSelection([]); setError(null); setSearch(""); setPath(""); setTrusted(false); setBusy(true);
     try {
-      const statuses = await api.databaseFileStatus();
+      await useDatabaseFiles.getState().refresh(active);
       if (!active()) return;
-      for (const status of statuses) useDatabaseFiles.getState().received(status);
       if (Object.values(useDatabaseFiles.getState().jobs).some((status) => status.state === "running")) return;
       if (!current.current.requestsActive) return;
       const details = await api.databaseFileInfo(sessionId, next === "export");
@@ -115,7 +114,7 @@ export function DatabaseFiles({ sessionId, enabled, active = true, requestsActiv
       setStarting("submitting");
       await api.databaseFileStart(sessionId, operation, confirmed);
       if (request !== generation.current || !current.current.enabled || !current.current.requestsActive) return;
-      for (const status of await api.databaseFileStatus()) useDatabaseFiles.getState().received(status);
+      await useDatabaseFiles.getState().refresh();
     } catch (e) { setError(asCoreError(e).message); } finally { setStarting(null); }
   };
   const download = async (backup: DatabaseBackup) => {

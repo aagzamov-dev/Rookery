@@ -17,6 +17,7 @@ export interface GitCache {
   loadedRevision?: number;
   attemptedRevision?: number;
   version?: number;
+  request?: symbol;
 }
 
 export const GIT_FRESH_MS = 30_000;
@@ -42,6 +43,7 @@ export const gitKey = (hostId: string, folder: string) => JSON.stringify([hostId
 const settingKey = (hostId: string) => `ui.git.folders.${hostId}`;
 const loads = new Map<string, Promise<void>>();
 const initializations = new Map<string, Promise<void>>();
+let statusVersion = 0;
 
 function persist(hostId: string, folders: GitFolders) {
   void api.settingSet(settingKey(hostId), folders).catch(() => {});
@@ -112,19 +114,22 @@ export const useGit = create<GitState>((set, get) => ({
     const key = gitKey(hostId, folder);
     if (get().cache[key]?.loading) return;
     const before = get().cache;
-    const revision = get().cache[key]?.revision ?? 0;
-    set((s) => ({ cache: { ...s.cache, [key]: { ...s.cache[key], loading: true, error: undefined, attemptedRevision: revision } } }));
+    const revision = before[key]?.revision ?? 0;
+    const request = Symbol();
+    set((s) => ({ cache: { ...s.cache, [key]: { ...s.cache[key], loading: true, error: undefined, attemptedRevision: revision, request } } }));
     try {
       const status = await api.gitStatus(hostId, folder);
       const canonicalKey = gitKey(hostId, status.root);
       set((s) => {
         const latest = s.cache[key];
+        if (latest?.request !== request) return s;
         const canonical = s.cache[canonicalKey];
-        const keepCanonical = canonicalKey !== key && canonical?.status && ((canonical.version ?? 0) !== (before[canonicalKey]?.version ?? 0) || (canonical.revision ?? 0) !== (before[canonicalKey]?.revision ?? 0));
+        const keepCanonical = canonicalKey !== key && canonical && (canonical.loading || (canonical.status && canonical !== before[canonicalKey]));
         const mergedRevision = Math.max(latest?.revision ?? revision, canonical?.revision ?? 0);
         const pending = (latest?.revision ?? revision) !== revision;
         const checked = pending ? mergedRevision - 1 : mergedRevision;
-        const cache = { ...s.cache, [canonicalKey]: keepCanonical ? canonical : { status, at: Date.now(), loading: false, revision: mergedRevision, loadedRevision: checked, attemptedRevision: checked, version: Math.max(latest?.version ?? 0, canonical?.version ?? 0) + 1 } };
+        if (!keepCanonical) statusVersion = Math.max(statusVersion, latest.version ?? 0, canonical?.version ?? 0) + 1;
+        const cache = { ...s.cache, [canonicalKey]: keepCanonical ? canonical : { status, at: Date.now(), loading: false, revision: mergedRevision, loadedRevision: checked, attemptedRevision: checked, version: statusVersion } };
         if (canonicalKey !== key) delete cache[key];
         const config = s.byHost[hostId];
         if (!config || status.root === folder) return { cache };
@@ -133,7 +138,11 @@ export const useGit = create<GitState>((set, get) => ({
         return { cache, byHost: { ...s.byHost, [hostId]: value } };
       });
     } catch (cause) {
-      set((s) => ({ cache: { ...s.cache, [key]: { ...s.cache[key], loading: false, error: asCoreError(cause).message } } }));
+      set((s) => {
+        const latest = s.cache[key];
+        if (latest?.request !== request) return s;
+        return { cache: { ...s.cache, [key]: { ...latest, request: undefined, loading: false, error: asCoreError(cause).message } } };
+      });
     }
   },
   invalidate(hostId, path) {

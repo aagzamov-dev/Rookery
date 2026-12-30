@@ -19,11 +19,20 @@ interface BackupStore {
   clearNotice: () => void;
 }
 
+let latestStatusRead = 0;
+
 export const useBackup = create<BackupStore>((set) => ({
   status: null,
   notice: null,
-  load: async () => set({ status: await api.backupStatus() }),
-  setStatus: (status) => set({ status }),
+  load: async () => {
+    const request = ++latestStatusRead;
+    const status = await api.backupStatus();
+    if (request === latestStatusRead) set({ status });
+  },
+  setStatus: (status) => {
+    latestStatusRead++;
+    set({ status });
+  },
   clearNotice: () => set({ notice: null }),
 }));
 

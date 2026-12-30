@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
-import { archiveKind, copyName, extractName, nameError, within } from "./fileActions";
+import { api } from "../../ipc/api";
+import * as dialogs from "../../stores/dialogs";
+import { archiveEntry, useArchiveJobs, archiveKind, copyName, extractName, nameError, within } from "./fileActions";
 
 describe("file names", () => {
   it("accepts names without an extension and dot files", () => {
@@ -19,6 +21,24 @@ describe("file names", () => {
 });
 
 describe("archives", () => {
+  it("keeps uncertain remote cancellations visible but hides declined confirmations", async () => {
+    const prompt = vi.spyOn(dialogs, "askText").mockResolvedValue("demo");
+    const message = "Cancelled. Remote outcome is unknown. Check the server before retrying.";
+    const archive = vi.spyOn(api, "sftpArchive").mockRejectedValueOnce("Change cancelled.").mockRejectedValueOnce(message);
+    const extract = () => archiveEntry({ hostId: "server", note: vi.fn() },
+      { path: "/demo.zip", name: "demo.zip", kind: "file", size: 100, mtime: 0, mode: null }, "unzip");
+    try {
+      await extract();
+      expect(useArchiveJobs.getState().jobs).toHaveLength(0);
+      await extract();
+      expect(useArchiveJobs.getState().jobs).toMatchObject([{ error: message, label: "Extract demo.zip" }]);
+    } finally {
+      useArchiveJobs.setState({ jobs: [] });
+      prompt.mockRestore();
+      archive.mockRestore();
+    }
+  });
+
   it("detects zip and tar.gz", () => {
     expect(archiveKind("a.ZIP")).toBe("zip");
     expect(archiveKind("a.tar.gz")).toBe("targz");

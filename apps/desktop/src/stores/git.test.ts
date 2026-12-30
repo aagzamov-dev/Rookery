@@ -165,3 +165,55 @@ it("checks TTL only when explicitly told the repository has been shown", () => {
   expect(gitNeedsRefresh(cached, true, 100 + GIT_FRESH_MS)).toBe(true);
   expect(gitNeedsRefresh(cached, true, 100 + GIT_FRESH_MS - 1)).toBe(false);
 });
+
+it.each(["success", "error"] as const)("discards a late Git %s after removal and re-adding the same folder", async (result) => {
+  let finish!: () => void;
+  status.mockReturnValueOnce(new Promise<GitStatus>((resolve, reject) => {
+    finish = () => result === "success" ? resolve({ ...snapshot, root: "/old-root" }) : reject(new Error("old error"));
+  }));
+  useGit.getState().select("host", "/repo");
+  const old = useGit.getState().refresh("host", "/repo");
+  useGit.getState().remove("host", "/repo");
+  useGit.getState().select("host", "/repo");
+  await useGit.getState().refresh("host", "/repo");
+  finish();
+  await old;
+  expect(useGit.getState().byHost.host.folders).toEqual(["/repo"]);
+  const { cache } = useGit.getState();
+  expect(Object.keys(cache)).toEqual([gitKey("host", "/repo")]);
+  expect(cache[gitKey("host", "/repo")]).toMatchObject({ status: snapshot, loading: false });
+  expect(cache[gitKey("host", "/repo")].error).toBeUndefined();
+});
+
+it("keeps the canonical request in flight when an older alias refresh returns", async () => {
+  let finishAlias!: (value: GitStatus) => void;
+  let finishCanonical!: (value: GitStatus) => void;
+  status.mockReturnValueOnce(new Promise(resolve => { finishAlias = resolve; }))
+    .mockReturnValueOnce(new Promise(resolve => { finishCanonical = resolve; }));
+  const alias = useGit.getState().refresh("host", "/repo/sub");
+  const canonical = useGit.getState().refresh("host", "/repo");
+  finishAlias(snapshot);
+  await alias;
+  expect(useGit.getState().cache[gitKey("host", "/repo")]).toMatchObject({ loading: true });
+  finishCanonical({ ...snapshot, ahead: 5 });
+  await canonical;
+  expect(useGit.getState().cache[gitKey("host", "/repo")]?.status?.ahead).toBe(5);
+});
+
+it("preserves a canonical result after its folder was removed and re-added during an alias refresh", async () => {
+  useGit.getState().select("host", "/repo");
+  await useGit.getState().refresh("host", "/repo");
+  const key = gitKey("host", "/repo");
+  const oldVersion = useGit.getState().cache[key].version;
+  let finishAlias!: (value: GitStatus) => void;
+  status.mockReturnValueOnce(new Promise(resolve => { finishAlias = resolve; }));
+  const alias = useGit.getState().refresh("host", "/repo/sub");
+  useGit.getState().remove("host", "/repo");
+  useGit.getState().select("host", "/repo");
+  status.mockResolvedValueOnce({ ...snapshot, ahead: 5 });
+  await useGit.getState().refresh("host", "/repo");
+  finishAlias(snapshot);
+  await alias;
+  expect(useGit.getState().cache[key].status?.ahead).toBe(5);
+  expect(useGit.getState().cache[key].version).not.toBe(oldVersion);
+});

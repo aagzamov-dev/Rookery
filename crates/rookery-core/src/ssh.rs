@@ -857,11 +857,19 @@ impl LineSplitter {
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
-        self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.buf.drain(..=pos).collect();
-            out.push(clean_line(&line[..line.len() - 1]));
+        for part in bytes.split_inclusive(|&byte| byte == b'\n') {
+            if let Some(line) = part.strip_suffix(b"\n") {
+                if self.buf.is_empty() {
+                    out.push(clean_line(line));
+                } else {
+                    self.buf.extend_from_slice(line);
+                    out.push(clean_line(&self.buf));
+                    self.buf.clear();
+                }
+            } else {
+                self.buf.extend_from_slice(part);
+            }
         }
         // Guard against a producer that never sends a newline.
         if self.buf.len() > 256 * 1024 {
@@ -923,6 +931,19 @@ pub struct ExecOutput {
     pub exit: Option<u32>,
 }
 
+pub(crate) const UNKNOWN_OUTCOME: &str =
+    "Remote outcome is unknown. Check the server before retrying.";
+
+/// For commands that change server state, partial stdout is never proof of success.
+/// Keep explicit failures (including sudo refusals) distinct from a missing reply.
+pub(crate) fn action_reply(result: Result<ExecOutput>) -> Result<ExecOutput> {
+    match result {
+        Ok(out) if out.exit.is_none() => Err(Error::Ssh(UNKNOWN_OUTCOME.into())),
+        Err(e) if e.is_ssh() => Err(Error::Ssh(format!("{UNKNOWN_OUTCOME} {e}"))),
+        other => other,
+    }
+}
+
 pub const EXEC_OUTPUT_MAX: usize = 8 * 1024 * 1024;
 
 fn append_output(target: &mut Vec<u8>, data: &[u8], other_len: usize) -> Result<()> {
@@ -970,6 +991,7 @@ async fn exec_bounded(handle: &SshHandle, cmd: &str, input: Option<Vec<u8>>, tim
                             append_output(&mut err, data, out.len())?;
                             if let Some(sender) = &stderr { let _ = sender.send(data.to_vec()).await; }
                         },
+                        ChannelMsg::Failure => return Err(Error::Other("The SSH server refused the command.".into())),
                         ChannelMsg::ExitStatus { exit_status } => exit = Some(exit_status),
                         ChannelMsg::Close => break,
                         _ => {}
@@ -1065,6 +1087,27 @@ mod tests {
         assert!(splitter.push(&text[8..]).is_empty());
         assert_eq!(splitter.finish().as_deref(), Some("hello 🌍"));
         assert!(splitter.finish().is_none());
+    }
+
+    #[test]
+    fn line_splitter_preserves_empty_lines_and_bounds_the_pending_tail() {
+        let limit = 256 * 1024;
+        let prefix = vec![b'x'; limit];
+        let mut splitter = LineSplitter::default();
+        assert!(splitter.push(&prefix).is_empty());
+        let lines = splitter.push(b"\n\nshort\ntail");
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].as_bytes(), prefix);
+        assert_eq!(lines[1..], ["", "short"]);
+        assert_eq!(splitter.finish().as_deref(), Some("tail"));
+
+        assert!(splitter.push(&prefix).is_empty());
+        let lines = splitter.push(b"y");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(&lines[0].as_bytes()[..limit], prefix);
+        assert_eq!(&lines[0][limit..], "y [line split at buffer limit]");
+        assert!(splitter.finish().is_none());
+        assert_eq!(splitter.push(b"next\n"), ["next"]);
     }
 
     fn answer() -> PromptAnswer {
