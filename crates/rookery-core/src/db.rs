@@ -1,6 +1,7 @@
 //! SQLite storage (docs/04-DATA-SYNC-SECURITY.md §1).
 //! Secrets are never stored here — only references into the vault.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 
 use parking_lot::{Mutex, MutexGuard, ReentrantMutex, ReentrantMutexGuard};
@@ -399,12 +400,26 @@ impl Db {
     }
 
     pub fn save_identity(&self, mut i: Identity) -> Result<Identity> {
+        let _gate = self.gate.lock();
         if i.id.is_empty() {
             i.id = new_id();
         }
-        i.updated_at = now_ms();
+        i.updated_at = self.next_credential_version("identities", &i.id, now_ms())?;
         self.put_identity(&i)?;
         Ok(i)
+    }
+
+    /// Call under the database gate so a credential write supersedes the stored
+    /// version even within one clock tick or after syncing with a faster peer.
+    fn next_credential_version(&self, table: &str, id: &str, now: i64) -> Result<i64> {
+        let previous: Option<i64> = self.connection().query_row(
+            &format!("SELECT MAX(updated_at) FROM {table} WHERE id = ?1"),
+            [id],
+            |row| row.get(0),
+        )?;
+        let Some(previous) = previous else { return Ok(now) };
+        let next = previous.checked_add(1).ok_or_else(|| Error::Other("credential record version is out of range".into()))?;
+        Ok(now.max(next))
     }
 
     /// Write an identity as is, keeping `updated_at` (device sync / backup import).
@@ -451,6 +466,7 @@ impl Db {
         }
         d.row_limit = d.row_limit.clamp(1, 100_000);
         d.timeout_s = d.timeout_s.clamp(1, 24 * 3600);
+        let _gate = self.gate.lock();
         let now = now_ms();
         if d.id.is_empty() {
             d.id = new_id();
@@ -459,7 +475,7 @@ impl Db {
         if d.created_at == 0 {
             d.created_at = now;
         }
-        d.updated_at = now;
+        d.updated_at = self.next_credential_version("db_connections", &d.id, now)?;
         self.put_db_connection(&d)?;
         Ok(d)
     }
@@ -819,12 +835,20 @@ impl Db {
     fn delete_tracked(&self, table: &str, key_col: &str, kind: &str, id: &str) -> Result<()> {
         let mut c = self.connection();
         let tx = c.savepoint()?;
+        let version: Option<i64> = if matches!(kind, "identity" | "db_connection") {
+            // A credential record's sync version may be ahead of the local clock.
+            tx.query_row(&format!("SELECT MAX(updated_at) FROM {table} WHERE id = ?1"), [id], |row| row.get(0))?
+        } else {
+            None
+        };
         let n = tx.execute(&format!("DELETE FROM {table} WHERE {key_col} = ?1"), [id])?;
         if n > 0 {
+            let now = now_ms();
+            let deleted_at = version.map_or(now, |version| now.max(version));
             tx.execute(
                 "INSERT INTO tombstones (kind, id, deleted_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT(kind, id) DO UPDATE SET deleted_at = excluded.deleted_at",
-                params![kind, id, now_ms()],
+                params![kind, id, deleted_at],
             )?;
         }
         tx.commit()?;
@@ -881,7 +905,7 @@ impl Db {
         Ok(())
     }
 
-    /// Changes whenever anything that syncs changes. Cheap: a few MAX / COUNT queries.
+    /// Token used by the backup scheduler to detect changes.
     pub fn data_revision(&self) -> Result<String> {
         let c = self.connection();
         let local: Vec<String> = LOCAL_SETTING_KEYS.iter().map(|k| format!("'{k}'")).collect();
@@ -889,19 +913,32 @@ impl Db {
             "SELECT
                (SELECT COALESCE(MAX(updated_at), 0) FROM groups),
                (SELECT COALESCE(MAX(updated_at), 0) FROM hosts),
-               (SELECT COALESCE(MAX(updated_at), 0) FROM identities),
                (SELECT COALESCE(MAX(updated_at), 0) FROM snippets),
                (SELECT COALESCE(MAX(first_seen), 0) FROM known_hosts),
                (SELECT COALESCE(MAX(updated_at), 0) FROM settings WHERE key NOT IN ({}) AND key NOT LIKE 'backup.%'),
                (SELECT COALESCE(MAX(deleted_at), 0) FROM tombstones),
-               (SELECT COALESCE(MAX(updated_at), 0) FROM db_connections),
                (SELECT COUNT(*) FROM groups) + (SELECT COUNT(*) FROM hosts) + (SELECT COUNT(*) FROM identities)
                  + (SELECT COUNT(*) FROM snippets) + (SELECT COUNT(*) FROM known_hosts) + (SELECT COUNT(*) FROM tombstones)
                  + (SELECT COUNT(*) FROM db_connections)",
             local.join(",")
         );
-        let v: Vec<i64> = c.query_row(&sql, [], |r| (0..9).map(|i| r.get::<_, i64>(i)).collect())?;
-        Ok(v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(":"))
+        let v: Vec<i64> = c.query_row(&sql, [], |r| (0..7).map(|i| r.get::<_, i64>(i)).collect())?;
+        // An unrelated record with a newer version must not hide a credential change.
+        let mut credentials = DefaultHasher::new();
+        let mut query = c.prepare(
+            "SELECT 0 AS kind, id, updated_at FROM identities
+             UNION ALL SELECT 1, id, updated_at FROM db_connections
+             ORDER BY kind, id",
+        )?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            row.get::<_, i64>(0)?.hash(&mut credentials);
+            row.get::<_, String>(1)?.hash(&mut credentials);
+            row.get::<_, i64>(2)?.hash(&mut credentials);
+        }
+        let mut revision: Vec<String> = v.iter().map(|x| x.to_string()).collect();
+        revision.push(credentials.finish().to_string());
+        Ok(revision.join(":"))
     }
 
     // -------------------------------------------------------- inheritance
@@ -1219,7 +1256,7 @@ pub(crate) mod tests {
                 Ok(())
             });
             let conn = db.connection();
-            let rows: u64 = conn.query_row("SELECT COUNT(*) FROM child", [], |row| row.get(0)).unwrap();
+            let rows: i64 = conn.query_row("SELECT COUNT(*) FROM child", [], |row| row.get(0)).unwrap();
             done.send((save.is_err(), rows, conn.is_autocommit())).unwrap();
         });
         assert_eq!(

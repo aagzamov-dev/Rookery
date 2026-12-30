@@ -1,7 +1,7 @@
 //! Provision a system key using fresh, host-key-pinned connections, never a pooled session.
 use super::*;
 use crate::model::Identity;
-use russh::keys::{agent::client::AgentClient, ssh_key::LineEnding, Algorithm, PrivateKey, PublicKeyBase64};
+use russh::keys::{agent::client::AgentClient, ssh_key::LineEnding, Algorithm, PrivateKey, PublicKey, PublicKeyBase64};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -46,7 +46,7 @@ impl FileKey {
                     .await
                     .map_err(|_| agent_required())?;
                 let keys = agent.request_identities().await.map_err(|_| agent_required())?;
-                if !keys.iter().any(|k| k.key_data() == key.key_data()) {
+                if !keys.iter().any(|k| k.public_key().key_data() == key.key_data()) {
                     return Err(agent_required());
                 }
                 handle
@@ -110,7 +110,7 @@ fn generate_key(path: &Path, pass: Option<&str>) -> Result<()> {
     if public.symlink_metadata().is_ok() || path.symlink_metadata().is_ok() {
         return Err(Error::Other("Key already exists. Select it from the list.".into()));
     }
-    let mut rng = rand::rngs::OsRng;
+    let mut rng = ssh_rand::rng();
     let key = PrivateKey::random(&mut rng, Algorithm::Ed25519).map_err(|_| Error::Crypto)?;
     let line = key.public_key().to_openssh().map_err(|_| Error::Crypto)?;
     let key = match pass {

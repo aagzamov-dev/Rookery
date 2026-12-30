@@ -1,5 +1,6 @@
 # Rust
 /target
+/.github/verify-update/target
 **/*.rs.bk
 
 # Node

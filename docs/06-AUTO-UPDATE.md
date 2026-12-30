@@ -134,3 +134,9 @@ To show the portable AppImage in the application menu, integrate it with your de
 PR CI adds Ubuntu core tests and desktop compilation; release builds also run typecheck, frontend tests and core tests before signing. Local mocked GitHub tests cover independent readiness, coherent legacy manifests, retries, first publication, delayed older tags and late fallback updates. Actual Ubuntu packages, keyring, Wayland/X11, notification/hotkey behavior, administrator-assisted `.deb` updates and GitHub publishing still need validation on their target systems.
 
 Parallel platform preparation can create duplicate draft releases for the same tag. The publisher validates their commit IDs, chooses the already-public release (otherwise the earliest draft), and copies completed signed platforms into it with the readiness marker last. Identical partial copies are reused; conflicting payloads or commits stop publication. Duplicate drafts are retained while active jobs may still upload to them. Only the canonical release becomes public, and old tags never replace newer releases as latest.
+
+## Publisher verification
+
+The trusted publisher builds the locked helper in `.github/verify-update`. It checks signed updater packages against the public key from the default branch before updating manifests. It reads the actual release bytes and checks the version in the signed comment. For compatibility, signatures without a version are accepted only through 1.4.1. This covers the macOS updater archive. The separate first-install DMG still needs platform verification.
+
+A GitHub asset in the `starter` state is incomplete. Builders can retry incomplete markers. Invalid completed markers and mismatched signatures stop publication. A publisher run reads each distinct signed updater asset it reconciles, which increases download time for older releases.

@@ -1019,6 +1019,86 @@ mod tests {
         assert!(open_file(&h, hb, ct, &key).is_err());
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sudo_secret_sync_rotates_and_clears_without_metadata_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let device = |name: &str| {
+            let core = crate::Core::init(tmp.path().join(name)).unwrap();
+            core.vault.lock().create("test master password").unwrap();
+            core.backup.set_password("test sync password").unwrap();
+            core.backup.set_config(Some(shared.to_string_lossy().into()), false, name.into()).unwrap();
+            core
+        };
+        let pc = device("PC");
+        let laptop = device("Laptop");
+
+        let mut login = pc
+            .save_identity(
+                Identity {
+                    id: String::new(),
+                    name: "Test login".into(),
+                    username: "tester".into(),
+                    auth: AuthKind::Password,
+                    key_path: None,
+                    has_password: false,
+                    has_key: false,
+                    has_passphrase: false,
+                    has_sudo: false,
+                    updated_at: 0,
+                },
+                Some("test SSH password"),
+                None,
+                None,
+                Some("original test sudo"),
+            )
+            .unwrap();
+        // Model versions received from a device with a faster clock. The other identity
+        // stays newer than the login across both changes.
+        login.updated_at += 3_600_000;
+        pc.db.put_identity(&login).unwrap();
+        pc.db
+            .put_identity(&Identity {
+                id: "unrelated".into(),
+                name: "Unrelated login".into(),
+                updated_at: login.updated_at + 3_600_000,
+                ..login.clone()
+            })
+            .unwrap();
+        let mut server = host("server", "Server", 0);
+        server.identity_id = Some(login.id.clone());
+        pc.db.save_host(server).unwrap();
+        let sudo_id = login.secret_id("sudo");
+        pc.backup.sync_now(false).await.unwrap();
+        laptop.backup.sync_now(false).await.unwrap();
+        assert_eq!(laptop.vault.lock().get(&sudo_id).unwrap().unwrap().as_str(), "original test sudo");
+
+        laptop.sudo.set("server", true, Some("rotated test sudo".into()), true).unwrap();
+        laptop.backup.sync_now(false).await.unwrap();
+        pc.backup.sync_now(false).await.unwrap();
+        assert_eq!(pc.vault.lock().get(&sudo_id).unwrap().unwrap().as_str(), "rotated test sudo");
+        assert_eq!(pc.db.get_identity(&login.id).unwrap().name, "Test login");
+        assert!(!pc.sudo.enabled("server"));
+
+        let login = pc.db.get_identity(&login.id).unwrap();
+        pc.save_identity(login.clone(), None, None, None, Some("")).unwrap();
+        pc.backup.sync_now(false).await.unwrap();
+        laptop.backup.sync_now(false).await.unwrap();
+        pc.backup.sync_now(false).await.unwrap();
+        for core in [&pc, &laptop] {
+            let vault = core.vault.lock();
+            assert!(!vault.has(&sudo_id));
+            assert_eq!(vault.get(&login.secret_id("password")).unwrap().unwrap().as_str(), "test SSH password");
+        }
+
+        pc.delete_identity(&login.id).unwrap();
+        pc.backup.sync_now(false).await.unwrap();
+        laptop.backup.sync_now(false).await.unwrap();
+        assert!(laptop.db.get_identity(&login.id).is_err());
+        assert!(!laptop.vault.lock().has(&login.secret_id("password")));
+    }
+
     /// Two app instances ("PC" and "Laptop") sharing one sync folder, like Google Drive would.
     #[tokio::test(flavor = "multi_thread")]
     async fn pc_and_laptop_sync_through_a_folder() {
@@ -1075,29 +1155,38 @@ mod tests {
         let names: Vec<String> = pc.db.list_hosts().unwrap().into_iter().map(|h| h.name).collect();
         assert!(!names.contains(&"db".to_string()), "{names:?}");
 
-        // a database connection and its password travel too…
-        let conn = pc.db.save_db_connection(crate::db::tests::db_conn("shop prod")).unwrap();
-        pc.vault.lock().set(&conn.secret_id(), "db-secret").unwrap();
+        // Model backups from a faster clock and an unrelated connection with an even newer version.
+        let mut conn = pc.save_db_connection(crate::db::tests::db_conn("shop prod"), Some("db-secret")).unwrap();
+        conn.updated_at += 3_600_000;
+        pc.db.put_db_connection(&conn).unwrap();
+        let mut unrelated = pc.save_db_connection(crate::db::tests::db_conn("other db"), Some("other-secret")).unwrap();
+        unrelated.updated_at = conn.updated_at + 3_600_000;
+        pc.db.put_db_connection(&unrelated).unwrap();
         pc.backup.sync_now(false).await.unwrap();
         laptop.backup.sync_now(false).await.unwrap();
         assert_eq!(laptop.db.get_db_connection(&conn.id).unwrap().name, "shop prod");
         assert_eq!(laptop.vault.lock().get(&conn.secret_id()).unwrap().unwrap().as_str(), "db-secret");
-        // …a new password on one device reaches the other…
-        laptop.vault.lock().set(&conn.secret_id(), "rotated").unwrap();
-        let mut renamed = laptop.db.get_db_connection(&conn.id).unwrap();
-        renamed.name = "shop production".into();
-        laptop.db.save_db_connection(renamed).unwrap();
+        // Rotate the saved password without changing any connection details.
+        let settings = laptop.db.get_db_connection(&conn.id).unwrap();
+        laptop.save_db_connection(settings, Some("rotated")).unwrap();
         laptop.backup.sync_now(false).await.unwrap();
         pc.backup.sync_now(false).await.unwrap();
-        assert_eq!(pc.db.get_db_connection(&conn.id).unwrap().name, "shop production");
         assert_eq!(pc.vault.lock().get(&conn.secret_id()).unwrap().unwrap().as_str(), "rotated");
-        // …and deleting it removes it (and its password) on the other device
-        pc.db.delete_db_connection(&conn.id).unwrap();
-        pc.vault.lock().delete(&conn.secret_id()).unwrap();
+        // Removing only the password also syncs.
+        let settings = pc.db.get_db_connection(&conn.id).unwrap();
+        pc.save_db_connection(settings, Some("")).unwrap();
         pc.backup.sync_now(false).await.unwrap();
         laptop.backup.sync_now(false).await.unwrap();
-        assert!(laptop.db.get_db_connection(&conn.id).is_err());
         assert!(laptop.vault.lock().get(&conn.secret_id()).unwrap().is_none());
+        assert_eq!(laptop.db.get_db_connection(&conn.id).unwrap().name, "shop prod");
+
+        // Deleting the other connection removes both its metadata and its password.
+        assert!(laptop.vault.lock().has(&unrelated.secret_id()));
+        pc.delete_db_connection(&unrelated.id).unwrap();
+        pc.backup.sync_now(false).await.unwrap();
+        laptop.backup.sync_now(false).await.unwrap();
+        assert!(laptop.db.get_db_connection(&unrelated.id).is_err());
+        assert!(!laptop.vault.lock().has(&unrelated.secret_id()));
 
         // one file per device, nothing else left behind
         let mut files: Vec<String> = std::fs::read_dir(&shared)

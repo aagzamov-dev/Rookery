@@ -113,8 +113,10 @@ impl Sudo {
                 return Err(Error::Other("The password cannot contain line breaks.".into()));
             }
             if save {
-                let ident = self.identity(host_id)?;
-                self.vault.lock().set(&ident.secret_id("sudo"), &p)?;
+                crate::update_credentials(&self.db, &self.vault, |vault| {
+                    let ident = self.db.save_identity(self.identity(host_id)?)?;
+                    vault.set(&ident.secret_id("sudo"), &p)
+                })?;
                 self.typed.lock().remove(host_id);
             } else {
                 self.typed.lock().insert(host_id.to_string(), p);

@@ -15,7 +15,7 @@ vi.mock("./FileTree", () => ({ FileTree: () => null }));
 vi.mock("./languages", () => ({ supportFor: async () => [] }));
 vi.mock(import("./format"), async (original) => ({ ...await original(), formatText: ipc.format }));
 
-import { useEditor } from "../../stores/editor";
+import { dirtyDocs, useEditor } from "../../stores/editor";
 import { emptyHost, useHosts } from "../../stores/hosts";
 import { checkServer, close, forgetHost, hooks, noteChange, openFile, reload, replaceText, saveRaw, textOf } from "./actions";
 import { EditorWorkspace } from "./EditorWorkspace";
@@ -170,6 +170,36 @@ it.each(["deleted", "sudo"] as const)("does not retry a %s save after typing dur
       else confirming.finish(true);
     });
     expect(ipc.save).toHaveBeenCalledOnce();
+  });
+});
+
+it.each([false, true])("retries against the destination reviewed in confirmation (deleted: %s)", async (deleted) => {
+  const { key } = await openFile(hostId, original.path);
+  edit(key, "draft");
+  const theirsVersion = deleted ? { size: 0, mtime: 0, sha256: "" } : remote.version;
+  ipc.save.mockResolvedValueOnce({ ...conflict, deleted, theirs_version: theirsVersion });
+  ipc.choose.mockResolvedValueOnce("create");
+  ipc.confirm.mockResolvedValueOnce(true);
+  await withWorkspace(async (element) => {
+    await act(async () => hooks.get(hostId)!.save(key));
+    if (!deleted) await act(async () => dialogButton(element, "Overwrite with mine…").click());
+    expect(ipc.save).toHaveBeenNthCalledWith(2, hostId, original.path, "draft", "lf", false, theirsVersion, "overwrite", true);
+  });
+});
+
+it("tracks formatting finished after switching away from the file as unsaved work", async () => {
+  const json = { ...original, path: "/draft.json", real_path: "/draft.json", content: '{"value":1}' };
+  ipc.open.mockResolvedValueOnce(json);
+  const { key } = await openFile(hostId, json.path);
+  const formatted = pending<string>();
+  ipc.format.mockReturnValueOnce(formatted.result);
+  await withWorkspace(async () => {
+    await act(async () => hooks.get(hostId)!.format(key));
+    await act(async () => { await openFile(hostId, original.path); });
+    expect(dirtyDocs(hostId)).toHaveLength(0);
+    await act(async () => formatted.finish('{"value": 1}\n'));
+    expect(textOf(key)).toBe('{"value": 1}\n');
+    expect(dirtyDocs(hostId).map((doc) => doc.key)).toEqual([key]);
   });
 });
 

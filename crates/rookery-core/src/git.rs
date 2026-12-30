@@ -26,6 +26,7 @@ pub struct GitFile {
 #[derive(Debug, Clone, Serialize, TS)]
 #[ts(export, export_to = "../../../apps/desktop/src/ipc/bindings/")]
 pub struct GitStash {
+    pub oid: String,
     pub reference: String,
     pub subject: String,
 }
@@ -71,9 +72,9 @@ pub enum GitAction {
     Pull,
     Push { remote: Option<String> },
     StashCreate { message: String },
-    StashApply { reference: String },
-    StashPop { reference: String },
-    StashDrop { reference: String },
+    StashApply { reference: String, oid: String },
+    StashPop { reference: String, oid: String },
+    StashDrop { reference: String, oid: String },
     AbortMerge,
     AbortRebase,
     ContinueRebase,
@@ -208,7 +209,7 @@ const STATUS: &str = r#"printf '# rook.root %s\0' "$root";
 git status --porcelain=v2 -z --branch --untracked-files=all &&
 git for-each-ref --format='# rook.branch %(refname:short)%00' refs/heads &&
 git remote | while IFS= read -r remote; do printf '# rook.remote %s\0' "$remote"; done &&
-git stash list --format='# rook.stash %gd%x09%s%x00' &&
+git stash list --format='# rook.stash %gd%x09%H%x09%s%x00' &&
 if [ -f "$(git rev-parse --git-path MERGE_HEAD)" ]; then printf '# rook.operation merge\0';
 elif [ -d "$(git rev-parse --git-path rebase-merge)" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ]; then printf '# rook.operation rebase\0'; fi"#;
 
@@ -252,8 +253,10 @@ fn parse_status(output: &str) -> Result<GitStatus> {
         } else if let Some(remote) = record.strip_prefix("# rook.remote ") {
             result.remotes.push(remote.into());
         } else if let Some(stash) = record.strip_prefix("# rook.stash ") {
-            if let Some((reference, subject)) = stash.split_once('\t') {
+            let mut fields = stash.splitn(3, '\t');
+            if let (Some(reference), Some(oid), Some(subject)) = (fields.next(), fields.next(), fields.next()) {
                 result.stashes.push(GitStash {
+                    oid: oid.into(),
                     reference: reference.into(),
                     subject: subject.into(),
                 });
@@ -372,6 +375,27 @@ fn stash_arg(reference: &str) -> Result<String> {
     Ok(shell_quote(reference))
 }
 
+const STASH_CHANGED: &str = "The stash list changed. Refresh it and select the stash again.";
+const STASH_APPLIED: &str = "Changes applied, but the stash list changed. Check the list before dropping anything.";
+
+fn stash_command(action: &GitAction, reference: &str, oid: &str) -> Result<String> {
+    let slot = stash_arg(reference)?;
+    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Other("Invalid stash object ID.".into()));
+    }
+    let guard = |message: &str| format!(
+        r#"[ "$(git rev-parse --verify {slot})" = "{oid}" ] || {{ echo {} >&2; exit 1; }}"#,
+        shell_quote(message)
+    );
+    // Apply by immutable ID. Git requires a reflog position for drop, so recheck after apply.
+    let operation = match action {
+        GitAction::StashDrop { .. } => format!("git stash drop {slot}"),
+        GitAction::StashPop { .. } => format!("git stash apply {oid} && {{ {}; git stash drop {slot}; }}", guard(STASH_APPLIED)),
+        _ => format!("git stash apply {oid}"),
+    };
+    Ok(format!("{}; {operation}", guard(STASH_CHANGED)))
+}
+
 fn action_command(action: &GitAction) -> Result<String> {
     Ok(match action {
         GitAction::Stage { paths } => {
@@ -451,9 +475,9 @@ fn action_command(action: &GitAction) -> Result<String> {
                 })
             )
         }
-        GitAction::StashApply { reference } => format!("git stash apply {}", stash_arg(reference)?),
-        GitAction::StashPop { reference } => format!("git stash pop {}", stash_arg(reference)?),
-        GitAction::StashDrop { reference } => format!("git stash drop {}", stash_arg(reference)?),
+        GitAction::StashApply { reference, oid }
+        | GitAction::StashPop { reference, oid }
+        | GitAction::StashDrop { reference, oid } => stash_command(action, reference, oid)?,
         GitAction::AbortMerge => "git merge --abort".into(),
         GitAction::AbortRebase => "git rebase --abort".into(),
         GitAction::ContinueRebase => "GIT_EDITOR=true git rebase --continue".into(),
@@ -886,6 +910,28 @@ mod tests {
     }
 
     #[test]
+    fn stale_stash_selection_is_rejected_by_shell_and_native_git() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for kind in ["stash_apply", "stash_pop", "stash_drop"] {
+            let repo = repository();
+            let folder = repo.path();
+            local(folder, "echo base > draft && git add draft && git commit -qm initial && echo first > draft && git stash -q");
+            let selected = local(folder, "git rev-parse refs/stash");
+            let action: GitAction = serde_json::from_value(serde_json::json!({
+                "kind": kind, "reference": "stash@{0}", "oid": selected.trim()
+            })).unwrap();
+            local(folder, "echo second > draft && git stash -q");
+            let command = action_command(&action).unwrap();
+            let out = Command::new("sh").args(["-c", &command]).current_dir(folder).output().unwrap();
+            assert!(!out.status.success(), "{kind} used a stale position");
+            let err = runtime.block_on(native::mutate(folder.to_str().unwrap(), &action, true)).unwrap_err();
+            assert!(err.to_string().contains("stash list changed"));
+            assert_eq!(local_status(folder).stashes.len(), 2);
+            assert_eq!(std::fs::read_to_string(folder.join("draft")).unwrap(), "base\n");
+        }
+    }
+
+    #[test]
     fn git_status_and_stashes_preserve_renamed_worktree_changes() {
         let dir = repository();
         let folder = dir.path();
@@ -923,6 +969,7 @@ mod tests {
             folder,
             GitAction::StashApply {
                 reference: "stash@{0}".into(),
+                oid: local_status(folder).stashes[0].oid.clone(),
             },
         );
         assert!(!local_status(folder).files.is_empty());
@@ -930,6 +977,7 @@ mod tests {
             folder,
             GitAction::StashDrop {
                 reference: "stash@{0}".into(),
+                oid: local_status(folder).stashes[0].oid.clone(),
             },
         );
         assert!(local_status(folder).stashes.is_empty());
@@ -943,6 +991,7 @@ mod tests {
             folder,
             GitAction::StashPop {
                 reference: "stash@{0}".into(),
+                oid: local_status(folder).stashes[0].oid.clone(),
             },
         );
         assert!(local_status(folder).stashes.is_empty());
@@ -1012,7 +1061,7 @@ mod tests {
 
     #[test]
     fn status_handles_branches_renames_conflicts_and_unusual_paths() {
-        let data = "# rook.root /repo\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -3\01 M. N... 100644 100644 100644 abc def file name\02 R. N... 100644 100644 100644 abc def R100 renamed\0old\nname\0u UU N... 100644 100644 100644 100644 a b c conflict\0? new\nfile\0# rook.branch main\0\n# rook.stash stash@{0}\tWIP\0\n# rook.operation merge\0";
+        let data = "# rook.root /repo\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -3\01 M. N... 100644 100644 100644 abc def file name\02 R. N... 100644 100644 100644 abc def R100 renamed\0old\nname\0u UU N... 100644 100644 100644 100644 a b c conflict\0? new\nfile\0# rook.branch main\0\n# rook.stash stash@{0}\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tWIP\0\n# rook.operation merge\0";
         let s = parse_status(data).unwrap();
         assert_eq!(s.branch, "main");
         assert_eq!((s.ahead, s.behind), (2, 3));
@@ -1207,7 +1256,7 @@ mod native {
                 "# rook.branch ",
             ),
             (vec!["remote"], "# rook.remote "),
-            (vec!["stash", "list", "--format=%gd%x09%s"], "# rook.stash "),
+            (vec!["stash", "list", "--format=%gd%x09%H%x09%s"], "# rook.stash "),
         ] {
             for line in git(&root, &command).await?.lines() {
                 raw.push_str(prefix);
@@ -1294,6 +1343,14 @@ mod native {
         }
         Ok(())
     }
+    async fn verify_stash(root: &Path, reference: &str, oid: &str, message: &str) -> Result<()> {
+        let current = git(root, &["rev-parse", "--verify", reference]).await?;
+        if current.trim() != oid {
+            return Err(Error::Other(message.into()));
+        }
+        Ok(())
+    }
+
     pub async fn mutate(folder: &str, action: &GitAction, confirmed: bool) -> Result<String> {
         // Validate through the shared model before creating native argv.
         action_command(action)?;
@@ -1382,9 +1439,19 @@ mod native {
                     message
                 },
             ]),
-            GitAction::StashApply { reference } => args(&["stash", "apply", reference]),
-            GitAction::StashPop { reference } => args(&["stash", "pop", reference]),
-            GitAction::StashDrop { reference } => args(&["stash", "drop", reference]),
+            GitAction::StashApply { reference, oid }
+            | GitAction::StashPop { reference, oid }
+            | GitAction::StashDrop { reference, oid } => {
+                verify_stash(&root, reference, oid, STASH_CHANGED).await?;
+                if matches!(action, GitAction::StashApply { .. }) {
+                    return git(&root, &["stash", "apply", oid]).await;
+                }
+                if matches!(action, GitAction::StashPop { .. }) {
+                    git(&root, &["stash", "apply", oid]).await?;
+                    verify_stash(&root, reference, oid, STASH_APPLIED).await?;
+                }
+                args(&["stash", "drop", reference])
+            }
             GitAction::AbortMerge => args(&["merge", "--abort"]),
             GitAction::AbortRebase => args(&["rebase", "--abort"]),
             GitAction::ContinueRebase => args(&["rebase", "--continue"]),

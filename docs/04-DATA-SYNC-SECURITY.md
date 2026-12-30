@@ -146,7 +146,7 @@ plaintext = { format:"rookery-data", version:1, groups, hosts, identities (+ the
 ### 5.3 Sync folder
 - The user picks a folder that Google Drive for desktop / OneDrive / Dropbox syncs: the same folder on each computer.
 - Each device writes its own `rookery-<device-name>-<id8>.rookerybackup`. A new file is written to an exclusively created sibling and renamed after a successful write. Backup publication and reading share a 64 MiB limit.
-- Sync scans candidate files, checks their headers and merges changed peer backups. The device publishes when its revision changes or its own file is missing.
+- Sync scans candidate files, checks their headers and merges changed peer backups. The device publishes when its revision changes or its own file is missing. Login and database connection edits advance the individual record version even if it came from a peer with a faster clock. The sync revision includes every credential record ID and version. A newer unrelated record cannot hide password changes.
 - **Auto sync** checks every 10 seconds when enabled and configured. It reads local candidates before comparing timestamps. The cloud app handles network transport.
 - Renaming a device leaves its old file intact. Sync ignores other copies bearing its own device ID and preserves manual archives and cloud conflict copies.
 - After a merge the UI reloads hosts, snippets, shortcuts and dashboard settings. The title bar briefly shows "Synced · 3 added".
@@ -187,3 +187,7 @@ This computer is not saved/synced as an SSH host. `ui.computer.enabled`, `ui.com
 
 ## 8. Privacy / telemetry
 - No telemetry. No network except SSH to the user's servers, Google Drive when the user clicks, and the updater check (opt-out).
+
+## Legacy database recovery
+
+Rookery copies a legacy `rook.db` through SQLite’s backup API so committed write-ahead log records are included. It publishes the staged database only if `rookery.db` is absent and retains the legacy files for recovery. After migration, `.rook.db-migrated` prevents an older copy from silently replacing a missing current database. If startup reports missing database files or orphan logs, keep the database and its matching logs together and restore a known current backup.

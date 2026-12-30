@@ -37,7 +37,7 @@ pub(crate) struct VerifiedUpload {
     modified: Option<u32>,
 }
 
-fn stopped(cancel: &AtomicBool) -> bool {
+pub(super) fn stopped(cancel: &AtomicBool) -> bool {
     cancel.load(Ordering::SeqCst)
 }
 
@@ -47,7 +47,7 @@ async fn wait_for_cancel(cancel: &AtomicBool) {
     }
 }
 
-async fn cancellable<T>(
+pub(super) async fn cancellable<T>(
     cancel: &AtomicBool,
     operation: impl Future<Output = Result<T>>,
 ) -> Result<T> {
@@ -56,6 +56,17 @@ async fn cancellable<T>(
         _ = wait_for_cancel(cancel) => Err(Error::Other("Upload cancelled".into())),
         result = operation => result,
     }
+}
+
+pub(super) async fn publish_if_running(
+    cancel: &AtomicBool,
+    publication: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    if stopped(cancel) {
+        return Err(Error::Other("Upload cancelled before publication".into()));
+    }
+    // A dispatched publication can change the destination even if the reply is lost.
+    publication.await
 }
 
 async fn upload_io<T>(
@@ -424,19 +435,43 @@ async fn remote_matches(c: &Conn, path: &str, digest: [u8; 32], size: u64) -> Re
 
 impl Sftp {
     pub fn has_uploads(&self) -> bool {
-        !self.uploads.lock().is_empty()
+        !self.uploads.lock().running.is_empty()
     }
 
     pub fn stop_uploads(&self) {
-        let uploads = self.uploads.lock();
-        self.stopping_uploads.store(true, Ordering::SeqCst);
-        for cancel in uploads.values() {
+        self.stop_uploads_with(UploadAdmission::Stopping);
+    }
+
+    /// Permanently close upload admission once the native exit has been accepted.
+    pub fn begin_upload_exit(&self) {
+        self.stop_uploads_with(UploadAdmission::Exiting);
+    }
+
+    fn stop_uploads_with(&self, admission: UploadAdmission) {
+        let mut uploads = self.uploads.lock();
+        if uploads.admission != UploadAdmission::Exiting {
+            uploads.admission = admission;
+        }
+        for cancel in uploads.running.values() {
             cancel.store(true, Ordering::SeqCst);
         }
     }
 
     pub fn allow_uploads(&self) {
-        self.stopping_uploads.store(false, Ordering::SeqCst);
+        let mut uploads = self.uploads.lock();
+        if uploads.admission == UploadAdmission::Stopping {
+            uploads.admission = UploadAdmission::Open;
+        }
+    }
+
+    pub(super) fn register_upload(&self, id: &str) -> Result<Arc<AtomicBool>> {
+        let mut uploads = self.uploads.lock();
+        if uploads.admission != UploadAdmission::Open || !self.vault.lock().is_unlocked() {
+            return Err(Error::VaultLocked);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        uploads.running.insert(id.to_owned(), cancel.clone());
+        Ok(cancel)
     }
 
     pub async fn wait_uploads(&self, max: Duration) {
@@ -569,14 +604,7 @@ impl Sftp {
             .map_err(|_| {
                 Error::Other("Four transfers are already running; wait for one to finish".into())
             })?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        {
-            let mut uploads = self.uploads.lock();
-            if self.stopping_uploads.load(Ordering::SeqCst) || !self.vault.lock().is_unlocked() {
-                return Err(Error::VaultLocked);
-            }
-            uploads.insert(id.clone(), cancel.clone());
-        }
+        let cancel = self.register_upload(&id)?;
         let service = self.clone();
         self.emit(&t);
         tokio::spawn(async move {
@@ -616,12 +644,12 @@ impl Sftp {
                 }
             }
             service.emit(&t);
-            service.uploads.lock().remove(&t.id);
+            service.uploads.lock().running.remove(&t.id);
         });
         Ok(id)
     }
 
-    fn upload_stage(&self, t: &mut Transfer, phase: &str) {
+    pub(super) fn upload_stage(&self, t: &mut Transfer, phase: &str) {
         t.state = TransferState::Running;
         t.upload_phase = Some(phase.into());
         t.retry_attempt = None;
@@ -744,14 +772,12 @@ impl Sftp {
             }
         };
         destination.validate(&self.db)?;
-        if stopped(cancel) {
-            return Err(Error::Other("Upload cancelled before publication".into()));
-        }
-
-        self.upload_stage(t, "publishing");
         let version = stage_version.as_deref();
         let initial_stage = version.map(|version| PublicationStage { version, access: None });
-        let result = publish_upload(&current, &staging, &t.remote, &original, initial_stage).await;
+        let result = publish_if_running(cancel, async {
+            self.upload_stage(t, "publishing");
+            publish_upload(&current, &staging, &t.remote, &original, initial_stage).await
+        }).await;
         match result {
             Ok(()) => *recovery = None,
             Err(error) if transport_failed(&error) => {
@@ -1107,6 +1133,33 @@ mod tests {
         attrs.permissions = Some(0o100600);
         attrs.size = Some(11);
         assert!(staging_size(&attrs, &expected).is_err());
+    }
+
+    #[tokio::test]
+    async fn upload_publication_waits_for_result_after_cancellation() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (started, publishing) = tokio::sync::oneshot::channel();
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let mut task = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                publish_if_running(&cancel, async {
+                    started.send(()).unwrap();
+                    response.await.unwrap();
+                    Ok(())
+                }).await
+            }
+        });
+        publishing.await.unwrap();
+        cancel.store(true, Ordering::SeqCst);
+        assert!(tokio::time::timeout(Duration::from_millis(250), &mut task).await.is_err());
+        reply.send(()).unwrap();
+        assert!(task.await.unwrap().is_ok());
+
+        let next = publish_if_running(&cancel, async {
+            panic!("cancellation should stop the next publication");
+        }).await;
+        assert!(matches!(next, Err(Error::Other(message)) if message.contains("cancelled")));
     }
 
     #[tokio::test]

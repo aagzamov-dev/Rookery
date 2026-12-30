@@ -168,6 +168,17 @@ struct State {
     running: bool,
 }
 
+impl State {
+    fn reconcile_transaction(&mut self, server_open: bool) -> bool {
+        if server_open || !self.tx_open {
+            return false;
+        }
+        self.tx_open = false;
+        self.tx_rows = 0;
+        true
+    }
+}
+
 struct Session {
     id: String,
     /// Query history key (see [`conn_key`]).
@@ -833,6 +844,9 @@ impl SqlManager {
             if protected && !read_only && info.starts_protected_transaction(engine) && !tx_open {
                 if let Err(e) = conn.tx("BEGIN").await {
                     sink.error(e.message, None);
+                    if engine == DbEngine::Mysql {
+                        self.reconcile_mysql_error(sess, &mut guard, e.fatal).await;
+                    }
                     break;
                 }
                 tx_open = true;
@@ -926,7 +940,11 @@ impl SqlManager {
                     let pos = e.position.map(|p| lex::char_index(sql, stmt.start) as u32 + p.saturating_sub(1));
                     let message = if ctl.cancelled.load(Ordering::SeqCst) { format!("Cancelled. {}", e.message) } else { e.message };
                     sink.error(message, pos);
-                    if e.fatal {
+                    if engine == DbEngine::Mysql {
+                        if self.reconcile_mysql_error(sess, &mut guard, e.fatal).await {
+                            sink.notice("The server ended the transaction. Check which changes were applied before retrying.".into());
+                        }
+                    } else if e.fatal {
                         self.invalidate(sess, &mut guard, "Connection lost; the operation was not replayed. Verify its outcome before retrying");
                     } else if savepoint {
                         let cleanup = match conn.tx("ROLLBACK TO SAVEPOINT rookery_stmt").await {
@@ -937,7 +955,7 @@ impl SqlManager {
                             sink.notice(format!("Transaction cleanup failed: {}", error.message));
                             self.invalidate(sess, &mut guard, "Connection reset after transaction cleanup failed");
                         }
-                    } else if tx_open && engine == DbEngine::Postgres {
+                    } else if tx_open {
                         self.invalidate(sess, &mut guard, "Transaction-control or session statement failed; connection reset to avoid an aborted transaction. Verify pending changes before retrying");
                     }
                     break;
@@ -975,7 +993,15 @@ impl SqlManager {
                 TxAction::Commit => "COMMIT",
                 TxAction::Rollback => "ROLLBACK",
             };
-            conn.tx(sql).await.map_err(|e| Error::Other(e.message))?;
+            if let Err(e) = conn.tx(sql).await {
+                let ended = self.reconcile_mysql_error(&sess, &mut guard, e.fatal).await;
+                let message = if ended {
+                    format!("{} The server ended the transaction. Check which changes were applied before retrying.", e.message)
+                } else {
+                    e.message
+                };
+                return Err(Error::Other(message));
+            }
             {
                 let mut st = sess.st.lock();
                 st.tx_open = action == TxAction::Begin;
@@ -992,6 +1018,35 @@ impl SqlManager {
             self.emit(&sess, "connected", None);
             Ok(())
         }).await
+    }
+
+    /// Reconcile a failed MySQL command without guessing whether it ended the transaction.
+    async fn reconcile_mysql_error(&self, sess: &Session, guard: &mut Option<Conn>, fatal: bool) -> bool {
+        let Some(conn) = guard.as_mut() else { return false };
+        let Conn::My(mysql, _) = conn else { return false };
+        if fatal {
+            self.invalidate(sess, guard, "Connection lost; the operation was not replayed. Verify its outcome before retrying");
+            return false;
+        }
+        if !sess.st.lock().tx_open {
+            return false;
+        }
+        let open = match mysql.transaction_open_after_error().await {
+            Ok(open) => open,
+            Err(_) => {
+                self.invalidate(sess, guard, "Could not verify the MySQL transaction status. Connection reset; verify changes before retrying");
+                return false;
+            }
+        };
+        if !sess.st.lock().reconcile_transaction(open) {
+            return false;
+        }
+        if self.after_tx_end(sess, conn).await.is_err() {
+            self.invalidate(sess, guard, "Connection reset because read-only protection could not be restored");
+        } else {
+            self.emit(sess, "connected", None);
+        }
+        true
     }
 
     /// Writes ran out while a transaction was open: make the server read-only again now.
@@ -1399,6 +1454,31 @@ pub fn parse_url(url: &str) -> Result<ParsedUrl> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mysql_error_reconciles_pending_rows_with_server_transaction_state() {
+        let mut state = State {
+            protected: true,
+            read_only: true,
+            server_read_only: false,
+            writes_until: None,
+            writes_gen: 0,
+            tx_open: true,
+            tx_rows: 3,
+            database: None,
+            last_used: Instant::now(),
+            running: true,
+        };
+        // A statement-only error keeps the open transaction and its pending writes.
+        assert!(!state.reconcile_transaction(true));
+        assert!(state.tx_open);
+        assert_eq!(state.tx_rows, 3);
+        // A deadlock or implicit commit can end the transaction even though the statement failed.
+        assert!(state.reconcile_transaction(false));
+        assert!(!state.tx_open);
+        assert_eq!(state.tx_rows, 0);
+        assert!(!state.reconcile_transaction(false));
+    }
 
     #[test]
     fn parses_database_urls() {

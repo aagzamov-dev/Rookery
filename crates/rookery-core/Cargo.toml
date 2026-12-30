@@ -20,8 +20,8 @@ ts-rs.workspace = true
 parking_lot.workspace = true
 
 # storage
-rusqlite = { version = "0.34", features = ["bundled"] }
-rusqlite_migration = "2"
+rusqlite = { version = "0.41", features = ["bundled", "backup"] }
+rusqlite_migration = "2.7"
 
 # crypto / vault
 argon2 = { version = "0.5", features = ["std"] }
@@ -32,7 +32,8 @@ base64 = "0.22"
 keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
 
 # ssh
-russh = "0.52"
+ssh-rand = { package = "rand", version = "0.10" }
+russh = { version = "0.67.1", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "kex-mlkem-nistp", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 russh-sftp = "2"
 
 # SQL connections (v0.7). TLS through rustls + ring only: aws-lc-rs needs cmake / NASM on Windows.

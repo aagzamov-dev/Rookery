@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use russh::client::{self, Handle};
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey};
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, Disconnect};
 use tokio::sync::{broadcast, Notify};
 use tokio::task::JoinHandle;
@@ -42,7 +42,9 @@ pub struct ClientHandler {
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
 
-    async fn check_server_key(&mut self, key: &PublicKey) -> std::result::Result<bool, Self::Error> {
+    async fn check_server_key(&mut self, identity: &PublicKeyOrCertificate) -> std::result::Result<bool, Self::Error> {
+        // This store pins plain host keys. It has no certificate authority policy.
+        let PublicKeyOrCertificate::PublicKey { key, .. } = identity else { return Ok(false) };
         let fp = key.fingerprint(HashAlg::Sha256).to_string();
         let kt = key.algorithm().to_string();
         *self.observed.lock() = Some((kt, fp.clone()));
@@ -88,12 +90,11 @@ impl Connector {
     async fn open(&self, host: &Host, known: Option<crate::model::KnownHost>) -> Result<(SshHandle, u32)> {
         let observed = Arc::new(Mutex::new(None));
         let handler = ClientHandler { expected: known.as_ref().map(|k| k.fingerprint.clone()), observed: observed.clone() };
-        let config = Arc::new(client::Config {
-            keepalive_interval: Some(Duration::from_secs(host.keepalive_s.max(5) as u64)),
-            keepalive_max: 3,
-            inactivity_timeout: None,
-            ..Default::default()
-        });
+        let mut config = client::Config::default();
+        config.keepalive_interval = Some(Duration::from_secs(host.keepalive_s.max(5) as u64));
+        config.keepalive_max = 3;
+        config.inactivity_timeout = None;
+        let config = Arc::new(config);
 
         let started = Instant::now();
         let connected =

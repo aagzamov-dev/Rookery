@@ -21,9 +21,11 @@ impl server::Handler for Prompt {
     async fn channel_open_session(
         &mut self,
         _: Channel<server::Msg>,
+        reply: server::ChannelOpenHandle,
         _: &mut server::Session,
-    ) -> std::result::Result<bool, Self::Error> {
-        Ok(true)
+    ) -> std::result::Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
     }
 
     async fn shell_request(
@@ -32,7 +34,7 @@ impl server::Handler for Prompt {
         session: &mut server::Session,
     ) -> std::result::Result<(), Self::Error> {
         session.channel_success(id)?;
-        session.data(id, russh::CryptoVec::from_slice(b"prompt"))
+        session.data(id, "prompt")
     }
 }
 
@@ -47,14 +49,12 @@ async fn dropped_transport_reports_loss_and_reopens_on_a_new_connection() {
 async fn run() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let config = Arc::new(server::Config {
-        keys: vec![russh::keys::PrivateKey::random(
-            &mut rand::rngs::OsRng,
-            russh::keys::Algorithm::Ed25519,
-        )
-        .unwrap()],
-        ..Default::default()
-    });
+    let mut config = server::Config::default();
+    config.keys.push(russh::keys::PrivateKey::random(
+        &mut ssh_rand::rng(),
+        russh::keys::Algorithm::Ed25519,
+    ).unwrap());
+    let config = Arc::new(config);
     let (tx, mut sockets) = mpsc::unbounded_channel();
     let fixture = tokio::spawn(async move {
         loop {
@@ -103,6 +103,15 @@ async fn run() {
     else {
         panic!("first contact should require trust");
     };
+    assert!(core.connections.trust_pending_key(&host.id, "different").is_err());
+    core.db.trust_host_key(&host.id, "ssh-ed25519", "previous").unwrap();
+    let Err(Error::HostKeyChanged { expected, actual, .. }) = core.connections.acquire(&host.id).await
+    else {
+        panic!("a changed host key must block reconnect");
+    };
+    assert_eq!(expected, "previous");
+    assert_eq!(actual, fingerprint);
+    assert!(!core.connections.is_connected(&host.id));
     core.connections
         .trust_pending_key(&host.id, &fingerprint)
         .unwrap();

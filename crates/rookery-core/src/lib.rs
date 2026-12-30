@@ -84,7 +84,7 @@ impl Core {
         std::fs::create_dir_all(&data_dir)?;
         std::fs::create_dir_all(data_dir.join("cache"))?;
 
-        migrate_legacy_db(&data_dir);
+        migrate_legacy_db(&data_dir)?;
         let db = Arc::new(db::Db::open(data_dir.join(DB_FILE))?);
         let vault = Arc::new(Mutex::new(vault::Vault::load_or_new(data_dir.join("vault.bin"))?));
         let (events, _) = broadcast::channel(1024);
@@ -161,7 +161,7 @@ impl Core {
         if updates.iter().all(|(_, value)| value.is_none()) {
             return self.db.save_identity(identity);
         }
-        self.update_credentials(|vault| {
+        update_credentials(&self.db, &self.vault, |vault| {
             let saved = self.db.save_identity(identity)?;
             for (kind, value) in updates {
                 apply_secret(vault, &saved.secret_id(kind), value)?;
@@ -171,7 +171,7 @@ impl Core {
     }
 
     pub fn delete_identity(&self, id: &str) -> Result<()> {
-        self.update_credentials(|vault| {
+        update_credentials(&self.db, &self.vault, |vault| {
             self.db.delete_identity(id)?;
             vault.delete_prefix(&format!("identity:{id}:"))
         })
@@ -185,7 +185,7 @@ impl Core {
             saved.has_password = vault.has(&saved.secret_id());
             return Ok(saved);
         }
-        self.update_credentials(|vault| {
+        update_credentials(&self.db, &self.vault, |vault| {
             let mut saved = self.db.save_db_connection(connection)?;
             apply_secret(vault, &saved.secret_id(), password)?;
             saved.has_password = vault.has(&saved.secret_id());
@@ -194,17 +194,10 @@ impl Core {
     }
 
     pub fn delete_db_connection(&self, id: &str) -> Result<()> {
-        self.update_credentials(|vault| {
+        update_credentials(&self.db, &self.vault, |vault| {
             self.db.delete_db_connection(id)?;
             vault.delete(&model::db_secret_id(id))
         })
-    }
-
-    /// Take locks in the same order as backups. Compensate a failed SQLite
-    /// commit after writing the vault file. This does not cover process crashes.
-    fn update_credentials<T>(&self, update: impl FnOnce(&mut vault::Vault) -> Result<T>) -> Result<T> {
-        let mut vault = self.vault.lock();
-        vault.restore_on_error(|vault| self.db.atomic(|| vault.atomic(update)))
     }
 
     /// Lock the vault, stop every subscription and (optionally) close sessions.
@@ -236,6 +229,17 @@ impl Core {
     }
 }
 
+/// Take locks in the same order as backups. Compensate a failed SQLite
+/// commit after writing the vault file. This does not cover process crashes.
+fn update_credentials<T>(
+    db: &db::Db,
+    vault: &Mutex<vault::Vault>,
+    update: impl FnOnce(&mut vault::Vault) -> Result<T>,
+) -> Result<T> {
+    let mut vault = vault.lock();
+    vault.restore_on_error(|vault| db.atomic(|| vault.atomic(update)))
+}
+
 fn apply_secret(vault: &mut vault::Vault, id: &str, value: Option<&str>) -> Result<()> {
     match value {
         None => Ok(()),
@@ -249,6 +253,7 @@ const DB_FILE: &str = "rookery.db";
 /// The app was called "Rook" before it became Rookery.
 const LEGACY_DIR: &str = "Rook";
 const LEGACY_DB_FILE: &str = "rook.db";
+const LEGACY_DB_MIGRATED: &str = ".rook.db-migrated";
 
 /// Move the old data folder to the new name once. If that fails (another copy still has
 /// files open), keep using the old folder rather than starting empty.
@@ -261,6 +266,7 @@ pub fn migrate_legacy_dir(old: &Path, new: &Path) -> PathBuf {
             tracing::info!("moved data folder {} -> {}", old.display(), new.display());
             new.to_path_buf()
         }
+        Err(_) if new.exists() => new.to_path_buf(), // another startup moved it meanwhile
         Err(e) => {
             tracing::warn!("could not move {} ({e}); using it as is", old.display());
             old.to_path_buf()
@@ -268,19 +274,102 @@ pub fn migrate_legacy_dir(old: &Path, new: &Path) -> PathBuf {
     }
 }
 
-/// Rename `rook.db` (with its WAL / SHM files) to `rookery.db`, before it is opened.
-fn migrate_legacy_db(dir: &Path) {
-    if dir.join(DB_FILE).exists() || !dir.join(LEGACY_DB_FILE).exists() {
-        return;
-    }
-    for suffix in ["", "-wal", "-shm"] {
-        let old = dir.join(format!("{LEGACY_DB_FILE}{suffix}"));
-        if old.exists() {
-            if let Err(e) = std::fs::rename(&old, dir.join(format!("{DB_FILE}{suffix}"))) {
-                tracing::warn!("could not rename {}: {e}", old.display());
-            }
+/// Snapshot the old database, including committed WAL frames, before opening
+/// the current name. Leaving the source files in place makes recovery possible.
+fn migrate_legacy_db(dir: &Path) -> Result<()> {
+    let legacy = dir.join(LEGACY_DB_FILE);
+    let current = dir.join(DB_FILE);
+    let marker = dir.join(LEGACY_DB_MIGRATED);
+    let migrated = marker.try_exists()?;
+    let has_legacy = legacy.try_exists()?;
+    let has_current = current.try_exists()?;
+
+    for (name, has_db) in [(LEGACY_DB_FILE, has_legacy), (DB_FILE, has_current)] {
+        if !has_db
+            && (dir.join(format!("{name}-wal")).try_exists()? || dir.join(format!("{name}-journal")).try_exists()?)
+            && !dir.join(name).try_exists()?
+        {
+            return Err(Error::Other(format!(
+                "The SQLite log for {name} is present but its database file is missing in {}. Keep these files together and recover the matching database before reopening Rookery.",
+                dir.display(),
+            )));
         }
     }
+    if !has_current && migrated {
+        return Err(Error::Other(format!(
+            "The migrated database {DB_FILE} is missing in {}. Restore the current database from backup before reopening Rookery.",
+            dir.display(),
+        )));
+    }
+    if !has_legacy || migrated {
+        return Ok(());
+    }
+
+    if !has_current {
+        copy_legacy_database(dir, &legacy, &current).map_err(|e| Error::Other(format!(
+            "Could not migrate {} ({e}). Keep the legacy database and its logs together, close any older copy of Rookery, and retry.",
+            legacy.display(),
+        )))?;
+    }
+    // Remember which path is authoritative even if the current database later
+    // goes missing. The retained legacy database is only a recovery copy.
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    match std::fs::File::create_new(&marker) {
+        Ok(file) => {
+            file.sync_all()?;
+            #[cfg(unix)]
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+fn copy_legacy_database(dir: &Path, legacy: &Path, current: &Path) -> Result<()> {
+    let stage = dir.join(format!(".{DB_FILE}-migration-{}", new_id()));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&stage)?;
+    let result = (|| {
+        use rusqlite::backup::{Backup, StepResult};
+        use rusqlite::{Connection, OpenFlags};
+
+        let staged = stage.join(DB_FILE);
+        let source = Connection::open_with_flags(legacy, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&staged)?;
+        }
+        let mut destination = Connection::open(&staged)?;
+        if !matches!(Backup::new(&source, &mut destination)?.step(-1)?, StepResult::Done) {
+            return Err(Error::Other("The legacy database is busy.".into()));
+        }
+        destination.pragma_update(None, "journal_mode", "DELETE")?;
+        drop(destination);
+        std::fs::OpenOptions::new().write(true).open(&staged)?.sync_all()?;
+
+        // Publish a complete file without replacing a concurrent startup's copy.
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        let published = computer::rename_exclusive(&staged, current);
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        let published = std::fs::hard_link(&staged, current).map_err(Error::from);
+        match published {
+            Ok(()) => Ok(()),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists && current.is_file() => Ok(()),
+            Err(e) => Err(e),
+        }
+    })();
+    if let Err(e) = std::fs::remove_dir_all(&stage) {
+        tracing::warn!("could not remove migration staging directory {}: {e}", stage.display());
+    }
+    result
 }
 
 pub fn new_id() -> String {
@@ -416,20 +505,65 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (old, new) = (tmp.path().join(LEGACY_DIR), tmp.path().join(DATA_DIR));
         std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(old.join(LEGACY_DB_FILE), b"db").unwrap();
-        std::fs::write(old.join("rook.db-wal"), b"wal").unwrap();
+        db::Db::open(old.join(LEGACY_DB_FILE)).unwrap().set_setting("migration.test", &"old data").unwrap();
         std::fs::write(old.join("vault.bin"), b"v").unwrap();
 
         let dir = migrate_legacy_dir(&old, &new);
         assert_eq!(dir, new);
         assert!(!old.exists());
-        migrate_legacy_db(&dir);
-        assert_eq!(std::fs::read(dir.join(DB_FILE)).unwrap(), b"db");
-        assert_eq!(std::fs::read(dir.join("rookery.db-wal")).unwrap(), b"wal");
+        migrate_legacy_db(&dir).unwrap();
+        let db = db::Db::open(dir.join(DB_FILE)).unwrap();
+        assert_eq!(db.get_setting::<String>("migration.test").unwrap().as_deref(), Some("old data"));
         assert!(dir.join("vault.bin").exists());
 
         // second start: nothing to do, new folder wins
         std::fs::create_dir_all(&old).unwrap();
         assert_eq!(migrate_legacy_dir(&old, &new), new);
+    }
+
+    #[test]
+    fn legacy_db_migration_recovers_committed_wal_after_interrupted_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy = tmp.path().join(LEGACY_DB_FILE);
+        db::Db::open(&legacy).unwrap().set_setting("migration.test", &"checkpointed").unwrap();
+        let writer = rusqlite::Connection::open(&legacy).unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        writer.execute(
+            "UPDATE settings SET value_json = ?1 WHERE key = 'migration.test'",
+            [r#""committed in WAL""#],
+        ).unwrap();
+        let wal = tmp.path().join("rook.db-wal");
+        assert!(std::fs::metadata(&wal).unwrap().len() > 32);
+        let partial = tmp.path().join(".rookery.db-migration-interrupted");
+        std::fs::create_dir(&partial).unwrap();
+        std::fs::write(partial.join(DB_FILE), b"incomplete copy").unwrap();
+
+        let core = Core::init(tmp.path()).unwrap();
+        assert_eq!(core.db.get_setting::<String>("migration.test").unwrap().as_deref(), Some("committed in WAL"));
+        assert!(legacy.exists() && wal.exists());
+        assert_eq!(std::fs::read(partial.join(DB_FILE)).unwrap(), b"incomplete copy");
+
+        core.db.set_setting("migration.test", &"current copy").unwrap();
+        drop(core);
+        let core = Core::init(tmp.path()).unwrap();
+        assert_eq!(core.db.get_setting::<String>("migration.test").unwrap().as_deref(), Some("current copy"));
+        drop(core);
+        std::fs::rename(tmp.path().join(DB_FILE), tmp.path().join("saved-current.db")).unwrap();
+        assert!(Core::init(tmp.path()).is_err());
+        assert!(!tmp.path().join(DB_FILE).exists());
+    }
+
+    #[test]
+    fn legacy_db_migration_rejects_split_files_before_opening_current_db() {
+        let tmp = tempfile::tempdir().unwrap();
+        let current = tmp.path().join(DB_FILE);
+        db::Db::open(&current).unwrap();
+        let old_wal = tmp.path().join("rook.db-wal");
+        std::fs::write(&old_wal, b"orphaned write-ahead log").unwrap();
+        let current_bytes = std::fs::read(&current).unwrap();
+
+        assert!(Core::init(tmp.path()).is_err());
+        assert_eq!(std::fs::read(&current).unwrap(), current_bytes);
+        assert_eq!(std::fs::read(&old_wal).unwrap(), b"orphaned write-ahead log");
     }
 }

@@ -218,7 +218,7 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
     return false;
   };
 
-  const save = async (key: string, asked: SaveMode = "normal", reviewed = false): Promise<boolean> => {
+  const save = async (key: string, asked: SaveMode = "normal", reviewed = false, expected?: EditorDoc["base"]): Promise<boolean> => {
     const d = getDoc(key);
     const revision = revisionOf(key);
     if (!d || !revision || d.readOnly || savingKeys.current.has(key)) return false;
@@ -241,7 +241,7 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
     setSaving(key);
     let out;
     try {
-      out = await saveRaw(key, text, mode, reviewed);
+      out = await saveRaw(key, text, mode, reviewed, expected);
     } catch (e) {
       setNote({ kind: "error", text: `Not saved: ${asCoreError(e).message}` });
       return false;
@@ -261,7 +261,7 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
           body: `${d.realPath} no longer exists. Nothing was written.\n\nCreate it again with your text?`,
           choices: [{ id: "create", label: "Create it again", variant: "primary" }],
         });
-        return c === "create" && canApplyRevision(key, revision) ? save(key, "overwrite", true) : false;
+        return c === "create" && canApplyRevision(key, revision) ? save(key, "overwrite", true, out.theirs_version) : false;
       }
       setMerge({ key, revision, mine: text, theirs: out.theirs, theirsVersion: out.theirs_version });
       return false;
@@ -272,7 +272,7 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
       confirmLabel: "Save with sudo",
       danger: isProd,
     });
-    return ok && canApplyRevision(key, revision) ? save(key, "sudo", true) : false;
+    return ok && canApplyRevision(key, revision) ? save(key, "sudo", true, expected) : false;
   };
 
   const format = async (key: string) => {
@@ -617,7 +617,7 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
             if (!ok || !canApplyMerge(merge)) return;
             const key = merge.key;
             setMerge(null);
-            void save(key, "overwrite", true);
+            void save(key, "overwrite", true, merge.theirsVersion);
           }}
         />
       )}

@@ -88,9 +88,10 @@ impl russh::server::Handler for Client {
         Ok(Auth::Accept)
     }
 
-    async fn channel_open_session(&mut self, channel: Channel<Msg>, _: &mut Session) -> Result<bool, Self::Error> {
+    async fn channel_open_session(&mut self, channel: Channel<Msg>, reply: russh::server::ChannelOpenHandle, _: &mut Session) -> Result<(), Self::Error> {
         self.channels.insert(channel.id(), channel);
-        Ok(true)
+        reply.accept().await;
+        Ok(())
     }
 
     async fn subsystem_request(&mut self, id: ChannelId, name: &str, session: &mut Session) -> Result<(), Self::Error> {
@@ -231,7 +232,7 @@ impl russh::server::Handler for Client {
         }
         if !lose_reply {
             if !output.is_empty() {
-                session.data(id, russh::CryptoVec::from_slice(output.as_bytes()))?;
+                session.data(id, output.as_bytes().to_vec())?;
             }
             session.exit_status_request(id, exit)?;
         }
@@ -383,8 +384,10 @@ async fn connect(core: &Core, remote: Shared) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let key =
-        russh::keys::PrivateKey::random(&mut rand::rngs::OsRng, russh::keys::ssh_key::Algorithm::Ed25519).unwrap();
-    let config = Arc::new(russh::server::Config { keys: vec![key], ..Default::default() });
+        russh::keys::PrivateKey::random(&mut ssh_rand::rng(), russh::keys::ssh_key::Algorithm::Ed25519).unwrap();
+    let mut config = russh::server::Config::default();
+    config.keys.push(key);
+    let config = Arc::new(config);
     tokio::spawn(async move { Server(remote).run_on_socket(config, &listener).await.unwrap() });
     core.vault.lock().create("fixture password").unwrap();
     let identity = core
@@ -983,8 +986,10 @@ async fn shared_upload_lease_retries_refusal_but_stops_on_a_changed_host_key() {
         retries.push(attempt);
         let listener = socket.take().unwrap().listen(4).unwrap();
         let key =
-            russh::keys::PrivateKey::random(&mut rand::rngs::OsRng, russh::keys::ssh_key::Algorithm::Ed25519).unwrap();
-        let config = Arc::new(russh::server::Config { keys: vec![key], ..Default::default() });
+            russh::keys::PrivateKey::random(&mut ssh_rand::rng(), russh::keys::ssh_key::Algorithm::Ed25519).unwrap();
+        let mut config = russh::server::Config::default();
+        config.keys.push(key);
+        let config = Arc::new(config);
         let mut server = Server(remote.clone());
         tokio::spawn(async move { server.run_on_socket(config, &listener).await.unwrap() });
     }).await;

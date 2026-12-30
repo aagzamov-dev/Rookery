@@ -1,6 +1,14 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { makeMarker, validateMarker, manifestsFor, prepare, publish } = require('./release.cjs');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { makeMarker, validateMarker, manifestsFor, prepare, upload, publish: runPublisher } = require('./release.cjs');
+// The real verifier runs against signed fixtures in verify.test.cjs.
+const publish = (options) => runPublisher({ verify: async (bytes, signature) => {
+  assert.match(bytes.toString(), /^binary:/);
+  assert.equal(signature, 'signed');
+}, ...options });
 const repo = { owner: 'owner', repo: 'repo' };
 function marker(platform, version = '1.3.0', sha = 'commit') {
   const names = platform === 'windows' ? ['Rookery_1_x64-setup.exe'] : platform === 'macos' ? ['Rookery_universal.dmg', 'Rookery.app.tar.gz'] : ['Rookery.AppImage', 'Rookery.deb'];
@@ -10,15 +18,24 @@ function mockApi(releases) {
   let id = 100;
   const files = new Map(), calls = [];
   for (const r of releases) for (const a of r.assets || []) {
-    a.id = ++id; files.set(a.id, a.data); delete a.data;
+    a.id = ++id; a.state ??= 'uploaded'; files.set(a.id, a.data); delete a.data;
   }
   const rest = { repos: {
     listReleases: 'releases', listReleaseAssets: 'assets',
+    async getRelease({ release_id }) { return { data: releases.find((r) => r.id === release_id) }; },
     async getReleaseAsset({ asset_id }) { const data = files.get(asset_id); return { data: Buffer.isBuffer(data) ? data : Buffer.from(JSON.stringify(data)) }; },
-    async deleteReleaseAsset({ asset_id }) { for (const r of releases) r.assets = r.assets.filter((a) => a.id !== asset_id); files.delete(asset_id); },
+    async deleteReleaseAsset({ asset_id }) {
+      for (const r of releases) {
+        const asset = r.assets.find((a) => a.id === asset_id);
+        if (!asset) continue;
+        r.assets = r.assets.filter((a) => a.id !== asset_id);
+        calls.push(['delete', r.tag_name, asset.name, r.id]);
+      }
+      files.delete(asset_id);
+    },
     async uploadReleaseAsset({ release_id, name, data }) {
       id = Math.max(id, ...files.keys());
-      const r = releases.find((r) => r.id === release_id), a = { id: ++id, name };
+      const r = releases.find((r) => r.id === release_id), a = { id: ++id, name, state: 'uploaded' };
       files.set(a.id, name.endsWith('.json') ? JSON.parse(data.toString()) : Buffer.from(data)); r.assets.push(a); calls.push(['upload', r.tag_name, name, r.id]); return { data: a };
     },
     async updateRelease({ release_id, ...input }) { const r = releases.find((r) => r.id === release_id); if (input.draft === false && releases.some((other) => other.id !== r.id && other.tag_name === r.tag_name && !other.draft)) throw Object.assign(new Error('already_exists tag_name'), { status: 422 }); Object.assign(r, input); calls.push(['update', r.tag_name, input, r.id]); },
@@ -91,16 +108,55 @@ test('publisher seeds previous manifests before publishing first ready platform'
   const publishAt = github.calls.findIndex((c) => c[0] === 'update');
   assert(github.calls.findIndex((c) => c[2] === 'latest.json') < publishAt);
 });
+test('publisher replaces a starter manifest after an interrupted upload', async () => {
+  const current = release(1, '1.3.0', ['windows']);
+  const github = mockApi([current]);
+  const name = 'latest-windows-x86_64.json';
+  const uploadAsset = github.rest.repos.uploadReleaseAsset;
+  github.rest.repos.uploadReleaseAsset = async (input) => {
+    const response = await uploadAsset(input);
+    if (input.name === name) {
+      response.data.state = 'starter';
+      github.files.set(response.data.id, Buffer.alloc(0));
+      throw new Error('interrupted manifest upload');
+    }
+    return response;
+  };
+  await assert.rejects(publish({ github, context }), /interrupted manifest upload/);
+  assert.equal(current.draft, true);
+  github.rest.repos.uploadReleaseAsset = uploadAsset;
+  await publish({ github, context });
+  assert.equal(current.draft, false);
+  const manifests = current.assets.filter((asset) => asset.name === name);
+  assert.equal(manifests.length, 1);
+  assert.equal(manifests[0].state, 'uploaded');
+  assert.equal(github.files.get(manifests[0].id).version, '1.3.0');
+});
+test('publisher skips incomplete fallbacks and uses the newest complete older manifests', async () => {
+  const current = release(3, '1.4.0', ['windows']);
+  const incomplete = release(2, '1.3.0', [], false);
+  const names = ['latest.json', 'latest-linux-x86_64.json'];
+  incomplete.assets.push(...names.map((name) => ({ name, state: 'starter', data: Buffer.alloc(0) })));
+  const previous = release(1, '1.2.0', [], false);
+  const linux = { version: '1.2.0', platforms: { 'linux-x86_64-appimage': { url: 'old-linux', signature: 'old' } } };
+  previous.assets.push({ name: names[0], data: legacy }, { name: names[1], data: linux });
+  const github = mockApi([current, incomplete, previous]);
+  await publish({ github, context });
+  assert.equal(current.draft, false);
+  assert.deepEqual(github.files.get(current.assets.find((asset) => asset.name === names[0]).id), legacy);
+  assert.deepEqual(github.files.get(current.assets.find((asset) => asset.name === names[1]).id), linux);
+  assert(github.calls.every((call) => call[3] === current.id));
+});
 test('prepare handles creation conflict and prefers the existing completed canonical release', async () => {
   let lists = 0;
   const outputs = {};
   const version = require('../../crates/rookery-tauri/tauri.conf.json').version;
-  const r = { id: 1, target_commitish: 'sha', tag_name: `v${version}`, draft: false, assets: [{ name: 'ready-windows.json' }] };
-  const github = { rest: { repos: {
-    listReleases: 'releases', listReleaseAssets: 'assets',
-    async createRelease() { throw Object.assign(new Error(), { status: 422 }); },
-  } }, async paginate(method) { return method === 'releases' ? (++lists === 1 ? [] : [r]) : r.assets; } };
-  await prepare({ github, context: { repo, ref: `refs/tags/v${version}`, sha: 'sha' }, core: { setOutput: (key, val) => outputs[key] = val }, platform: 'windows' });
+  const r = release(1, version, ['windows'], false);
+  const github = mockApi([r]);
+  const paginate = github.paginate;
+  github.paginate = async (method, input) => method === 'releases' && ++lists === 1 ? [] : paginate(method, input);
+  github.rest.repos.createRelease = async () => { throw Object.assign(new Error(), { status: 422 }); };
+  await prepare({ github, context: { repo, ref: `refs/tags/v${version}`, sha: r.target_commitish }, core: { setOutput: (key, val) => outputs[key] = val }, platform: 'windows' });
   assert.equal(outputs.ready, 'true');
   assert.equal(outputs['release-id'], 1);
 });
@@ -122,7 +178,7 @@ function addPlatform(github, target, platform) {
   let next = Math.max(...github.files.keys()) + 1;
   for (const asset of completed.assets) {
     const data = asset.data;
-    const copy = { id: next++, name: asset.name };
+    const copy = { id: next++, name: asset.name, state: 'uploaded' };
     github.files.set(copy.id, data);
     target.assets.push(copy);
   }
@@ -224,5 +280,131 @@ test('an interrupted starter upload can be retried before its platform is comple
   await publish({ github, context });
   assert(canonical.assets.some((a) => a.name === 'ready-windows.json'));
   assert.equal(canonical.assets.filter((a) => a.name === exe).length, 1);
-  assert.equal(canonical.assets.find((a) => a.name === exe).state, undefined);
+  assert.equal(canonical.assets.find((a) => a.name === exe).state, 'uploaded');
+});
+
+test('a starter readiness marker is ignored and a platform upload can finish on retry', async (t) => {
+  const version = require('../../crates/rookery-tauri/tauri.conf.json').version;
+  const current = release(1, version, []);
+  const github = mockApi([current]), outputs = {};
+  const buildContext = { repo, ref: `refs/tags/v${version}`, sha: current.target_commitish };
+  const args = { github, context: buildContext, platform: 'windows' };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rookery-release-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true }));
+  const exe = path.join(dir, 'Rookery_1_x64-setup.exe');
+  fs.writeFileSync(exe, 'installer');
+  fs.writeFileSync(`${exe}.sig`, 'signed');
+  const uploadArgs = { ...args, releaseId: current.id, artifactPaths: JSON.stringify([exe]) };
+  const uploadAsset = github.rest.repos.uploadReleaseAsset;
+  github.rest.repos.uploadReleaseAsset = async (input) => {
+    if (input.name === 'ready-windows.json') {
+      const { data: markerAsset } = await uploadAsset(input);
+      markerAsset.state = 'starter';
+      github.files.set(markerAsset.id, Buffer.alloc(0));
+      throw new Error('interrupted marker upload');
+    }
+    return uploadAsset(input);
+  };
+  await assert.rejects(upload(uploadArgs), /interrupted marker upload/);
+  github.rest.repos.uploadReleaseAsset = uploadAsset;
+
+  const start = { ...args, core: { setOutput: (key, value) => outputs[key] = value } };
+  await prepare(start);
+  assert.equal(outputs.ready, 'false');
+  await publish({ github, context });
+  assert.equal(current.draft, true);
+  await upload(uploadArgs);
+  assert.equal(current.assets.filter((asset) => asset.name === 'ready-windows.json').length, 1);
+  assert.equal(current.assets.find((asset) => asset.name === 'ready-windows.json').state, 'uploaded');
+  await prepare(start);
+  assert.equal(outputs.ready, 'true');
+  const uploads = github.calls.length;
+  await upload(uploadArgs);
+  assert.equal(github.calls.length, uploads);
+});
+
+test('a starter marker on the canonical release can be recovered from a completed duplicate', async () => {
+  const canonical = release(1, '1.3.0', []), windows = release(2, '1.3.0', ['windows']);
+  canonical.assets.push({ name: 'ready-windows.json', state: 'starter', data: Buffer.alloc(0) });
+  const github = mockApi([canonical, windows]);
+  await publish({ github, context });
+  assert.equal(canonical.draft, false);
+  assert.equal(canonical.assets.filter((asset) => asset.name === 'ready-windows.json').length, 1);
+  assert.equal(canonical.assets.find((asset) => asset.name === 'ready-windows.json').state, 'uploaded');
+});
+
+test('consolidation preserves a matching marker another writer completed during the copy', async () => {
+  const canonical = release(1, '1.3.0', []), windows = release(2, '1.3.0', ['windows']);
+  const github = mockApi([canonical, windows]);
+  const name = 'ready-windows.json';
+  const sourceMarker = github.files.get(windows.assets.find((asset) => asset.name === name).id);
+  const completed = { ...sourceMarker, pub_date: '2025-12-28T00:00:00.000Z' };
+  const uploadAsset = github.rest.repos.uploadReleaseAsset;
+  let completedId;
+  github.rest.repos.uploadReleaseAsset = async (input) => {
+    const response = await uploadAsset(input);
+    if (input.release_id === canonical.id && input.name.endsWith('.exe.sig')) {
+      const { data } = await uploadAsset({ release_id: canonical.id, name, data: Buffer.from(JSON.stringify(completed)) });
+      completedId = data.id;
+    }
+    return response;
+  };
+  await publish({ github, context });
+  assert(completedId);
+  assert.equal(canonical.assets.find((asset) => asset.name === name).id, completedId);
+  assert.equal(canonical.draft, false);
+});
+
+test('malformed completed markers fail without writing release assets', async () => {
+  const version = require('../../crates/rookery-tauri/tauri.conf.json').version;
+  const current = release(1, version, ['windows']);
+  current.assets.find((asset) => asset.name === 'ready-windows.json').data = Buffer.from('{');
+  const github = mockApi([current]);
+  const buildContext = { repo, ref: `refs/tags/v${version}`, sha: current.target_commitish };
+  const args = { github, context: buildContext, platform: 'windows' };
+  await assert.rejects(prepare({ ...args, core: { setOutput: () => assert.fail('prepare reported an output for a malformed marker') } }), /Invalid release marker/);
+  await assert.rejects(upload({ ...args, releaseId: current.id, artifactPaths: '[]' }), /Invalid release marker/);
+  await assert.rejects(publish({ github, context }), /Invalid release marker/);
+  assert.equal(current.draft, true);
+  assert.equal(github.calls.length, 0);
+});
+
+test('valid JSON with inconsistent build metadata fails closed in prepare', async () => {
+  const version = require('../../crates/rookery-tauri/tauri.conf.json').version;
+  const current = release(1, version, ['windows']);
+  current.assets.find((asset) => asset.name === 'ready-windows.json').data.sha = 'other';
+  const github = mockApi([current]);
+  const buildContext = { repo, ref: `refs/tags/v${version}`, sha: current.target_commitish };
+  await assert.rejects(prepare({ github, context: buildContext, platform: 'windows',
+    core: { setOutput: () => assert.fail('prepare reported an output for a mismatched marker') } }), /does not match tagged release/);
+  assert.equal(github.calls.length, 0);
+});
+
+test('a completed marker referencing a starter signature cannot publish', async () => {
+  const current = release(1, '1.3.0', ['windows']);
+  current.assets.find((asset) => asset.name.endsWith('.sig')).state = 'starter';
+  const github = mockApi([current]);
+  await assert.rejects(publish({ github, context }), /Incomplete signed build/);
+  assert.equal(current.draft, true);
+  assert.equal(github.calls.length, 0);
+});
+
+test('publisher checks actual update bytes before mutating a release', async () => {
+  const current = release(1, '1.5.0', ['windows']);
+  const github = mockApi([current]);
+  await assert.rejects(publish({ github, context, verify: async (bytes, signature, version) => {
+    assert.equal(bytes.toString(), 'binary:Rookery_1_x64-setup.exe');
+    assert.equal(signature, 'signed');
+    assert.equal(version, '1.5.0');
+    throw new Error('Bad installer signature');
+  } }), /Bad installer signature/);
+  assert.deepEqual(github.calls, []);
+  assert.equal(current.draft, true);
+});
+
+test('a valid signed installer cannot be swapped into a different target', () => {
+  const r = release(1, '1.3.0', ['ubuntu']);
+  const m = marker('ubuntu', '1.3.0', r.target_commitish);
+  m.platforms['linux-x86_64-deb'] = m.platforms['linux-x86_64-appimage'];
+  assert.throws(() => validateMarker(m, 'ubuntu', r, repo, new Set(r.assets.map(a => a.name))), /target/);
 });

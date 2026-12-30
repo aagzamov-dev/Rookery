@@ -57,6 +57,20 @@ impl Drop for EditWatch {
 
 type EditKey = (String, String);
 
+#[derive(Default, PartialEq, Eq)]
+enum UploadAdmission {
+    #[default]
+    Open,
+    Stopping,
+    Exiting,
+}
+
+#[derive(Default)]
+struct Uploads {
+    admission: UploadAdmission,
+    running: HashMap<String, Arc<AtomicBool>>,
+}
+
 pub struct Sftp {
     conns: Arc<ConnectionManager>,
     db: Arc<crate::db::Db>,
@@ -65,8 +79,7 @@ pub struct Sftp {
     cache_dir: PathBuf,
     sessions: tokio::sync::Mutex<HashMap<String, Arc<Conn>>>,
     transfers: Mutex<HashMap<String, JoinHandle<()>>>,
-    uploads: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    stopping_uploads: AtomicBool,
+    uploads: Mutex<Uploads>,
     edits: Mutex<HashMap<EditKey, Arc<OnceCell<EditWatch>>>>,
     transfer_slots: Arc<Semaphore>,
     status: Mutex<HashMap<String, Transfer>>,
@@ -125,7 +138,6 @@ impl Sftp {
             sessions: Default::default(),
             transfers: Default::default(),
             uploads: Default::default(),
-            stopping_uploads: AtomicBool::new(false),
             edits: Default::default(),
             transfer_slots: Arc::new(Semaphore::new(4)),
             status: Default::default(),
@@ -464,100 +476,142 @@ impl Sftp {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .ok_or_else(|| Error::Other("not a folder".into()))?;
-        // Walk first: folder list + files with sizes (so progress has a total).
-        let mut dirs: Vec<String> = vec![String::new()];
-        let mut files: Vec<(PathBuf, String, u64)> = Vec::new();
-        let mut stack = vec![(local.clone(), String::new())];
-        while let Some((dir, rel)) = stack.pop() {
-            let mut rd = tokio::fs::read_dir(&dir).await?;
-            while let Some(e) = rd.next_entry().await? {
-                let ft = e.file_type().await?;
-                let child_rel = if rel.is_empty() { e.file_name().to_string_lossy().into_owned() } else { format!("{rel}/{}", e.file_name().to_string_lossy()) };
-                if ft.is_dir() {
-                    dirs.push(child_rel.clone());
-                    stack.push((e.path(), child_rel));
-                } else if ft.is_file() {
-                    files.push((e.path(), child_rel, e.metadata().await?.len()));
-                }
-            }
-        }
-        let root = format!("{}/{}", remote_dir.trim_end_matches('/'), name);
         let id = new_id();
         let mut t = Transfer {
             id: id.clone(),
             host_id: host_id.to_string(),
-            name: format!("{name}/ ({} files)", files.len()),
+            name: format!("{name}/"),
             upload: true,
-            remote: root.clone(),
+            remote: format!("{}/{}", remote_dir.trim_end_matches('/'), name),
             bytes: 0,
-            total: files.iter().map(|f| f.2).sum(),
+            total: 0,
             state: TransferState::Running,
-            upload_phase: None,
+            upload_phase: Some("preparing".into()),
             retry_attempt: None,
             error: None,
         };
-        let me = self.clone();
-        let host = host_id.to_string();
         let permit = self.transfer_slots.clone().try_acquire_owned()
             .map_err(|_| Error::Other("Four transfers are already running; wait for one to finish".into()))?;
+        let cancel = self.register_upload(&id)?;
+        let me = self.clone();
         self.emit(&t);
-        let (start, ready) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
+        tokio::spawn(async move {
             let _permit = permit;
-            if ready.await.is_err() { return; }
             let mut recovery = None;
-            let res: Result<()> = async {
-                let c = me.conn(&host).await?;
-                for d in &dirs {
-                    let p = if d.is_empty() { root.clone() } else { format!("{root}/{d}") };
-                    if c.s.metadata(&p).await.is_err() {
-                        c.s.create_dir(&p).await.map_err(sftp_err)?;
-                    }
-                }
-                let mut buf = vec![0u8; CHUNK];
-                let mut last = Instant::now();
-                for (path, rel, _) in &files {
-                    let mut src = tokio::fs::File::open(path).await?;
-                    let remote = format!("{root}/{rel}");
-                    let (staging, original) = prepare_upload(&c, &remote).await?;
-                    recovery = Some(staging.clone());
-                    let mut dst = create_staging(&c, &staging).await?;
-                    loop {
-                        let n = src.read(&mut buf).await?;
-                        if n == 0 {
-                            break;
-                        }
-                        dst.write_all(&buf[..n]).await?;
-                        t.bytes += n as u64;
-                        if last.elapsed() >= PROGRESS_EVERY {
-                            me.emit(&t);
-                            last = Instant::now();
-                        }
-                    }
-                    dst.shutdown().await?;
-                    finish_upload(&c, &staging, &remote, &original).await?;
-                    recovery = None;
-                }
-                Ok(())
-            }
-            .await;
-            match res {
+            let mut session = None;
+            let result = me.upload_folder(local, &cancel, &mut t, &mut session, &mut recovery).await;
+            t.upload_phase = None;
+            match result {
                 Ok(()) => t.state = TransferState::Done,
-                Err(e) => {
-                    t.state = TransferState::Failed;
-                    me.sessions.lock().await.remove(&t.host_id);
-                    t.error = Some(match &recovery {
-                        Some(path) => format!("{e}. Partial recovery file: {path}"),
-                        None => e.to_string(),
+                Err(error) => {
+                    t.state = if upload::stopped(&cancel) { TransferState::Cancelled } else { TransferState::Failed };
+                    if let Some(conn) = session {
+                        me.forget_upload_session(&t.host_id, &conn).await;
+                    }
+                    t.error = Some(match recovery {
+                        Some(path) => format!("{error}. Partial recovery file may remain at {path}."),
+                        None => error.to_string(),
                     });
                 }
             }
             me.emit(&t);
-            me.transfers.lock().remove(&t.id);
+            me.uploads.lock().running.remove(&t.id);
         });
-        self.transfers.lock().insert(id.clone(), task);
-        let _ = start.send(());
         Ok(id)
+    }
+
+    async fn upload_folder(
+        &self,
+        local: PathBuf,
+        cancel: &AtomicBool,
+        t: &mut Transfer,
+        session: &mut Option<Arc<Conn>>,
+        recovery: &mut Option<String>,
+    ) -> Result<()> {
+        use upload::{cancellable, publish_if_running, stopped};
+
+        // Get the total before sending files. Dropping the walk stops waiting on local I/O.
+        let (dirs, files) = cancellable(cancel, async {
+            let mut dirs = vec![String::new()];
+            let mut files = Vec::new();
+            let mut stack = vec![(local, String::new())];
+            while let Some((dir, rel)) = stack.pop() {
+                let mut rd = tokio::fs::read_dir(dir).await?;
+                while let Some(entry) = rd.next_entry().await? {
+                    let kind = entry.file_type().await?;
+                    let name = entry.file_name();
+                    let child_rel = if rel.is_empty() {
+                        name.to_string_lossy().into_owned()
+                    } else {
+                        format!("{rel}/{}", name.to_string_lossy())
+                    };
+                    if kind.is_dir() {
+                        dirs.push(child_rel.clone());
+                        stack.push((entry.path(), child_rel));
+                    } else if kind.is_file() {
+                        files.push((entry.path(), child_rel, entry.metadata().await?.len()));
+                    }
+                }
+            }
+            Ok((dirs, files))
+        }).await?;
+        t.name.push_str(&format!(" ({} files)", files.len()));
+        t.total = files.iter().map(|file| file.2).sum();
+        self.emit(t);
+
+        let conn = cancellable(cancel, self.conn(&t.host_id)).await?;
+        *session = Some(conn.clone());
+        cancellable(cancel, async {
+            for dir in dirs {
+                let path = if dir.is_empty() { t.remote.clone() } else { format!("{}/{dir}", t.remote) };
+                if conn.s.metadata(&path).await.is_err() {
+                    conn.s.create_dir(&path).await.map_err(sftp_err)?;
+                }
+            }
+            Ok(())
+        }).await?;
+
+        let mut buffer = vec![0; CHUNK];
+        let mut last = Instant::now();
+        for (path, rel, _) in files {
+            if stopped(cancel) {
+                return Err(Error::Other("Upload cancelled".into()));
+            }
+            self.upload_stage(t, "uploading");
+            let remote = format!("{}/{rel}", t.remote);
+            let (staging, original) = cancellable(cancel, async {
+                let mut src = tokio::fs::File::open(path).await?;
+                let (staging, original) = prepare_upload(&conn, &remote).await?;
+                *recovery = Some(staging.clone());
+                let mut dst = create_staging(&conn, &staging).await?;
+                loop {
+                    let n = src.read(&mut buffer).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    dst.write_all(&buffer[..n]).await?;
+                    t.bytes += n as u64;
+                    if last.elapsed() >= PROGRESS_EVERY {
+                        self.emit(t);
+                        last = Instant::now();
+                    }
+                }
+                dst.shutdown().await?;
+                Ok((staging, original))
+            }).await?;
+            publish_if_running(cancel, async {
+                self.upload_stage(t, "publishing");
+                finish_upload(&conn, &staging, &remote, &original).await
+            }).await.map_err(|error| {
+                if transport_failed(&error) {
+                    Error::Ssh(format!("{error}. Publication of {remote} could not be confirmed"))
+                } else {
+                    error
+                }
+            })?;
+            *recovery = None;
+        }
+        Ok(())
     }
 
     pub async fn download(self: &Arc<Self>, host_id: &str, remote: &str, local: PathBuf) -> Result<String> {
@@ -634,7 +688,7 @@ impl Sftp {
     }
 
     pub fn cancel(&self, transfer_id: &str) {
-        if let Some(cancel) = self.uploads.lock().get(transfer_id) {
+        if let Some(cancel) = self.uploads.lock().running.get(transfer_id) {
             cancel.store(true, Ordering::SeqCst);
             return;
         }
@@ -1181,6 +1235,100 @@ mod guard_tests {
         }
         assert!(core.connections.all_info().is_empty());
         core.sftp.archive_cancel("unknown");
+    }
+
+    #[tokio::test]
+    async fn folder_upload_rejects_new_work_during_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        core.vault.lock().create("test master").unwrap();
+        core.sftp.stop_uploads();
+        let result = core.sftp.upload_dir("host", dir.path().into(), "/remote").await;
+        assert!(matches!(result, Err(Error::VaultLocked)), "{result:?}");
+        assert!(core.sftp.transfer_status().is_empty());
+    }
+
+    #[tokio::test]
+    async fn folder_upload_can_be_cancelled_before_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        core.vault.lock().create("test master").unwrap();
+        let id = core.sftp.upload_dir("host", dir.path().into(), "/remote").await.unwrap();
+        assert!(core.sftp.has_uploads());
+        let transfer = core.sftp.transfer_status().into_iter().find(|t| t.id == id).unwrap();
+        assert_eq!(transfer.upload_phase.as_deref(), Some("preparing"));
+        core.sftp.cancel(&id);
+        core.sftp.wait_uploads(Duration::from_secs(2)).await;
+        assert!(!core.sftp.has_uploads());
+        let transfer = core.sftp.transfer_status().into_iter().find(|t| t.id == id).unwrap();
+        assert_eq!(transfer.state, TransferState::Cancelled);
+        assert!(core.connections.all_info().is_empty());
+    }
+
+    #[tokio::test]
+    async fn folder_upload_cancels_while_waiting_to_connect_after_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        core.vault.lock().create("test master").unwrap();
+        let local = dir.path().join("folder");
+        tokio::fs::create_dir(&local).await.unwrap();
+        tokio::fs::write(local.join("data"), b"example").await.unwrap();
+        let sessions = core.sftp.sessions.lock().await;
+        let mut events = core.subscribe_events();
+        let id = core.sftp.upload_dir("host", local, "/remote").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let CoreEvent::Transfer { transfer } = events.recv().await.unwrap() {
+                    if transfer.id == id && transfer.total == 7 {
+                        break;
+                    }
+                }
+            }
+        }).await.unwrap();
+        core.sftp.cancel(&id);
+        core.sftp.wait_uploads(Duration::from_secs(2)).await;
+        drop(sessions);
+        assert!(!core.sftp.has_uploads());
+        let transfer = core.sftp.transfer_status().into_iter().find(|t| t.id == id).unwrap();
+        assert_eq!(transfer.state, TransferState::Cancelled);
+        assert!(core.connections.all_info().is_empty());
+    }
+
+    #[tokio::test]
+    async fn folder_upload_lock_drains_work_before_reporting_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        core.vault.lock().create("test master").unwrap();
+        let id = core.sftp.upload_dir("host", dir.path().into(), "/remote").await.unwrap();
+        assert!(core.sftp.has_uploads());
+        core.lock(false).await;
+        assert!(!core.sftp.has_uploads());
+        let transfer = core.sftp.transfer_status().into_iter().find(|t| t.id == id).unwrap();
+        assert_eq!(transfer.state, TransferState::Cancelled);
+        let result = core.sftp.upload_dir("host", dir.path().into(), "/remote").await;
+        assert!(matches!(result, Err(Error::VaultLocked)), "{result:?}");
+
+        core.vault.lock().unlock_master("test master").unwrap();
+        let id = core.sftp.upload_dir("host", dir.path().into(), "/remote").await.unwrap();
+        core.sftp.cancel(&id);
+        core.sftp.wait_uploads(Duration::from_secs(2)).await;
+        assert!(!core.sftp.has_uploads());
+    }
+
+    #[tokio::test]
+    async fn folder_upload_exit_admission_stays_closed_after_vault_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        core.vault.lock().create("test master").unwrap();
+        let id = core.sftp.upload_dir("host", dir.path().into(), "/remote").await.unwrap();
+        core.sftp.begin_upload_exit();
+        core.lock(false).await;
+        core.vault.lock().unlock_master("test master").unwrap();
+        let result = core.sftp.upload_dir("host", dir.path().into(), "/remote").await;
+        assert!(matches!(result, Err(Error::VaultLocked)), "{result:?}");
+        let transfer = core.sftp.transfer_status().into_iter().find(|t| t.id == id).unwrap();
+        assert_eq!(transfer.state, TransferState::Cancelled);
+        assert!(!core.sftp.has_uploads());
     }
 
     #[tokio::test]

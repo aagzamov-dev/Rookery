@@ -108,8 +108,14 @@ export function classifySql(stmts: Stmt[], dialect: "postgres" | "mysql"): Risk 
   let mysqlDdl = false;
   for (const s of stmts) {
     const k = kindOf(s);
-    const f = first(s);
-    const tokens = s.outerTokens.map((word) => word.toUpperCase());
+    let tokens = s.outerTokens.map((word) => word.toUpperCase());
+    if (first(s) === "EXPLAIN" && k === "write") {
+      // ANALYZE executes the plan. Skip its options, then check the write as usual.
+      const start = tokens.findIndex((word) => word === "WITH" || withCommands.has(word));
+      if (start < 0) reasons.push("Review the changes this execution plan may make");
+      else tokens = tokens.slice(start);
+    }
+    const f = tokens[0];
     const commandIndex = f === "WITH" ? afterCtes(tokens) : 0;
     const command = tokens[commandIndex];
     const temporaryTable = (f === "CREATE" || f === "DROP") && tokens[1] === "TEMPORARY" && tokens[2] === "TABLE";

@@ -77,7 +77,11 @@ export function dispatchTo(key: string, spec: TransactionSpec) {
   if (v) v.dispatch(spec);
   else {
     const s = states.get(key);
-    if (s) states.set(key, s.update(spec).state);
+    if (s) {
+      const transaction = s.update(spec);
+      states.set(key, transaction.state);
+      if (transaction.docChanged) noteChange(key);
+    }
   }
 }
 
@@ -310,11 +314,11 @@ export async function checkServer(hostId: string, keys?: string[], active: () =>
 // ---------------------------------------------------------------- save
 
 /** One save attempt. `text` is what is saved (the editor may change meanwhile). */
-export async function saveRaw(key: string, text: string, mode: SaveMode, confirmed = false): Promise<SaveOutcome> {
+export async function saveRaw(key: string, text: string, mode: SaveMode, confirmed = false, expected?: EditorDoc["base"]): Promise<SaveOutcome> {
   const d = getDoc(key);
   const before = revisionOf(key);
   if (!d || !before) throw new Error("The file is no longer open.");
-  const out = await api.editorSave(d.hostId, d.realPath, text, d.eol, d.bom, d.base, mode, confirmed);
+  const out = await api.editorSave(d.hostId, d.realPath, text, d.eol, d.bom, expected ?? d.base, mode, confirmed);
   if (out.kind === "saved") {
     if (hasSameBase(revisionOf(key), before)) {
       useEditor.getState().patch(key, { base: out.version, baseText: text, changed: null, reloadedAt: null, mixedEol: false, dirty: textOf(key) !== text });

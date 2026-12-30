@@ -156,7 +156,7 @@ pub fn rename(from: &str, to: &str) -> Result<()> {
     }
     rename_exclusive(&path(from)?, &to)
 }
-fn rename_exclusive(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::ffi::OsStrExt;

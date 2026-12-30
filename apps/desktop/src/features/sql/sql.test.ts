@@ -67,6 +67,18 @@ describe("splitSql", () => {
 const risk = (sql: string, d: "postgres" | "mysql" = "postgres") => classifySql(splitSql(sql, d).statements, d);
 
 describe("classifySql", () => {
+  it("checks the underlying write when EXPLAIN executes it", () => {
+    for (const prefix of ["EXPLAIN ANALYZE", "explain analyse verbose", "EXPLAIN (ANALYZE, BUFFERS)"]) {
+      expect(risk(`${prefix} delete from orders`).reasons).toEqual([expect.stringContaining("DELETE without WHERE")]);
+      const cte = "with chosen as (select id from t where enabled)";
+      expect(risk(`${prefix} ${cte} update orders set done = true`).reasons).toEqual([expect.stringContaining("UPDATE without WHERE")]);
+      expect(risk(`${prefix} ${cte} delete from orders where id in (select id from chosen)`).reasons).toEqual([]);
+      expect(risk(`${prefix} with changed as (delete from orders returning *) select * from changed`).reasons).toHaveLength(1);
+    }
+    expect(risk("explain delete from orders").reasons).toEqual([]);
+    expect(risk("explain analyze select 'delete from orders'").reasons).toEqual([]);
+  });
+
   it("lets reads run without asking", () => {
     expect(risk("select * from users where id = 1")).toEqual({ writes: false, reasons: [], mysqlDdl: false });
     expect(risk("select 1; select 2").reasons).toEqual([]);

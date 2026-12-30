@@ -248,17 +248,20 @@ pub fn run() {
         .run(move |app, event| {
             // Give active uploads a bounded opportunity to remove their staging files before exit.
             if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
-                // Our own `exit(0)` below carries a code; once waiting has begun it is never repeated.
-                if code.is_some() || quitting.load(Ordering::SeqCst) {
+                // Our own `exit(0)` below carries a code.
+                if code.is_some() {
+                    return;
+                }
+                if quitting.swap(true, Ordering::SeqCst) {
+                    api.prevent_exit();
                     return;
                 }
                 let imports = app.state::<AppState>().core.image_imports.clone();
                 let sftp = app.state::<AppState>().core.sftp.clone();
+                imports.begin_shutdown();
+                sftp.begin_upload_exit();
                 if imports.has_running() || sftp.has_uploads() {
-                    quitting.store(true, Ordering::SeqCst);
                     api.prevent_exit();
-                    imports.begin_shutdown();
-                    sftp.stop_uploads();
                     let handle = app.clone();
                     tauri::async_runtime::spawn(async move {
                         let deadline = std::time::Duration::from_secs(30);

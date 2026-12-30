@@ -75,14 +75,14 @@ Rookery remembers the **version** of each file when it opens it: size, modificat
 2. **PROD server:** a review shows exactly what changes (old / new lines) and must be confirmed.
 3. **Backup:** the version on the server is copied to this PC first (§6). If the backup fails, nothing is written.
 4. **Write**, the safest way the file allows:
-   - **You own the file:** write a temporary file next to it (`.<name>.rookery-<random>.tmp`), give it the original's group and permissions, then one `mv -f` replaces the original. That's atomic: a dropped connection can never leave a half-written file.
+   - **You own the file:** write a temporary file next to it (`.<name>.rookery-<random>.tmp`), give it the original's group and permissions, then one `mv -fT` replaces the original. That's atomic: a dropped connection can never leave a half-written file.
      - The rename happens only if the temp file then looks exactly like the original (one link, same group, same mode, checked with `stat` on the server). Otherwise (hard links, a group you can't set, a server without GNU `stat`) it is written in place instead.
      - An error while writing the temp file (e.g. disk full) stops the save: the original is untouched.
    - **Someone else owns it, but you may write it** (group write): write in place, so its owner, group and permissions stay exactly as they were. Not atomic, but the backup has the old version.
    - **No write permission:** the save stops with "Permission denied". You can then **Save with sudo** (asks first).
      - The text goes into a private temp file in `/tmp` (mode 600, created exclusively), then `sudo -S -p '' cp -- TMP FILE` copies it over the file; `cp` onto an existing file keeps its owner and permissions. The temp file is removed afterwards, also on failure.
      - The sudo password comes from the vault (the login's sudo password, or its login password), never shown. It is the **only** thing on sudo's stdin: with passwordless sudo nothing reads it, so it can never end up in the file.
-5. **Verify:** Rookery reads the file back and checks the SHA-256 matches what you saved. That becomes the new version.
+5. **Verify:** Rookery reads the file back and checks the SHA-256 matches what you saved. That becomes the new version. Saves of the same remote path on one host are serialized in this app. If a rename reply is lost, Rookery checks the destination before reporting success and never retries that rename as an in-place write. An independent process can still change the destination between the last comparison and a write.
 
 Unsaved changes show a ● on the tab (and on the Editor view button).
 - Closing a file tab with unsaved changes asks **Save / Don't save** (or cancel).
