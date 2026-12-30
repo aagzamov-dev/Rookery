@@ -5,7 +5,7 @@ use rookery_core::{
     Core,
 };
 use russh::{
-    keys::{Algorithm, HashAlg, PrivateKey, PublicKey, PublicKeyBase64},
+    keys::{Algorithm, HashAlg, PrivateKey, PublicKeyBase64},
     server::{self, Server, Session},
     Channel, ChannelId,
 };
@@ -34,11 +34,11 @@ impl Server for Fixture {
 impl server::Handler for Fixture {
     type Error = russh::Error;
 
-    async fn auth_publickey(&mut self, user: &str, key: &PublicKey) -> Result<server::Auth, Self::Error> {
+    async fn auth_publickey(&mut self, user: &str, key: server::VerifiedPublicKey<'_>) -> Result<server::Auth, Self::Error> {
         Ok(
             if user == "deploy"
                 && self.allow.load(SeqCst)
-                && self.installed.lock().unwrap().contains(&key.public_key_base64())
+                && self.installed.lock().unwrap().contains(&key.public_key.public_key_base64())
             {
                 server::Auth::Accept
             } else {
@@ -51,8 +51,14 @@ impl server::Handler for Fixture {
         Ok(if user == "deploy" && pw == "test-password" { server::Auth::Accept } else { server::Auth::reject() })
     }
 
-    async fn channel_open_session(&mut self, _: Channel<server::Msg>, _: &mut Session) -> Result<bool, Self::Error> {
-        Ok(true)
+    async fn channel_open_session(
+        &mut self,
+        _: Channel<server::Msg>,
+        reply: server::ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
     }
 
     async fn exec_request(&mut self, id: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
@@ -83,13 +89,15 @@ async fn passwordless_only_switches_the_verified_host() {
     core.vault.lock().create("master password").unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let host_key = PrivateKey::random(&mut rand::rngs::OsRng, Algorithm::Ed25519).unwrap();
+    let host_key = PrivateKey::random(&mut ssh_rand::rng(), Algorithm::Ed25519).unwrap();
     let fingerprint = host_key.public_key().fingerprint(HashAlg::Sha256).to_string();
     let known_hosts = home.join("known_hosts");
     std::fs::write(&known_hosts, format!("[127.0.0.1]:{port} {}\n", host_key.public_key().to_openssh().unwrap()))
         .unwrap();
-    let config =
-        Arc::new(server::Config { keys: vec![host_key], auth_rejection_time: Duration::ZERO, ..Default::default() });
+    let mut config = server::Config::default();
+    config.keys.push(host_key);
+    config.auth_rejection_time = Duration::ZERO;
+    let config = Arc::new(config);
     let state = Fixture::default();
     let mut server = state.clone();
     tokio::spawn(async move { server.run_on_socket(config, &listener).await.unwrap() });
