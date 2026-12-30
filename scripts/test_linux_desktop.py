@@ -22,7 +22,7 @@ def cleanup_profile(home):
         except FileNotFoundError:
             break
         except OSError as error:
-            if error.errno != errno.ENOTCONN:
+            if error.errno not in (errno.ENOTCONN, errno.ECONNABORTED):
                 raise
         if time.monotonic() >= deadline:
             raise TimeoutError(f"Document portal still mounted at {doc}")

@@ -36,6 +36,22 @@ class DesktopCleanup(unittest.TestCase):
         self.assertGreaterEqual(probes, 2)
         self.assertFalse(home.exists())
 
+    def test_aborted_portal_waits_for_detach(self):
+        cleanup = runpy.run_path(str(RUNNER))["cleanup_profile"]
+        home = SimpleNamespace(st_dev=1)
+        probes = [home, ConnectionAbortedError(errno.ECONNABORTED, "connection aborted"), home]
+        with patch("os.stat", side_effect=probes), patch("shutil.rmtree") as remove:
+            cleanup("/fixture")
+            remove.assert_called_once_with("/fixture")
+
+    def test_unrelated_error_stops_cleanup(self):
+        cleanup = runpy.run_path(str(RUNNER))["cleanup_profile"]
+        probes = [SimpleNamespace(st_dev=1), PermissionError(errno.EACCES, "permission denied")]
+        with patch("os.stat", side_effect=probes), patch("shutil.rmtree") as remove:
+            with self.assertRaises(PermissionError):
+                cleanup("/fixture")
+            remove.assert_not_called()
+
     def test_persistent_mount_stops_cleanup(self):
         cleanup = runpy.run_path(str(RUNNER))["cleanup_profile"]
         with tempfile.TemporaryDirectory() as home:
