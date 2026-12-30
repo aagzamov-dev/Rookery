@@ -1324,13 +1324,27 @@ mod native {
                 raw.push('\0');
             }
         }
-        for (file, operation) in [
+        let operation_files = [
             ("MERGE_HEAD", "merge"),
             ("rebase-merge", "rebase"),
             ("rebase-apply", "rebase"),
-        ] {
-            let p = git(&root, &["rev-parse", "--git-path", file]).await?;
-            if tokio::fs::try_exists(root.join(p.trim()))
+        ];
+        let mut command = vec!["rev-parse"];
+        for (file, _) in operation_files {
+            command.extend(["--git-path", file]);
+        }
+        let output = git(&root, &command).await?;
+        let paths: Vec<_> = output.lines().collect();
+        for (index, (file, operation)) in operation_files.into_iter().enumerate() {
+            // Git prints raw paths. A newline in a worktree path requires individual probes.
+            let individual_path;
+            let git_path = if paths.len() == operation_files.len() {
+                paths[index]
+            } else {
+                individual_path = git(&root, &["rev-parse", "--git-path", file]).await?;
+                &individual_path
+            };
+            if tokio::fs::try_exists(root.join(git_path.trim()))
                 .await
                 .unwrap_or(false)
             {
@@ -1573,6 +1587,78 @@ mod native {
 #[cfg(test)]
 mod local_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_status_reads_operation_state_from_the_current_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_names = if cfg!(windows) {
+            &["main repo"][..]
+        } else {
+            &["main repo", "main\nrepo"][..]
+        };
+        for (index, name) in repo_names.iter().enumerate() {
+            let repo = dir.path().join(name);
+            let worktree = dir.path().join(format!("linked {index}"));
+            std::fs::create_dir(&repo).unwrap();
+            let git = |values: &[&str]| {
+                let cwd = repo.clone();
+                let values = crate::computer::args(values);
+                async move {
+                    crate::computer::run("git", &values, Some(&cwd), 10)
+                        .await
+                        .unwrap()
+                }
+            };
+            git(&["init", "--initial-branch=main"]).await;
+            git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "initial",
+            ])
+            .await;
+            git(&[
+                "worktree",
+                "add",
+                "-b",
+                "linked",
+                worktree.to_str().unwrap(),
+            ])
+            .await;
+            let head = git(&["rev-parse", "HEAD"]).await;
+            let git_dir = crate::computer::run(
+                "git",
+                &crate::computer::args(&["rev-parse", "--absolute-git-dir"]),
+                Some(&worktree),
+                10,
+            )
+            .await
+            .unwrap();
+            let git_dir = std::path::Path::new(git_dir.trim_end_matches(['\r', '\n']));
+            let merge_head = git_dir.join("MERGE_HEAD");
+            let rebase_merge = git_dir.join("rebase-merge");
+            let rebase_apply = git_dir.join("rebase-apply");
+            let folder = crate::computer::display(&worktree);
+            let operation = || async { native::status(&folder).await.unwrap().operation };
+
+            std::fs::write(repo.join(".git/MERGE_HEAD"), &head).unwrap();
+            assert!(operation().await.is_none());
+            std::fs::create_dir(&rebase_apply).unwrap();
+            assert_eq!(operation().await.as_deref(), Some("rebase"));
+            std::fs::create_dir(&rebase_merge).unwrap();
+            std::fs::remove_dir(&rebase_apply).unwrap();
+            assert_eq!(operation().await.as_deref(), Some("rebase"));
+            std::fs::write(&merge_head, &head).unwrap();
+            assert_eq!(operation().await.as_deref(), Some("merge"));
+            std::fs::remove_file(&merge_head).unwrap();
+            std::fs::remove_dir(&rebase_merge).unwrap();
+            assert!(operation().await.is_none());
+        }
+    }
 
     #[tokio::test]
     async fn local_discard_paths_needs_confirmation_and_reverts_the_list() {

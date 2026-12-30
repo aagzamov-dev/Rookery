@@ -88,11 +88,7 @@ pub fn list(value: &str) -> Result<Vec<FileEntry>> {
             mode,
         });
     }
-    entries.sort_by(|a, b| {
-        (a.kind != FileKind::Dir)
-            .cmp(&(b.kind != FileKind::Dir))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    entries.sort_by_cached_key(|entry| (entry.kind != FileKind::Dir, entry.name.to_lowercase()));
     Ok(entries)
 }
 pub fn mkdir(value: &str) -> Result<()> {
@@ -599,6 +595,39 @@ pub fn docker_stream_bytes(values: Vec<String>) -> Result<tokio::sync::mpsc::Rec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_list_sorts_directories_first_with_stable_unicode_ties() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["Zoo", "apple"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        for name in ["i\u{307}-file", "Zebra", "İ-file", "banana", "Ä-file"] {
+            std::fs::File::create(dir.path().join(name)).unwrap();
+        }
+        let tied_names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name == "İ-file" || name == "i\u{307}-file")
+            .collect();
+        let entries = list(&display(dir.path())).unwrap();
+        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(tied_names.len(), 2);
+        assert_eq!(
+            names,
+            [
+                "apple",
+                "Zoo",
+                "banana",
+                &tied_names[0],
+                &tied_names[1],
+                "Zebra",
+                "Ä-file",
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn computer_resource_never_acquires_an_ssh_session() {
         let dir = tempfile::tempdir().unwrap();

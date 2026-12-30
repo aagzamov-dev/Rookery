@@ -55,7 +55,9 @@ Keep Git stash deletion disabled. Apply by object ID remains available. [CI for 
 
 ## Phase 3 — Performance and connection lifecycle
 
-### P1–P11 implemented and checked locally
+### P1–P11 on main
+
+[CI at 36fab03](https://github.com/aagzamov-dev/Rookery/actions/runs/52755365073) passed Linux, Windows, macOS and SQL integration. Two follow-up fixes quoted the SSH test filter in YAML and handled an aborted Linux document portal connection during bounded test cleanup.
 
 | ID | Behavior | Verification |
 |---|---|---|
@@ -89,11 +91,33 @@ The comparison uses `ed2aecf` as the baseline on the same Linux machine. The fig
 - Docker used 12-character statistics IDs against full IDs. Each of seven alternating rounds measured 12 complete store updates and lookups with matching checksums. The median excludes IPC, painting and the Docker daemon.
 - SSH timings are single observations on a private loopback server. The regression checks a 500 ms bound. A separate test holds the SSH queue full for over 250 ms and verifies that the pending close is delivered after the queue drains. Linux CI runs `cargo test --locked -p rookery-core --lib terminal::recovery:: -- --ignored --test-threads=1` for these cases.
 
+### P12–P16 local results
+
+These Linux measurements compare with `36fab03` on RAM-backed fixtures. Timings describe the named operation and exclude desktop rendering.
+
+| Workload | Before | After |
+|---|---:|---:|
+| P12 unchanged 64 MiB peer, extra peak RSS | 66,936 KiB | 1,616 KiB |
+| P12 unchanged peer scan | 454 ms | 432 ms |
+| P13 sorting 20,000 entries | 31.34 ms | 3.15 ms |
+| P13 complete local listing | 63.55 ms | 29.25 ms |
+| P14 operation path queries per clean status | 3 | 1 |
+| P14 Git command sequence in a clean linked worktree | 6.03 ms | 4.52 ms |
+| P15 parsing 5,000 names in a single 60,000-byte batch | 171.41 ms | 0.80 ms |
+| P15 peak retained record buffer capacity, 2 MiB line in 8 KiB chunks | 1,049,216 B | 65,576 B |
+
+- **P12** Three isolated debug runs per version measured median extra RSS and elapsed time with a cached sparse peer. Both read 67,108,970 bytes. Streaming the full digest detects replacements with unchanged size and timestamp. A same-size changed file needs a second pass on the same handle. Failed imports remain retryable. The disposable rclone conflict and recovery test passed.
+- **P13** Twenty interleaved optimized runs used the extracted local listing code. Temporary lowercase keys reduced sort allocations from 1,206,541 to 40,001. Directory priority, stable Unicode ties and the 20,000-entry limit are preserved.
+- **P14** Median of 64 interleaved command sequence measurements. Each refresh checks current merge and rebase state. If a path contains a newline, individual queries follow the combined query. The timings exclude Rust parsing and IPC.
+- **P15** Nine debug samples measured the parser in isolation. It scans new input once and buffers at most 64 KiB of record data. Oversized names stop the search with a truncation flag. Long content lines keep a preview and skip the remainder. Reaching 16 MiB stops collection immediately. Local cancellation and the fallback deadline also cover waiting for process exit after stdout closes. On Unix, stopping early terminates the dedicated search process group, including quiet workers. Windows retains direct child cleanup. Remote cancellation during SSH connection setup still waits for setup.
+- **P16** Measurement only. Freshness checks still read the vault and block stale writes and pending credential recovery. Median guard time for 10, 100 and 1,000 synthetic identities was 0.041, 0.336 and 3.704 ms respectively. The corresponding p95 was 0.044, 0.351 and 3.960 ms. Median password lookups alone took about 0.029 ms. With the guard they took 0.071, 0.366 and 3.915 ms. These debug runs used 10 warmups and 100 samples per size, excluding contention, database access, unlock, keychain and network time. There is no production vault change.
+
+Run the ignored core tests `unchanged_peer_scan_uses_bounded_memory` (Linux), `measure_search_collector` and `benchmark_ssh_vault_freshness` separately with `--ignored --nocapture --test-threads=1`. Keep the memory sampler isolated from other tests.
+
 ### Remaining Phase 3 work
 
-- **P12–P16** Measure and reduce unchanged backup reads, directory sorting and clean Git scans. Bound search output and measure vault authentication cost.
 - **P17–P21** Isolate the remaining refresh failures, discard stale replies, preserve unterminated log lines, revalidate local images before loading and report unknown remote outcomes.
-- Compare real visible and background windows on supported desktops. Check Docker statistics against a live daemon and run cross-platform CI on P1–P11.
+- Compare real visible and background windows on supported desktops. Check Docker statistics against a live daemon and run cross-platform CI on P12–P16.
 
 ### First Linux baseline
 
@@ -167,7 +191,7 @@ A second instance could read updated connection details alongside an old in-memo
 
 After these fixes, 152 focused core tests, the standalone passwordless fixture and two Tauri tests passed on Linux. These checks overlap the earlier broad run. The disposable database and OpenSSH integration tests preceded the final profile and local draft guards.
 
-Remaining performance work includes measuring repeated scans of clean local working copies and the cost of checking the current vault during login. Preserve unsent changes when optimizing either path.
+See P14 and P16 above for the follow-up measurements of clean worktrees and vault freshness during login.
 
 ## Local verification after `cbedeb1`
 

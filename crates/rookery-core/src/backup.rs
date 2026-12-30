@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -452,13 +452,29 @@ fn check_file_size(len: u64) -> Result<()> {
     Ok(())
 }
 
-fn read_limited(path: &Path) -> Result<Vec<u8>> {
+fn open_limited(path: &Path) -> Result<(File, u64)> {
     let file = File::open(path)?;
-    check_file_size(file.metadata()?.len())?;
+    let len = file.metadata()?.len();
+    check_file_size(len)?;
+    Ok((file, len))
+}
+
+fn read_limited_file(file: File) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
     check_file_size(bytes.len() as u64)?;
     Ok(bytes)
+}
+
+fn read_limited(path: &Path) -> Result<Vec<u8>> {
+    read_limited_file(open_limited(path)?.0)
+}
+
+fn digest_limited(file: &mut File) -> Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    let len = std::io::copy(&mut file.take(MAX_FILE + 1), &mut digest)?;
+    check_file_size(len)?;
+    Ok(digest.finalize().into())
 }
 
 /// Atomic write next to the target (cloud clients never upload a half-written file).
@@ -556,10 +572,16 @@ struct State {
     last_error: Option<String>,
     last_summary: Option<MergeSummary>,
     peers: Vec<SyncPeer>,
-    /// Content digests of peer files already merged.
-    seen: HashMap<PathBuf, [u8; 32]>,
+    /// Validated peer details and content digests of files already merged.
+    seen: HashMap<PathBuf, SeenPeer>,
     /// Data revision written to our own file.
     pushed: Option<String>,
+}
+
+struct SeenPeer {
+    len: u64,
+    digest: [u8; 32],
+    peer: SyncPeer,
 }
 
 pub struct Backup {
@@ -826,15 +848,34 @@ impl Backup {
             if !is_sync_backup_name(name) || path == own_path {
                 continue;
             }
-            let Ok(bytes) = read_limited(&path) else { continue };
+            let Ok((mut file, len)) = open_limited(&path) else { continue };
+            let seen_len = self.state.lock().seen.get(&path).map(|seen| seen.len);
+            // A cloud client can replace a file without changing its timestamp or size.
+            if seen_len == Some(len) {
+                let Ok(digest) = digest_limited(&mut file) else { continue };
+                let unchanged_peer = self.state.lock().seen.get(&path)
+                    .filter(|seen| seen.digest == digest).map(|seen| seen.peer.clone());
+                if let Some(peer) = unchanged_peer {
+                    if peer.device_id != cfg.device_id {
+                        seen_paths.insert(path);
+                        peers.push(peer);
+                    }
+                    continue;
+                }
+                // Keep the same handle across both reads, even if the path is
+                // replaced. Hash the bytes we actually decrypt after rewinding.
+                if file.rewind().is_err() {
+                    continue;
+                }
+            }
+            let Ok(bytes) = read_limited_file(file) else { continue };
             let Ok((header, _, _)) = split_file(&bytes) else { continue };
             if header.device_id == cfg.device_id {
                 // Renamed exports and cloud conflict copies can carry our device ID.
                 continue;
             }
-            // A cloud client can replace a file without changing its timestamp or size.
             let digest = Sha256::digest(&bytes).into();
-            let unchanged = self.state.lock().seen.get(&path) == Some(&digest);
+            let unchanged = self.state.lock().seen.get(&path).is_some_and(|seen| seen.digest == digest);
             let mut peer = SyncPeer {
                 device_id: header.device_id.clone(),
                 device_name: header.device_name.clone(),
@@ -850,7 +891,11 @@ impl Backup {
                             total.updated += sum.updated;
                             total.deleted += sum.deleted;
                             total.notes.extend(sum.notes);
-                            self.state.lock().seen.insert(path.clone(), digest);
+                            self.state.lock().seen.insert(path.clone(), SeenPeer {
+                                len: bytes.len() as u64,
+                                digest,
+                                peer: peer.clone(),
+                            });
                         }
                         Err(e) => peer.error = Some(e.to_string()),
                     },
@@ -1304,6 +1349,83 @@ mod tests {
         assert!(read_limited(&path).is_err());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "measures process memory with one test running"]
+    fn unchanged_peer_scan_uses_bounded_memory() {
+        fn proc_value(path: &str, key: &str) -> u64 {
+            std::fs::read_to_string(path).unwrap().lines()
+                .find_map(|line| line.strip_prefix(key)).unwrap()
+                .split_whitespace().next().unwrap().parse().unwrap()
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("sync");
+        std::fs::create_dir(&folder).unwrap();
+        let core = crate::Core::init(tmp.path().join("profile")).unwrap();
+        core.vault.lock().create("test master password").unwrap();
+        core.backup.set_password("test sync password").unwrap();
+        core.backup.set_config(None, false, "Test".into()).unwrap();
+        let cfg = core.backup.config().unwrap();
+        let own_path = folder.join(format!("rookery-test-{}.{EXTENSION}", &cfg.device_id[..8]));
+        File::create(own_path).unwrap();
+
+        // Seed the cache as if the peer had already merged. A sparse body keeps
+        // fixture setup from allocating a file-sized buffer or running decryption.
+        let path = folder.join("rookery-peer.rookerybackup");
+        let mut file = File::create(&path).unwrap();
+        let bytes = seal_file(b"fixture", &[0; 32], "fixture", "peer-id", "Peer").unwrap();
+        file.write_all(&bytes).unwrap();
+        file.set_len(MAX_FILE).unwrap();
+        let (header, _, _) = split_file(&bytes).unwrap();
+        let mut digest = Sha256::new();
+        std::io::copy(&mut File::open(&path).unwrap(), &mut digest).unwrap();
+        {
+            let mut state = core.backup.state.lock();
+            state.seen.insert(path, SeenPeer {
+                len: MAX_FILE,
+                digest: digest.finalize().into(),
+                peer: SyncPeer {
+                    device_id: header.device_id,
+                    device_name: header.device_name,
+                    written_at: header.created_at,
+                    error: None,
+                },
+            });
+            state.pushed = Some(core.db.data_revision().unwrap());
+        }
+
+        let rss = || proc_value("/proc/self/status", "VmRSS:");
+        let before_rss = rss();
+        let before_read = proc_value("/proc/thread-self/io", "rchar:");
+        let start = std::time::Instant::now();
+        let (result, peak_rss) = std::thread::scope(|scope| {
+            let (done, stop) = std::sync::mpsc::channel();
+            let sampler = scope.spawn(move || {
+                let mut peak = rss();
+                while stop.recv_timeout(Duration::from_millis(2))
+                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    peak = peak.max(rss());
+                }
+                peak.max(rss())
+            });
+            let result = core.backup.sync_inner(&folder, &cfg, false);
+            done.send(()).unwrap();
+            (result, sampler.join().unwrap())
+        });
+        let elapsed = start.elapsed();
+        let bytes_read = proc_value("/proc/thread-self/io", "rchar:") - before_read;
+        let extra_kib = peak_rss.saturating_sub(before_rss);
+        eprintln!("unchanged 64 MiB peer: {elapsed:?}, {extra_kib} KiB extra peak RSS, {bytes_read} bytes read");
+        assert!(result.unwrap().is_none());
+        let peers = core.backup.status().unwrap().peers;
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].device_id, "peer-id");
+        assert!(peers[0].error.is_none());
+        assert!(extra_kib < 16 * 1024, "unchanged scan retained a file-sized buffer");
+    }
+
     #[test]
     fn backup_publication_leaves_unrelated_staging_file_intact() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1454,6 +1576,25 @@ mod tests {
         laptop.db.set_setting("sync.test.shortcut", &"laptop-only").unwrap();
         laptop.backup.sync_now(false).await.unwrap();
         assert_eq!(laptop.db.get_setting::<String>(key).unwrap().as_deref(), Some("blue"));
+        let cfg = laptop.backup.config().unwrap();
+        assert!(laptop.backup.sync_inner(&laptop_cloud, &cfg, false).unwrap().is_none());
+
+        // A failed read of a peer payload must clear its previously merged digest.
+        let replace_peer = |bytes: &[u8]| {
+            std::fs::write(&peer_file, bytes).unwrap();
+            File::options().write(true).open(&peer_file).unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+            assert_eq!(std::fs::metadata(&peer_file).unwrap().modified().unwrap(), modified);
+        };
+        let mut damaged = initial.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        replace_peer(&damaged);
+        let status = laptop.backup.sync_now(false).await.unwrap();
+        assert_eq!(status.peers[0].error.as_deref(), Some("uses a different sync password"));
+        replace_peer(&initial);
+        assert!(laptop.backup.sync_inner(&laptop_cloud, &cfg, false).unwrap().is_some());
+        assert!(laptop.backup.status().unwrap().peers[0].error.is_none());
+
         let laptop_file = std::fs::read_dir(&laptop_cloud).unwrap().map(|entry| entry.unwrap().path())
             .find(|path| path != &peer_file).unwrap();
         let laptop_publication = std::fs::read(&laptop_file).unwrap();
@@ -1471,10 +1612,7 @@ mod tests {
         let pc_conflict = pc_cloud.join(&conflict_name);
         std::fs::rename(&peer_file, &laptop_conflict).unwrap();
         std::fs::copy(&laptop_conflict, &pc_conflict).unwrap();
-        std::fs::copy(&pc_file, &peer_file).unwrap();
-        File::options().write(true).open(&peer_file).unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
-        assert_eq!(std::fs::metadata(&peer_file).unwrap().modified().unwrap(), modified);
+        replace_peer(&replacement);
 
         let status = laptop.backup.sync_now(false).await.unwrap();
         assert_eq!(laptop.db.get_setting::<String>(key).unwrap().as_deref(), Some("pink"));

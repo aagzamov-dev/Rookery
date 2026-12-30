@@ -22,6 +22,7 @@ use crate::{Error, Result};
 
 const TIME_LIMIT_S: u64 = 60;
 const OUTPUT_MAX: usize = 16 * 1024 * 1024;
+const RECORD_MAX: usize = 64 * 1024;
 const LINE_MAX: usize = 400;
 const RESULTS_MAX: u32 = 5000;
 const WARNINGS_KEEP: usize = 5;
@@ -209,13 +210,14 @@ struct Collector {
     mode: SearchMode,
     max: usize,
     buf: Vec<u8>,
+    skip_line: bool,
     bytes: usize,
     out: SearchResult,
 }
 
 impl Collector {
     fn new(mode: SearchMode, max: u32) -> Self {
-        Self { mode, max: max as usize, buf: Vec::new(), bytes: 0, out: SearchResult { hits: Vec::new(), truncated: false, timed_out: false, warnings: Vec::new(), warning_count: 0 } }
+        Self { mode, max: max as usize, buf: Vec::new(), skip_line: false, bytes: 0, out: SearchResult { hits: Vec::new(), truncated: false, timed_out: false, warnings: Vec::new(), warning_count: 0 } }
     }
 
     fn full(&self) -> bool {
@@ -223,7 +225,8 @@ impl Collector {
     }
 
     fn warn(&mut self, line: &[u8]) {
-        let text = String::from_utf8_lossy(line).trim().to_string();
+        let decoded = String::from_utf8_lossy(line);
+        let text = decoded.trim();
         if text.is_empty() {
             return;
         }
@@ -241,58 +244,70 @@ impl Collector {
         self.out.hits.push(hit);
     }
 
-    /// Feed bytes; returns false once enough was read.
+    /// Scan each incoming byte once. Keep only one partial record between reads.
     fn push(&mut self, data: &[u8]) -> bool {
-        self.bytes += data.len();
-        self.buf.extend_from_slice(data);
-        match self.mode {
-            SearchMode::Content => {
-                while let Some(nl) = self.buf.iter().position(|&b| b == b'\n') {
-                    let line: Vec<u8> = self.buf.drain(..=nl).collect();
-                    self.content_line(&line[..line.len() - 1]);
-                }
-                if self.buf.len() > 1024 * 1024 {
-                    // A gigantic line (minified file): cut it.
-                    let line = std::mem::take(&mut self.buf);
-                    self.content_line(&line);
-                }
+        let take = data.len().min(OUTPUT_MAX - self.bytes);
+        self.bytes += take;
+        let names = self.mode == SearchMode::Names;
+        let mut record = std::mem::take(&mut self.buf);
+        for part in data[..take].split_inclusive(|&b| b == b'\n' || (names && b == 0)) {
+            let end = part[part.len() - 1];
+            if self.skip_line {
+                self.skip_line = end != b'\n';
+                continue;
             }
-            SearchMode::Names => loop {
-                // Messages arrive as `find: ...\n` lines between NUL-ended paths.
-                let nul = self.buf.iter().position(|&b| b == 0);
-                let nl = self.buf.iter().position(|&b| b == b'\n');
-                match (nul, nl) {
-                    (Some(z), Some(n)) if n < z && self.buf.starts_with(b"find:") => {
-                        let line: Vec<u8> = self.buf.drain(..=n).collect();
-                        self.warn(&line);
-                    }
-                    (Some(z), _) => {
-                        let rec: Vec<u8> = self.buf.drain(..=z).collect();
-                        let path = String::from_utf8_lossy(&rec[..rec.len() - 1]).trim_start_matches(['\r', '\n']).to_string();
-                        if !path.is_empty() {
-                            self.hit(SearchHit { path, line: None, text: None });
-                        }
-                    }
-                    (None, Some(n)) if self.buf.starts_with(b"find:") || self.buf.starts_with(b"timeout:") => {
-                        let line: Vec<u8> = self.buf.drain(..=n).collect();
-                        self.warn(&line);
-                    }
-                    _ => break,
+            let n = part.len().min(RECORD_MAX - record.len());
+            record.extend_from_slice(&part[..n]);
+            if n < part.len() {
+                if names {
+                    // Never return a partial path that could refer to another file.
+                    self.out.truncated = true;
+                    return false;
                 }
-            },
+                self.content_line(&record, true);
+                self.skip_line = end != b'\n';
+            } else if names && end == 0 {
+                let path = String::from_utf8_lossy(&record[..record.len() - 1]);
+                let path = path.trim_start_matches(['\r', '\n']);
+                if !path.is_empty() {
+                    self.hit(SearchHit { path: path.into(), line: None, text: None });
+                }
+            } else if end == b'\n' && !names {
+                self.content_line(&record[..record.len() - 1], false);
+            } else if end == b'\n' && (record.starts_with(b"find:") || record.starts_with(b"timeout:")) {
+                self.warn(&record);
+            } else {
+                // A newline inside a NUL-delimited file name is part of the name.
+                continue;
+            }
+            if self.full() {
+                return false;
+            }
+            record.clear();
         }
-        !self.full() && self.bytes < OUTPUT_MAX
+        if self.bytes == OUTPUT_MAX {
+            self.out.truncated = true;
+            return false;
+        }
+        self.buf = record;
+        true
     }
 
-    fn content_line(&mut self, line: &[u8]) {
+    fn content_line(&mut self, line: &[u8], cut: bool) {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let Some(z) = line.iter().position(|&b| b == 0) else { return self.warn(line) };
         let path = String::from_utf8_lossy(&line[..z]).to_string();
         let rest = &line[z + 1..];
         let Some(colon) = rest.iter().position(|&b| b == b':') else { return self.warn(line) };
         let Ok(n) = std::str::from_utf8(&rest[..colon]).unwrap_or("").parse::<u32>() else { return self.warn(line) };
-        let text = String::from_utf8_lossy(&rest[colon + 1..]);
-        let text: String = if text.chars().count() > LINE_MAX { text.chars().take(LINE_MAX).chain("…".chars()).collect() } else { text.into_owned() };
+        let body = &rest[colon + 1..];
+        // No need to decode a whole minified line to display 400 characters.
+        let decoded = String::from_utf8_lossy(&body[..body.len().min(4 * (LINE_MAX + 1))]);
+        let mut chars = decoded.chars();
+        let mut text: String = chars.by_ref().take(LINE_MAX).collect();
+        if cut || chars.next().is_some() {
+            text.push('…');
+        }
         self.hit(SearchHit { path, line: Some(n), text: Some(text) });
     }
 
@@ -300,7 +315,7 @@ impl Collector {
         if !self.buf.is_empty() {
             let rest = std::mem::take(&mut self.buf);
             match self.mode {
-                SearchMode::Content => self.content_line(&rest),
+                SearchMode::Content => self.content_line(&rest, false),
                 SearchMode::Names => self.warn(&rest),
             }
         }
@@ -352,22 +367,7 @@ impl Search {
         let mut c = Collector::new(r.mode, r.max_results);
         let cancelled = || Error::Other("Search cancelled.".into());
         if r.host_id == crate::computer::ID {
-            let mut child = crate::computer::command("sh").args(["-c", &cmd]).stderr(std::process::Stdio::null()).spawn()
-                .map_err(|e| Error::Other(format!("Cannot search on this computer: {e}")))?;
-            let mut out = child.stdout.take().ok_or_else(|| Error::Other("no output".into()))?;
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                tokio::select! {
-                    n = out.read(&mut buf) => match n? {
-                        0 => break,
-                        n => if !c.push(&buf[..n]) { break },
-                    },
-                    _ = stop.notified() => return Err(cancelled()),
-                }
-            }
-            // kill_on_drop stops it when it was cut short.
-            let exit = if c.full() { None } else { child.wait().await.ok().and_then(|s| s.code()).map(|c| c as u32) };
-            return Ok(c.finish(exit));
+            return run_local(&cmd, c, &stop).await;
         }
         let lease = self.conns.acquire(&r.host_id).await?;
         let h = lease.handle().await?;
@@ -377,13 +377,14 @@ impl Search {
         tokio::pin!(deadline);
         loop {
             tokio::select! {
+                biased;
+                _ = stop.notified() => return Err(cancelled()),
+                _ = &mut deadline => { exit = Some(124); break },
                 chunk = rx.recv() => match chunk {
                     Some(StreamChunk::Data(b)) => if !c.push(&b) { break },
                     Some(StreamChunk::Exit(code)) => exit = code,
                     None => break,
                 },
-                _ = stop.notified() => return Err(cancelled()),
-                _ = &mut deadline => { exit = Some(124); break }
             }
         }
         // Dropping `rx` closes the channel: the server stops grep/find (SIGHUP).
@@ -391,9 +392,108 @@ impl Search {
     }
 }
 
+struct LocalSearch(tokio::process::Child);
+
+#[cfg(unix)]
+impl Drop for LocalSearch {
+    fn drop(&mut self) {
+        // A stopped timeout or shell alone leaves quiet find/grep workers scanning.
+        // Child::id is None after wait reaps it, so never target a recycled PID.
+        if let Some(group) = self.0.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
+            if group > 1 {
+                // SAFETY: process_group(0) created a separate group led by this
+                // unreaped child. Never use group 0, which would include Rookery.
+                unsafe { libc::killpg(group, libc::SIGKILL) };
+            }
+        }
+    }
+}
+
+async fn run_local(cmd: &str, mut c: Collector, stop: &Notify) -> Result<SearchResult> {
+    let mut command = crate::computer::command("sh");
+    command.args(["-c", cmd]).stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut search = LocalSearch(command.spawn()
+        .map_err(|e| Error::Other(format!("Cannot search on this computer: {e}")))?);
+    let child = &mut search.0;
+    let mut out = child.stdout.take().ok_or_else(|| Error::Other("no output".into()))?;
+    // Keep cancellation and the fallback deadline active through the exit wait.
+    // On an early return kill_on_drop stops the child, even with a full pipe.
+    let exit = tokio::select! {
+        biased;
+        _ = stop.notified() => return Err(Error::Other("Search cancelled.".into())),
+        _ = tokio::time::sleep(Duration::from_secs(TIME_LIMIT_S + 10)) => Some(124),
+        status = async {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = out.read(&mut buf).await?;
+                if n == 0 {
+                    return child.wait().await.map(|s| s.code().map(|code| code as u32));
+                }
+                if !c.push(&buf[..n]) {
+                    return Ok(None);
+                }
+            }
+        } => status?,
+    };
+    Ok(c.finish(exit))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_stops_quiet_pipeline_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let completed = dir.path().join("completed");
+        let cmd = format!(
+            "(touch {} && sleep 1 && touch {}) & wait",
+            shell_quote(ready.to_str().unwrap()),
+            shell_quote(completed.to_str().unwrap()),
+        );
+        let stop = Notify::new();
+        let cancel = async {
+            while !ready.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            stop.notify_one();
+        };
+        let search = run_local(&cmd, Collector::new(SearchMode::Names, 1), &stop);
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(search, cancel).0
+        }).await.unwrap();
+        assert!(matches!(result, Err(Error::Other(s)) if s.contains("cancelled")));
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!completed.exists(), "descendant kept running after cancellation");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_after_stdout_closes_interrupts_the_wait() {
+        let stop = Notify::new();
+        let search = run_local("exec 1>&-; exec sleep 10", Collector::new(SearchMode::Names, 1), &stop);
+        let cancel = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop.notify_one();
+        };
+        let (result, _) = tokio::join!(tokio::time::timeout(Duration::from_secs(2), search), cancel);
+        assert!(matches!(result.expect("search still waiting for exit"), Err(Error::Other(s)) if s.contains("cancelled")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn byte_limit_stops_a_continuous_producer() {
+        let mut collector = Collector::new(SearchMode::Names, 1);
+        collector.bytes = OUTPUT_MAX - 16;
+        let stop = Notify::new();
+        let search = run_local("exec yes bounded", collector, &stop);
+        let result = tokio::time::timeout(Duration::from_secs(2), search).await.unwrap().unwrap();
+        assert!(result.truncated && result.hits.is_empty());
+    }
 
     fn req(mode: SearchMode) -> SearchRequest {
         SearchRequest {
@@ -522,6 +622,82 @@ mod tests {
         assert_eq!(r.hits.len(), 1);
         let r = s.run(&SearchRequest { mode: SearchMode::Names, query: "*.php".into(), max_depth: Some(1), ..base.clone() }).await.unwrap();
         assert!(r.hits.is_empty(), "{r:?}");
+    }
+
+    #[test]
+    fn byte_limit_stops_immediately_without_emitting_an_incomplete_hit() {
+        let mut c = Collector::new(SearchMode::Content, 10);
+        c.bytes = OUTPUT_MAX - 12;
+        assert!(!c.push(b"/a\x001:x\n/b\x002:partial\n/c\x003:more\n"));
+        assert!(c.full(), "a local producer could still be writing into a full pipe");
+        assert_eq!(c.bytes, OUTPUT_MAX);
+        let result = c.finish(None);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].path, "/a");
+        assert!(result.truncated);
+    }
+
+    #[test]
+    fn name_records_are_bounded_and_never_return_partial_paths() {
+        let mut c = Collector::new(SearchMode::Names, 20);
+        assert!(c.push(b"/a\nwith\nlines\0/partial"));
+        assert!(!c.push(&vec![b'x'; 1024 * 1024]));
+        assert!(c.buf.len() <= 64 * 1024);
+        let result = c.finish(None);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].path, "/a\nwith\nlines");
+        assert!(result.truncated);
+    }
+
+    #[test]
+    fn oversized_grep_line_skips_continuations_and_keeps_the_next_record() {
+        let mut c = Collector::new(SearchMode::Content, 10);
+        assert!(c.push(b"/a\x001:"));
+        let data = [b'x'; 8192];
+        for _ in 0..140 {
+            assert!(c.push(&data));
+        }
+        assert!(c.push(b"/fake\x002:still the same line\n/b\x003:final"));
+        let result = c.finish(Some(0));
+        assert_eq!(result.warning_count, 0);
+        assert_eq!(result.hits.len(), 2);
+        assert_eq!(result.hits[0].text.as_deref(), Some(format!("{}…", "x".repeat(LINE_MAX)).as_str()));
+        assert_eq!(result.hits[1].path, "/b");
+        assert_eq!(result.hits[1].text.as_deref(), Some("final"));
+    }
+
+    #[test]
+    fn stops_parsing_the_batch_after_the_first_excess_result() {
+        let mut c = Collector::new(SearchMode::Names, 1);
+        assert!(!c.push(b"/a\0/b\0find: late warning\n/c\0"));
+        let result = c.finish(None);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.warning_count, 0);
+        assert!(result.truncated);
+    }
+
+    #[test]
+    #[ignore = "local parser benchmark"]
+    fn measure_search_collector() {
+        let names = b"/src/file-1\0".repeat(5000);
+        let chunk = [b'x'; 8192];
+        let mut times = Vec::new();
+        for _ in 0..9 {
+            let start = std::time::Instant::now();
+            let mut c = Collector::new(SearchMode::Names, 5000);
+            c.push(&names);
+            assert_eq!(c.finish(None).hits.len(), 5000);
+            times.push(start.elapsed());
+        }
+        times.sort();
+        let mut c = Collector::new(SearchMode::Content, 10);
+        c.push(b"/a\x001:");
+        let mut peak = 0;
+        for _ in 0..256 {
+            c.push(&chunk);
+            peak = peak.max(c.buf.capacity());
+        }
+        eprintln!("5000 names median {:?}, 2 MiB line peak retained buffer capacity {peak} bytes", times[4]);
     }
 
     #[test]

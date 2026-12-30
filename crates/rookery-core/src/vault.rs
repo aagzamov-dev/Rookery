@@ -745,6 +745,159 @@ mod tests {
     }
 
     #[test]
+    fn freshness_rejects_stale_reads_and_writes_with_same_size_and_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = MemPins::default();
+        let mut writer = new_vault(&dir, pins.clone());
+        let id = "identity:a:password";
+        writer.create("test master password").unwrap();
+        writer.set(id, "original").unwrap();
+        let original = fs::metadata(&writer.path).unwrap();
+        let modified = original.modified().unwrap();
+        let mut stale = new_vault(&dir, pins.clone());
+        stale.unlock_master("test master password").unwrap();
+
+        writer.set(id, "replaced").unwrap();
+        File::options()
+            .write(true)
+            .open(&writer.path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let replacement = fs::metadata(&writer.path).unwrap();
+        assert_eq!(replacement.len(), original.len());
+        assert_eq!(replacement.modified().unwrap(), modified);
+        let published = fs::read(&writer.path).unwrap();
+
+        assert!(
+            matches!(stale.lock_current_file(), Err(Error::Other(message)) if message.contains("vault changed"))
+        );
+        assert!(
+            matches!(stale.set(id, "stale"), Err(Error::Other(message)) if message.contains("vault changed"))
+        );
+        assert_eq!(stale.get(id).unwrap().unwrap().as_str(), "original");
+        assert_eq!(fs::read(&writer.path).unwrap(), published);
+        let mut reopened = new_vault(&dir, pins);
+        reopened.unlock_master("test master password").unwrap();
+        assert_eq!(reopened.get(id).unwrap().unwrap().as_str(), "replaced");
+    }
+
+    #[test]
+    fn freshness_blocks_reads_and_writes_while_credential_journal_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = MemPins::default();
+        let mut vault = new_vault(&dir, pins.clone());
+        vault.create("test master password").unwrap();
+        vault.set("identity:a:password", "saved password").unwrap();
+        let published = fs::read(&vault.path).unwrap();
+        let journal = journal_path(&vault.path);
+        let before = vault.file.clone().unwrap();
+        let mut after = before.clone();
+        after.secrets.remove("identity:a:password");
+        let pending = serde_json::to_vec(&CredentialJournal {
+            previous_commit: None,
+            commit: crate::new_id(),
+            before,
+            after_hash: Sha256::digest(serde_json::to_vec_pretty(&after).unwrap()).into(),
+        })
+        .unwrap();
+        fs::write(&journal, &pending).unwrap();
+
+        assert!(
+            matches!(vault.lock_current_file(), Err(Error::Other(message)) if message.contains("credential recovery"))
+        );
+        assert!(
+            matches!(vault.set("identity:b:password", "unsaved"), Err(Error::Other(message)) if message.contains("credential recovery"))
+        );
+        assert!(
+            matches!(Vault::with_pin_store(&vault.path, Box::new(pins)), Err(Error::Other(message)) if message.contains("credential recovery"))
+        );
+        assert!(!vault.has("identity:b:password"));
+        assert_eq!(fs::read(&vault.path).unwrap(), published);
+        assert_eq!(fs::read(&journal).unwrap(), pending);
+
+        fs::remove_file(journal).unwrap();
+        let _profile = vault.lock_current_file().unwrap();
+    }
+
+    // Run this test alone with --ignored --nocapture to measure warm-file latency.
+    #[test]
+    #[ignore = "reports timing for synthetic profiles; run explicitly"]
+    fn benchmark_ssh_vault_freshness() {
+        use std::hint::black_box;
+
+        let key_text = "synthetic key-sized payload\n".repeat(90);
+        let identity_id = |index| format!("00000000-0000-4000-8000-{index:012x}");
+        for identity_count in [10, 100, 1_000] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut vault = new_vault(&dir, MemPins::default());
+            vault.create("test master password").unwrap();
+            vault
+                .atomic(|vault| {
+                    for index in 0..identity_count {
+                        let id = identity_id(index);
+                        if index % 4 == 0 {
+                            vault.set(&format!("identity:{id}:key"), &key_text)?;
+                            vault.set(&format!("identity:{id}:passphrase"), "test passphrase")?;
+                        } else {
+                            vault.set(&format!("identity:{id}:password"), "test password")?;
+                        }
+                        if index % 3 == 0 {
+                            vault.set(&format!("identity:{id}:sudo"), "test sudo password")?;
+                        }
+                        if index % 5 == 0 {
+                            vault
+                                .set(&crate::model::db_secret_id(&id), "test database password")?;
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            println!(
+                "{identity_count} identities, {} secrets, {} bytes",
+                vault.file.as_ref().unwrap().secrets.len(),
+                fs::metadata(&vault.path).unwrap().len(),
+            );
+
+            let password_identity = identity_id(1);
+            let read_credentials = || {
+                for kind in ["password", "key", "passphrase"] {
+                    let id = format!("identity:{password_identity}:{kind}");
+                    black_box(vault.get(&id).unwrap());
+                }
+            };
+            report_latency("freshness guard", || {
+                drop(vault.lock_current_file().unwrap())
+            });
+            report_latency("password credential lookup baseline", read_credentials);
+            report_latency("guard and password credential lookup", || {
+                let _profile = vault.lock_current_file().unwrap();
+                read_credentials();
+            });
+        }
+    }
+
+    fn report_latency(label: &str, operation: impl Fn()) {
+        for _ in 0..10 {
+            operation();
+        }
+        let mut samples: Vec<_> = (0..100)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                operation();
+                start.elapsed()
+            })
+            .collect();
+        samples.sort_unstable();
+        let micros = |percentile: usize| samples[percentile - 1].as_secs_f64() * 1_000_000.0;
+        println!(
+            "  {label}: p50 {:.1} µs, p95 {:.1} µs",
+            micros(50),
+            micros(95)
+        );
+    }
+
+    #[test]
     fn failed_set_keeps_existing_secrets() {
         failed_secret_write(|vault| vault.set("identity:a:password", "replacement"));
     }
