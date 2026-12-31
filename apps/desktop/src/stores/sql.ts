@@ -223,7 +223,11 @@ export const useSql = create<SqlState>((set, get) => ({
       const pending = early.get(ev.query_id) ?? [];
       if (pending.some((event) => event.finished)) return;
       if (pending.length >= MAX_EARLY_EVENTS) {
-        early.set(ev.query_id, [{ ...ev, rows: [], columns: null, error: "Result delivery overflowed; run the query again if safe", notice: null, done: true, finished: false }, { ...ev, rows: [], columns: null, notice: null, finished: true }]);
+        const overflow = { ...ev, rows: [], columns: null, notice: null };
+        early.set(ev.query_id, [
+          { ...overflow, error: "Result delivery overflowed; run the query again if safe", done: true, finished: false },
+          { ...overflow, finished: true },
+        ]);
         return;
       }
       pending.push(ev);

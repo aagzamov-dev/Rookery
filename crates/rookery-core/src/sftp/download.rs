@@ -1,4 +1,5 @@
 use super::*;
+use crate::computer::LocalVersion as Snapshot;
 use sha2::{Digest, Sha256};
 use tokio::fs;
 
@@ -7,15 +8,6 @@ pub(super) fn check_source(initial: &FileAttributes, current: &FileAttributes, b
         return Err(Error::Other("Remote file changed or download was incomplete. Check the source before retrying".into()));
     }
     Ok(())
-}
-
-#[derive(PartialEq)]
-pub(super) struct Snapshot {
-    size: u64,
-    modified: std::time::SystemTime,
-    created: Option<std::time::SystemTime>,
-    #[cfg(any(unix, windows))]
-    identity: (u64, u64),
 }
 
 pub(super) async fn snapshot(path: &Path) -> Result<Option<Snapshot>> {
@@ -27,17 +19,7 @@ pub(super) async fn snapshot(path: &Path) -> Result<Option<Snapshot>> {
     if !meta.is_file() {
         return Err(Error::Other("Download requires a regular file".into()));
     }
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
-    Ok(Some(Snapshot {
-        size: meta.len(),
-        modified: meta.modified()?,
-        created: meta.created().ok(),
-        #[cfg(unix)]
-        identity: (meta.dev(), meta.ino()),
-        #[cfg(windows)]
-        identity: crate::computer::windows_path_id_async(path).await?,
-    }))
+    Ok(Some(Snapshot::at_path(path, &meta).await?))
 }
 
 pub(super) async fn publish(
@@ -51,18 +33,18 @@ pub(super) async fn publish(
     let check = async {
         let staged = snapshot(stage).await?;
         let meta = owned.metadata().await?;
-        #[cfg(unix)]
-        let identity = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
-        };
-        #[cfg(windows)]
-        let identity = crate::computer::windows_file_id(&owned.try_clone().await?.into_std().await)?;
         #[cfg(any(unix, windows))]
-        if staged.as_ref().map(|s| s.identity) != Some(identity) {
-            return Err(Error::Other("Download staging path was replaced".into()));
+        {
+            let Some(version) = staged.as_ref() else { return Err(Error::Other("Download staging path was replaced".into())); };
+            #[cfg(unix)]
+            let matches = version.matches_metadata(&meta);
+            #[cfg(windows)]
+            let matches = version.matches_handle(&owned.try_clone().await?.into_std().await)?;
+            if !matches {
+                return Err(Error::Other("Download staging path was replaced".into()));
+            }
         }
-        if staged.as_ref().map(|s| s.size) != Some(meta.len()) {
+        if staged.as_ref().map(|s| s.bytes) != Some(meta.len()) {
             return Err(Error::Other("Download staging size changed".into()));
         }
         let mut file = fs::File::open(stage).await?;

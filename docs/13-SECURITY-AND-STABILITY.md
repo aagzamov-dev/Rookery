@@ -303,9 +303,21 @@ To repeat the backup checks, use an empty disposable `rookery_backup_test` datab
 
 **Windows file identity.** The first M6 CI run showed that a replacement could share the original file’s timestamps and be removed during backup cleanup or deletion. Windows now compares the volume serial number and file index from open handles for backups and SFTP downloads. The download regression also checks a replacement containing identical bytes.
 
+### M7 — Shared file checks and SQL safeguards
+
+**Local files.** SFTP downloads and SQL backups now use the same local file version in `computer.rs`. The version records size, modification and creation times, and the platform file ID. Backup cleanup checks ownership even after writing changes the file size. Downloads still check the destination’s full version before publishing. Remote upload checks and cancellation remain separate because the server can complete a request after the client loses its reply.
+
+**SQL.** The connection now selects the rollback statement for toolbar actions, failed edits and read-only recovery. MySQL and MariaDB still suppress transaction chaining and connection release. Queries and cell edits share the client timeout, which expires two seconds after the configured server timeout. The desktop store clears rows, columns and notices from both overflow events before reporting the error and finishing the run. The regression test checks that late chunks cannot repopulate it.
+
+**Scope.** The Tauri commands already delegate to core and share password resolution. Session revisions and job snapshots have different ordering rules. These paths, the public commands and the stored data format are unchanged.
+
+**Verification on macOS.** All 534 core tests selected by the locked run passed. Passwordless SSH, five SSH recovery checks, four Tauri tests and 434 desktop tests also passed. Typechecking, command coverage, generated binding comparison, source-map checks and both the production frontend and native debug builds passed. Vite still warns about large chunks.
+
+Both live OpenSSH tests passed, including interrupted SFTP transfers, staging-file replacement and lost publication replies. Nine direct SQL tests passed. Native backup and restore verified the restored rows on PostgreSQL 16.16, MySQL 8.0.46 and MariaDB 11.4.14. PostgreSQL backup and restore through SSH and cancellation during a partial import also passed. Independent review identified an unnecessary Windows metadata lookup during backup deletion. The final code reuses the open handle. Native Windows and Linux runs remain outstanding.
+
 ### Remaining work
 
-- Verify native shutdown and M6 filesystem behavior on Linux and Windows.
+- Verify native shutdown and the M6–M7 filesystem checks on Linux and Windows.
 - Verify interrupted release recovery with mocked assets before publishing.
 
 ## Phase 5 — UI and UX

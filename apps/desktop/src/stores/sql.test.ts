@@ -17,10 +17,14 @@ describe("SQL result lifecycle", () => {
     expect(useSql.getState().runs.early.sets[0].rows).toEqual([["1"]]);
   });
   it("marks overflowing early delivery incomplete and ignores late chunks", () => {
-    for (let i = 0; i < 100; i++) useSql.getState().onResult({ ...event("overflow"), notice: "server notice" });
+    const columns = [{ name: "value", type_name: "integer", numeric: true }];
+    for (let i = 0; i < 100; i++) useSql.getState().onResult({ ...event("overflow"), columns, notice: "server notice" });
     start("overflow");
     const run = useSql.getState().runs.overflow;
     expect(run.finished).toBe(true);
+    expect(run.notices).toEqual([]);
+    expect(run.sets).toHaveLength(1);
+    expect(run.sets[0]).toMatchObject({ done: true, columns: null, rows: [] });
     expect(run.sets[0].error).toContain("overflowed");
     useSql.getState().onResult(event("overflow"));
     expect(useSql.getState().runs.overflow.sets[0].rows).toEqual([]);

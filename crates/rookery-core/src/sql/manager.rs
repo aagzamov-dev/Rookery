@@ -89,6 +89,14 @@ impl Conn {
         }
     }
 
+    // MySQL completion_type can otherwise chain a new transaction or disconnect.
+    fn rollback_sql(&self) -> &'static str {
+        match self {
+            Conn::My(..) => "ROLLBACK AND NO CHAIN NO RELEASE",
+            Conn::Pg(_) => "ROLLBACK",
+        }
+    }
+
     async fn transaction_open(&mut self, kind: Kind, was_open: bool, chain: bool, cut: bool) -> Result<bool> {
         match self {
             Conn::Pg(_) => Ok(match kind {
@@ -285,6 +293,17 @@ enum Route {
     Direct,
     /// Through the saved server with this id.
     Ssh(String),
+}
+
+impl Session {
+    fn query_watchdog(&self, timeout_s: u32) -> Option<QueryWatchdog> {
+        // Client-side watchdog on top of the server's statement timeout.
+        let cancel = self.cancel.lock().clone()?;
+        Some(QueryWatchdog(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(u64::from(timeout_s) + 2)).await;
+            cancel.cancel().await;
+        })))
+    }
 }
 
 struct QueryWatchdog(tokio::task::JoinHandle<()>);
@@ -932,13 +951,7 @@ impl SqlManager {
                 }
             }
 
-            // Client-side watchdog on top of the server's statement timeout.
-            let watchdog = sess.cancel.lock().clone().map(|c| {
-                QueryWatchdog(tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(u64::from(timeout_s) + 2)).await;
-                    c.cancel().await;
-                }))
-            });
+            let watchdog = sess.query_watchdog(timeout_s);
             let res = conn.exec(text, info.kind == Kind::Read, &mut sink).await;
             drop(watchdog);
             for note in conn.take_notices() {
@@ -1043,9 +1056,8 @@ impl SqlManager {
             let (sql, kind) = match (action, &*conn) {
                 (TxAction::Begin, _) => ("BEGIN", Kind::Begin),
                 (TxAction::Commit, Conn::My(..)) => ("COMMIT AND NO CHAIN NO RELEASE", Kind::Commit),
-                (TxAction::Rollback, Conn::My(..)) => ("ROLLBACK AND NO CHAIN NO RELEASE", Kind::Rollback),
                 (TxAction::Commit, _) => ("COMMIT", Kind::Commit),
-                (TxAction::Rollback, _) => ("ROLLBACK", Kind::Rollback),
+                (TxAction::Rollback, _) => (conn.rollback_sql(), Kind::Rollback),
             };
             if let Err(e) = conn.tx(sql).await {
                 if matches!(conn, Conn::Pg(_)) {
@@ -1124,11 +1136,7 @@ impl SqlManager {
         };
         if pending {
             if open {
-                let rollback = match conn {
-                    Conn::My(..) => "ROLLBACK AND NO CHAIN NO RELEASE",
-                    Conn::Pg(_) => "ROLLBACK",
-                };
-                conn.tx(rollback).await.map_err(|e| Error::Other(e.message))?;
+                conn.tx(conn.rollback_sql()).await.map_err(|e| Error::Other(e.message))?;
                 if conn.transaction_open(Kind::Rollback, true, false, false).await? {
                     return Err(Error::Other("Could not close the chained transaction before restoring read-only mode".into()));
                 }
@@ -1301,10 +1309,7 @@ impl SqlManager {
                 None
             };
             let timeout_s = sess.params.lock().timeout_s;
-            let watchdog = sess.cancel.lock().clone().map(|c| QueryWatchdog(tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(u64::from(timeout_s) + 2)).await;
-                c.cancel().await;
-            })));
+            let watchdog = sess.query_watchdog(timeout_s);
             let result = match conn {
                 Conn::Pg(c) => c.update_cell(&plan).await,
                 Conn::My(c, _) => c.update_cell(&plan).await,
@@ -1319,8 +1324,7 @@ impl SqlManager {
             let cleanup = if let Some(name) = savepoint {
                 conn.finish_savepoint(&name, result.is_err()).await
             } else if result.is_err() {
-                let rollback = if engine == DbEngine::Mysql { "ROLLBACK AND NO CHAIN NO RELEASE" } else { "ROLLBACK" };
-                conn.tx(rollback).await
+                conn.tx(conn.rollback_sql()).await
             } else {
                 Ok(())
             };

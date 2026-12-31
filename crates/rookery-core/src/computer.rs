@@ -11,13 +11,13 @@ pub const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
 // Windows can reuse the creation time when a file is replaced at the same path.
 #[cfg(windows)]
-pub(crate) fn windows_file_id(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+fn windows_file_id(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
     let info = winapi_util::file::information(file)?;
     Ok((info.volume_serial_number(), info.file_index()))
 }
 
 #[cfg(windows)]
-pub(crate) fn windows_path_id(path: &Path) -> std::io::Result<(u64, u64)> {
+fn windows_path_id(path: &Path) -> std::io::Result<(u64, u64)> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -35,10 +35,78 @@ pub(crate) fn windows_path_id(path: &Path) -> std::io::Result<(u64, u64)> {
 }
 
 #[cfg(windows)]
-pub(crate) async fn windows_path_id_async(path: &Path) -> std::io::Result<(u64, u64)> {
+async fn windows_path_id_async(path: &Path) -> std::io::Result<(u64, u64)> {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || windows_path_id(&path))
         .await.map_err(std::io::Error::other)?
+}
+
+#[derive(PartialEq)]
+pub(crate) struct LocalVersion {
+    pub(crate) bytes: u64,
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+    #[cfg(any(unix, windows))]
+    identity: (u64, u64),
+}
+
+impl LocalVersion {
+    pub(crate) async fn at_path(_path: &Path, meta: &std::fs::Metadata) -> Result<Self> {
+        Self::from_metadata(
+            meta,
+            #[cfg(windows)]
+            windows_path_id_async(_path).await?,
+        )
+    }
+
+    pub(crate) fn from_file(file: &std::fs::File) -> Result<Self> {
+        Self::from_metadata(
+            &file.metadata()?,
+            #[cfg(windows)]
+            windows_file_id(file)?,
+        )
+    }
+
+    fn from_metadata(meta: &std::fs::Metadata, #[cfg(windows)] identity: (u64, u64)) -> Result<Self> {
+        if !meta.is_file() { return Err(Error::Other("Expected a regular file".into())); }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            bytes: meta.len(),
+            modified: meta.modified()?,
+            created: meta.created().ok(),
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino()),
+            #[cfg(windows)]
+            identity,
+        })
+    }
+
+    pub(crate) fn at_path_sync(path: &Path) -> Result<Self> {
+        Self::from_metadata(
+            &std::fs::symlink_metadata(path)?,
+            #[cfg(windows)]
+            windows_path_id(path)?,
+        )
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn matches_metadata(&self, meta: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        self.identity == (meta.dev(), meta.ino())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn matches_handle(&self, file: &std::fs::File) -> Result<bool> {
+        Ok(self.identity == windows_file_id(file)?)
+    }
+
+    pub(crate) fn same_file(&self, other: &Self) -> bool {
+        #[cfg(any(unix, windows))]
+        { self.identity == other.identity && self.created == other.created }
+        #[cfg(not(any(unix, windows)))]
+        { self.created.is_some() && self.created == other.created }
+    }
 }
 
 pub fn display(path: &Path) -> String {
