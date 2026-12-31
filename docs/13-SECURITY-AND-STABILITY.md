@@ -315,10 +315,20 @@ To repeat the backup checks, use an empty disposable `rookery_backup_test` datab
 
 Both live OpenSSH tests passed, including interrupted SFTP transfers, staging-file replacement and lost publication replies. Nine direct SQL tests passed. Native backup and restore verified the restored rows on PostgreSQL 16.16, MySQL 8.0.46 and MariaDB 11.4.14. PostgreSQL backup and restore through SSH and cancellation during a partial import also passed. Independent review identified an unnecessary Windows metadata lookup during backup deletion. The final code reuses the open handle. Native Windows and Linux runs remain outstanding.
 
-### Remaining work
+**Follow-up CI.** [M7 on main](https://github.com/aagzamov-dev/Rookery/actions/runs/52942135736) passed on Windows, Ubuntu and macOS, including the file replacement tests. The Ubuntu job exercised last-window shutdown on an isolated desktop. The SQL integration job also passed.
 
-- Verify native shutdown and the M6–M7 filesystem checks on Linux and Windows.
-- Verify interrupted release recovery with mocked assets before publishing.
+### M8 — Release recovery with mocked assets
+
+**Uploads.** Builders reuse matching files after lost responses. They check reported sizes and SHA-256 digests when available and confirm that the uploaded file IDs still match before marking a platform ready. Combining duplicate drafts uses the same ID check.
+
+**Publication.** A missing platform marker could allow an empty draft to go public. A replaced installer could also leave a receipt pointing to the old file. The publisher now requires each completed platform on the canonical release, reads back the update manifests and checks file IDs before writing receipts and again before making the release public. If a public manifest replacement fails, it tries to restore the previous version without overwriting a completed replacement. See [recovery steps and offline tests](06-AUTO-UPDATE.md#recovering-an-interrupted-release).
+
+**Local verification.** All 60 tests passed on macOS. The 49 mock release tests cover partial uploads, lost replies, invalid metadata, competing writes, platform fallbacks and recovery. Four tests exercised the locked Rust verifier with disposable signing keys. Seven tests covered website downloads and the download page. No GitHub release, production signing key or real installer was used.
+
+### Remaining verification
+
+- Confirm native last-window shutdown on Windows. The hosted Windows job covers core and command tests.
+- GitHub release operations are separate requests. An outage or terminated runner can still require a retry. The mock tests cannot confirm live service timing or installation on each target system.
 
 ## Phase 5 — UI and UX
 

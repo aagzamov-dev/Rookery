@@ -141,6 +141,25 @@ The trusted publisher builds the locked helper in `.github/verify-update`. It ch
 
 A GitHub asset in the `starter` state is incomplete. Builders can retry incomplete markers. Invalid completed markers and mismatched signatures stop publication. A publisher run reads each distinct signed updater asset it reconciles, which increases download time for older releases.
 
+When GitHub supplies a size or SHA-256 digest, the release scripts compare it with the bytes sent on upload and the binary or signature bytes read back. Older assets can lack digests. The publisher still verifies signed packages. Builders reuse matching uploads and check the asset IDs again before marking a platform ready. The publisher applies the same identity check when combining drafts.
+
 For versions after 1.4.1 the publisher rejects multiple uploaded installer choices for a ready target, including files outside the build marker. The builder writes a ready marker when uploads finish. After verifying the canonical copies, the publisher writes a separate receipt whose name includes the version, installer filename and GitHub IDs of the installer and its signature. A late platform can join a public release only after this verification step enables its website link.
 
 On page load, history restoration and every ordinary download or retry click, the download page checks fresh release metadata for an uploaded platform marker, a single installer per format, an uploaded signature and a matching receipt. If these are missing or ambiguous, it tries the previous stable build. If fetching metadata fails or takes longer than ten seconds, downloads fall back to GitHub Releases. Opening a link in another tab or copying its address also uses GitHub Releases. The publisher verifies the bytes. The receipt records workflow completion and relies on trusted release write access. It does not independently authenticate a manual download or prevent someone with release write access from replacing files.
+
+### Recovering an interrupted release
+
+1. If a platform upload stopped before its ready marker, retry that platform on the original tag. A retry can replace an incomplete build. Leave other platforms and the shared release in place.
+2. If the platform is ready but publication stopped, rerun **Publish release** on the default branch. The publisher checks that the expected update manifests are visible and match their intended contents before writing installer receipts or making the draft public. A lost response may mean the write already succeeded. The next run reuses matching assets.
+3. If the bytes, signature, version or commit conflict, stop and investigate the original build and release assets. Retrying cannot make inconsistent files trustworthy. Keep the tag fixed and preserve completed builds.
+
+GitHub manifest replacement uses a delete followed by an upload. If replacement fails on a public release and the name is free, the publisher tries to restore the previous manifest and still reports the failure. An outage, a leftover starter asset or a terminated runner can leave the endpoint unavailable until a successful retry. Check the affected platform manifest and the legacy `latest.json` after recovery.
+
+### Offline release checks
+
+With the Node dependencies installed and the locked Cargo dependencies cached, run these commands from the repository root. The tests use a mock GitHub API, temporary files and disposable signing keys.
+
+```sh
+cargo build --offline --locked --release --manifest-path .github/verify-update/Cargo.toml
+node --test .github/scripts/release.test.cjs .github/scripts/verify.test.cjs site/downloads.test.cjs .github/scripts/download-page.test.mjs
+```

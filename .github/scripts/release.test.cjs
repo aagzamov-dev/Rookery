@@ -1,5 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -217,6 +218,22 @@ test('three draft race publishes only the earliest draft even when list order di
   assert.equal(first.make_latest, 'false');
   assert.equal(first.assets.filter((a) => /^ready-/.test(a.name)).length, 3);
 });
+test('consolidation refuses a replaced installer before copying readiness', async () => {
+  const current = release(1, '1.5.0', []);
+  const github = mockApi([current, release(2, '1.5.0', ['windows'])]);
+  const send = github.rest.repos.uploadReleaseAsset;
+  github.rest.repos.uploadReleaseAsset = async input => {
+    const response = await send(input);
+    if (input.name.endsWith('.sig')) {
+      const installer = current.assets.shift();
+      await send({ ...input, name: installer.name, data: Buffer.from('another build') });
+    }
+    return response;
+  };
+  await assert.rejects(publish({ github, context }), /Conflicting release asset before readiness/);
+  assert.equal(current.draft, true);
+  assert(!current.assets.some(a => a.name === 'ready-windows.json'));
+});
 test('partial platform copy is idempotently completed and readiness is written last', async () => {
   const canonical = release(1, '1.3.0', ['ubuntu'], false), windows = release(2, '1.3.0', ['windows']);
   canonical.assets.push({ ...windows.assets.find((a) => a.name.endsWith('.exe')) });
@@ -272,6 +289,110 @@ test('binary consolidation accepts ArrayBuffer responses from Octokit', async ()
   await publish({ github, context });
   assert(canonical.assets.some((a) => a.name === 'ready-windows.json'));
 });
+function windowsBuilder(t) {
+  const current = release(1, '1.5.0', []);
+  const github = mockApi([current]);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rookery-builder-'));
+  t.after(() => fs.rmSync(dir, { recursive: true }));
+  const exe = path.join(dir, 'Rookery_1_x64-setup.exe');
+  fs.writeFileSync(exe, 'installer');
+  fs.writeFileSync(exe + '.sig', 'signed');
+  const run = () => upload({ github, context: { repo, sha: current.target_commitish, ref: 'refs/tags/v1.5.0' },
+    platform: 'windows', releaseId: current.id, artifactPaths: JSON.stringify([exe]) });
+  return { current, github, exe, run };
+}
+
+test('builder retries preserve accepted files after a lost binary or marker response', async (t) => {
+  for (const lost of ['Rookery_1_x64-setup.exe', 'ready-windows.json']) {
+    const { current, github, run } = windowsBuilder(t);
+    const send = github.rest.repos.uploadReleaseAsset;
+    github.rest.repos.uploadReleaseAsset = async (input) => {
+      const reply = await send(input);
+      if (input.name === lost) throw new Error('response lost');
+      return reply;
+    };
+    await assert.rejects(run(), /response lost/);
+    const accepted = current.assets.find((asset) => asset.name === lost);
+    github.rest.repos.uploadReleaseAsset = send;
+    await run();
+    assert(current.assets.includes(accepted));
+    assert.equal(github.calls.filter(([action]) => action === 'delete').length, 0);
+    assert.equal(current.assets.length, 3);
+  }
+});
+
+test('builder refuses differing installer bytes after platform completion', async (t) => {
+  const { github, exe, run } = windowsBuilder(t);
+  await run();
+  const before = github.calls.length;
+  fs.writeFileSync(exe, 'different');
+  await assert.rejects(run(), /Conflicting/);
+  assert.equal(github.calls.length, before);
+});
+
+test('builder preserves a competing completed platform before replacing a partial build', async (t) => {
+  const { current, github, exe, run } = windowsBuilder(t);
+  await run();
+  const ready = current.assets.pop();
+  const before = github.calls.length;
+  const list = github.paginate;
+  let reads = 0;
+  github.paginate = async (...args) => {
+    if (++reads === 2) current.assets.push(ready);
+    return list(...args);
+  };
+  fs.writeFileSync(exe, 'different');
+  await assert.rejects(run(), /Conflicting/);
+  assert.equal(github.calls.length, before);
+});
+
+test('builder refuses a wrong upload digest before marking a platform ready', async (t) => {
+  const { current, github, run } = windowsBuilder(t);
+  const send = github.rest.repos.uploadReleaseAsset;
+  github.rest.repos.uploadReleaseAsset = async input => {
+    const { data } = await send(input);
+    return { data: { ...data, digest: 'sha256:' + '0'.repeat(64) } };
+  };
+  await assert.rejects(run(), /digest mismatch/);
+  assert.deepEqual(current.assets.map(a => a.name), ['Rookery_1_x64-setup.exe']);
+  github.rest.repos.uploadReleaseAsset = send;
+  await run();
+  assert.equal(current.assets.at(-1).name, 'ready-windows.json');
+});
+
+test('builder stops before readiness when an upload response reports a starter', async (t) => {
+  const { current, github, run } = windowsBuilder(t);
+  const send = github.rest.repos.uploadReleaseAsset;
+  github.rest.repos.uploadReleaseAsset = async (input) => {
+    const response = await send(input);
+    if (input.name.endsWith('.exe')) response.data.state = 'starter';
+    return response;
+  };
+  await assert.rejects(run(), /upload|Incomplete/i);
+  assert.equal(current.assets.length, 1);
+  github.rest.repos.uploadReleaseAsset = send;
+  await run();
+  assert.equal(current.assets.at(-1).name, 'ready-windows.json');
+});
+
+test('builder never marks a same-name replacement ready after the signature is accepted', async (t) => {
+  const { current, github, run } = windowsBuilder(t);
+  const send = github.rest.repos.uploadReleaseAsset;
+  github.rest.repos.uploadReleaseAsset = async (input) => {
+    const reply = await send(input);
+    if (input.name.endsWith('.sig')) {
+      const installer = current.assets.shift();
+      await send({ ...input, name: installer.name, data: Buffer.from('another build') });
+    }
+    return reply;
+  };
+  await assert.rejects(run(), /Conflicting/);
+  assert(!current.assets.some((asset) => asset.name === 'ready-windows.json'));
+  github.rest.repos.uploadReleaseAsset = send;
+  await run();
+  assert.equal(current.assets.at(-1).name, 'ready-windows.json');
+});
+
 test('an interrupted starter upload can be retried before its platform is completed', async () => {
   const canonical = release(1, '1.3.0', ['ubuntu'], false), windows = release(2, '1.3.0', ['windows']);
   const exe = windows.assets.find((a) => a.name.endsWith('.exe')).name;
@@ -389,6 +510,25 @@ test('a completed marker referencing a starter signature cannot publish', async 
   assert.equal(github.calls.length, 0);
 });
 
+test('publisher rejects wrong asset digests and sizes before writing, then accepts corrected metadata', async () => {
+  for (const [platform, suffix] of [['windows', '.exe'], ['macos', '.dmg'], ['ubuntu', '.deb.sig']]) {
+    const current = release(1, '1.5.0', [platform]);
+    const github = mockApi([current]);
+    const asset = current.assets.find(a => a.name.endsWith(suffix));
+    const bytes = github.files.get(asset.id);
+    asset.digest = 'sha256:' + '0'.repeat(64);
+    await assert.rejects(publish({ github, context }), /digest mismatch/);
+    asset.digest = 'sha256:' + createHash('sha256').update(bytes).digest('hex');
+    asset.size = bytes.length + 1;
+    await assert.rejects(publish({ github, context }), /size mismatch/);
+    assert.deepEqual(github.calls, []);
+    assert.equal(current.draft, true);
+    asset.size = bytes.length;
+    await publish({ github, context });
+    assert.equal(current.draft, false);
+  }
+});
+
 test('publisher checks actual update bytes before mutating a release', async () => {
   const current = release(1, '1.5.0', ['windows']);
   const github = mockApi([current]);
@@ -466,4 +606,195 @@ test('the website waits for the publisher to verify a late platform on a public 
     assert.equal(downloads().mac.version, '1.4.1');
     asset.id = saved;
   }
+});
+
+test('a disappearing platform cannot publish an empty release or regress to a fallback', async () => {
+  for (const platforms of [['windows'], ['windows', 'macos']]) {
+    const current = release(1, '1.5.0', platforms);
+    const github = mockApi([current]);
+    const list = github.paginate;
+    let reads = 0;
+    github.paginate = async (method, input) => {
+      const result = await list(method, input);
+      return method === 'assets' && ++reads === 2 ? result.filter(a => a.name !== 'ready-windows.json') : result;
+    };
+    await assert.rejects(publish({ github, context }), /platform not visible/);
+    assert.deepEqual(github.calls, []);
+    assert.equal(current.draft, true);
+    await publish({ github, context });
+    assert.equal(current.draft, false);
+    assert.ok(assetIds(current).has('latest-windows-x86_64.json'));
+  }
+});
+
+test('publication refuses changed release files while writing manifests', async () => {
+  for (const suffix of ['.dmg', '.app.tar.gz', '.dmg.sig', 'ready-macos.json']) {
+    const current = release(1, '1.5.0', ['macos']);
+    const github = mockApi([current]);
+    const upload = github.rest.repos.uploadReleaseAsset;
+    github.rest.repos.uploadReleaseAsset = async input => {
+      const response = await upload(input);
+      if (input.name === 'latest-darwin-aarch64.json') {
+        const file = current.assets.find(a => a.name.endsWith(suffix));
+        current.assets = current.assets.map(a => a === file ? { ...a, id: 999 } : a);
+      }
+      return response;
+    };
+    await assert.rejects(publish({ github, context }), /changed before publication/);
+    assert.equal(current.draft, true);
+    assert(!github.calls.some(([action, , name]) => action === 'upload' && !name.startsWith('latest')));
+  }
+});
+
+test('publication waits for visible manifests before enabling installers and retries safely', async () => {
+  const current = release(1, '1.4.2', ['windows']);
+  const github = mockApi([current]);
+  const upload = github.rest.repos.uploadReleaseAsset;
+  const name = 'latest-windows-x86_64.json';
+  github.rest.repos.uploadReleaseAsset = async input => {
+    const response = await upload(input);
+    if (input.name === name) current.assets = current.assets.filter(asset => asset.name !== name);
+    return response;
+  };
+  await assert.rejects(publish({ github, context }), /not visible/);
+  assert.equal(current.draft, true);
+  github.rest.repos.uploadReleaseAsset = upload;
+  await publish({ github, context });
+  assert.equal(current.draft, false);
+  assert.equal(current.assets.filter(asset => asset.name === name).length, 1);
+});
+
+function assetIds(r) {
+  const ids = new Map(r.assets.map(asset => [asset.name, asset.id]));
+  assert.equal(ids.size, r.assets.length, 'duplicate asset names');
+  return ids;
+}
+
+test('lost publication response retries without promoting the older tag', async () => {
+  const current = release(1, '1.4.2', ['windows']);
+  const newer = release(2, '1.4.3', ['windows']);
+  const github = mockApi([current, newer]);
+  const update = github.rest.repos.updateRelease;
+  github.rest.repos.updateRelease = async input => {
+    await update(input);
+    throw new Error('lost publication response');
+  };
+  await assert.rejects(publish({ github, context }), /lost publication response/);
+  assert.equal(current.draft, false);
+  const before = assetIds(current);
+  newer.draft = false;
+  github.rest.repos.updateRelease = update;
+  await publish({ github, context });
+  assert.equal(current.make_latest, 'false');
+  assert.equal(newer.make_latest, 'true');
+  assert.deepEqual(assetIds(current), before);
+});
+
+for (const state of ['absent', 'starter']) test(`a late platform restores the fallback when the manifest is ${state}`, async () => {
+  const current = release(2, '1.4.2', ['windows'], false);
+  const previous = release(1, '1.4.1', ['windows', 'macos'], false);
+  const github = mockApi([current, previous]);
+  await publish({ github, context });
+  addPlatform(github, current, 'macos');
+  const before = assetIds(current);
+  const name = 'latest-darwin-aarch64.json';
+  const fallback = github.files.get(before.get(name));
+  assert.equal(fallback.version, '1.4.1');
+  const upload = github.rest.repos.uploadReleaseAsset;
+  github.rest.repos.uploadReleaseAsset = async input => {
+    if (input.release_id === current.id && input.name === name && JSON.parse(input.data).version === '1.4.2') {
+      if (state === 'starter') {
+        const { data } = await upload(input);
+        data.state = 'starter';
+        github.files.delete(data.id);
+      }
+      throw new Error('replacement interrupted');
+    }
+    return upload(input);
+  };
+  await assert.rejects(publish({ github, context }), /replacement interrupted/);
+  assert.equal(current.draft, false);
+  assert.deepEqual(github.files.get(assetIds(current).get(name)), fallback);
+  assert.deepEqual(current.assets.filter(a => !before.has(a.name)), []);
+  github.rest.repos.uploadReleaseAsset = upload;
+  await publish({ github, context });
+  const after = assetIds(current);
+  for (const [file, id] of before) {
+    if (!file.startsWith('latest-darwin') && file !== 'latest.json') assert.equal(after.get(file), id);
+  }
+  const combined = github.files.get(after.get('latest.json'));
+  assert.equal(combined.version, '1.4.2');
+  for (const target of ['windows-x86_64', 'darwin-aarch64', 'darwin-x86_64']) {
+    const manifest = github.files.get(after.get(`latest-${target}.json`));
+    assert.equal(manifest.version, combined.version);
+    assert.deepEqual(manifest.platforms[target], combined.platforms[target]);
+  }
+  assert.ok(after.size > before.size);
+});
+
+for (const state of ['uploaded', 'starter']) test(`a lost response preserves an accepted manifest first seen as ${state}`, async () => {
+  const current = release(2, '1.4.2', ['windows'], false);
+  const github = mockApi([current, release(1, '1.4.1', ['macos'], false)]);
+  await publish({ github, context });
+  addPlatform(github, current, 'macos');
+  const name = 'latest-darwin-aarch64.json';
+  const upload = github.rest.repos.uploadReleaseAsset;
+  let acceptedId;
+  github.rest.repos.uploadReleaseAsset = async input => {
+    const response = await upload(input);
+    if (input.release_id === current.id && input.name === name) {
+      acceptedId = response.data.id;
+      throw new Error('lost manifest response');
+    }
+    return response;
+  };
+  const list = github.paginate;
+  let pending = state === 'starter';
+  github.paginate = async (method, input) => {
+    const result = await list(method, input);
+    if (!pending || !acceptedId || method !== 'assets') return result;
+    pending = false;
+    return result.map(a => a.id === acceptedId ? { ...a, state: 'starter' } : a);
+  };
+  await assert.rejects(publish({ github, context }), /lost manifest response/);
+  const accepted = assetIds(current).get(name);
+  assert.equal(accepted, acceptedId);
+  assert.equal(github.files.get(accepted).version, '1.4.2');
+  github.rest.repos.uploadReleaseAsset = upload;
+  await publish({ github, context });
+  assert.equal(assetIds(current).get(name), accepted);
+});
+
+test('a signature replaced during the receipt write blocks draft promotion', async () => {
+  const current = release(1, '1.5.0', ['windows']);
+  const github = mockApi([current]);
+  const upload = github.rest.repos.uploadReleaseAsset;
+  github.rest.repos.uploadReleaseAsset = async input => {
+    const response = await upload(input);
+    if (github.files.get(response.data.id).installer) {
+      current.assets = current.assets.map(a => a.name.endsWith('.sig') ? { ...a, id: 999 } : a);
+    }
+    return response;
+  };
+  await assert.rejects(publish({ github, context }), /changed before publication/);
+  assert.equal(current.draft, true);
+  assert(!github.calls.some(([action]) => action === 'update'));
+});
+
+test('a lost installer receipt response reuses the accepted receipt on retry', async () => {
+  const current = release(1, '1.4.2', ['windows']);
+  const github = mockApi([current]);
+  const upload = github.rest.repos.uploadReleaseAsset;
+  github.rest.repos.uploadReleaseAsset = async input => {
+    const response = await upload(input);
+    if (github.files.get(response.data.id).installer) throw new Error('lost receipt response');
+    return response;
+  };
+  await assert.rejects(publish({ github, context }), /lost receipt response/);
+  assert.equal(current.draft, true);
+  const before = assetIds(current);
+  github.rest.repos.uploadReleaseAsset = upload;
+  await publish({ github, context });
+  assert.deepEqual(assetIds(current), before);
+  assert.equal(current.draft, false);
 });
