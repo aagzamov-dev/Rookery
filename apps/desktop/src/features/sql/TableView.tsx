@@ -11,7 +11,7 @@ import type { SortKey } from "../../ipc/bindings/SortKey";
 import type { TableDetail } from "../../ipc/bindings/TableDetail";
 import type { TableInfo } from "../../ipc/bindings/TableInfo";
 import type { TableQuery } from "../../ipc/bindings/TableQuery";
-import { useSql } from "../../stores/sql";
+import { useSql, type SqlSessionMeta } from "../../stores/sql";
 import { useContextMenu, type MenuItem } from "../../ui/ContextMenu";
 import { bytes } from "../../ui/format";
 import { Button, IconButton, Select } from "../../ui/primitives";
@@ -123,6 +123,12 @@ export function TableView(p: Props) {
 
 // ------------------------------------------------------------------- Data
 
+type TransactionStatus = Pick<SqlSessionMeta, "txOpen" | "txRows">;
+
+export function invalidateTableRows(previous?: TransactionStatus, current?: TransactionStatus) {
+  return !!previous?.txOpen && (!current?.txOpen || current.txRows < previous.txRows);
+}
+
 function DataPane(p: Props & { detail: TableDetail | null }) {
   const layoutKey = `${p.connKey}|${p.schema}.${p.table}`;
   const layout = useTableLayouts((s) => s.layouts[layoutKey]) ?? EMPTY_LAYOUT;
@@ -154,7 +160,7 @@ function DataPane(p: Props & { detail: TableDetail | null }) {
   const loading = !!queryId;
   const colsMenu = useContextMenu();
   const meta = useSql((s) => s.sessions[p.sessionId]);
-  const wasInTx = useRef(meta?.txOpen ?? false);
+  const previousSession = useRef(meta);
 
   // A foreign-key jump into an already open tab replaces the filters.
   const nonce = p.initialFilter?.nonce;
@@ -200,6 +206,12 @@ function DataPane(p: Props & { detail: TableDetail | null }) {
     [p.sessionId, query, rows.length, layout.pageSize],
   );
 
+  // A chained rollback or savepoint rollback can undo edits while the transaction stays open.
+  useEffect(() => {
+    if (invalidateTableRows(previousSession.current, meta)) loadedKey.current = null;
+    previousSession.current = meta;
+  }, [meta]);
+
   // Load when the Data tab is shown, and again whenever filters / sort / page size change.
   const key = JSON.stringify(query(0));
   const loadedKey = useRef<string | null>(null);
@@ -208,7 +220,7 @@ function DataPane(p: Props & { detail: TableDetail | null }) {
     loadedKey.current = key;
     void load(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [p.visible, p.requestsActive, key, loading]);
+  }, [p.visible, p.requestsActive, key, loading, meta?.txOpen, meta?.txRows]);
 
   // A page finished: take its rows and free the run.
   useEffect(() => {
@@ -227,13 +239,6 @@ function DataPane(p: Props & { detail: TableDetail | null }) {
   }, [run?.finished, queryId, run, append]);
 
   const names = useMemo(() => columns.map((c) => c.name), [columns]);
-  useEffect(() => {
-    const ended = wasInTx.current && !meta?.txOpen;
-    wasInTx.current = meta?.txOpen ?? false;
-    if (!ended) return;
-    loadedKey.current = null;
-    if (p.visible && p.requestsActive !== false && !loading) { loadedKey.current = key; void load(false); }
-  }, [meta?.txOpen, p.visible, p.requestsActive, loading, key, load]);
   const editReason = (row: (string | null)[], column: string) => {
     if (!meta || meta.readOnly) return "Read-only: enable Edit mode in the connection toolbar to change values.";
     if (loading) return "Wait for the table to finish loading.";

@@ -118,7 +118,8 @@ export function classifySql(stmts: Stmt[], dialect: "postgres" | "mysql"): Risk 
     const f = tokens[0];
     const commandIndex = f === "WITH" ? afterCtes(tokens) : 0;
     const command = tokens[commandIndex];
-    const temporaryTable = (f === "CREATE" || f === "DROP") && tokens[1] === "TEMPORARY" && tokens[2] === "TABLE";
+    const prefix = f === "CREATE" && tokens[1] === "OR" && tokens[2] === "REPLACE" ? 3 : 1;
+    const temporaryTable = (f === "CREATE" || f === "DROP") && tokens[prefix] === "TEMPORARY" && tokens[prefix + 1] === "TABLE";
     if (k === "write" || k === "ddl") writes = true;
     if (k === "ddl" && dialect === "mysql" && !temporaryTable) mysqlDdl = true;
     if (f === "WITH" && k === "write") {

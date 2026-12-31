@@ -273,9 +273,21 @@ The locked suite passed 520 core tests, the passwordless integration test, five 
 
 **SQL backup audit.** Database file jobs use a single slot and a separate cancellation channel. Tests cover repeated, mismatched and stale cancellation requests and cancellation on lock. The existing status calculation reads the cancel flag after the operation returns. A request in that interval could label a completed job cancelled. This timing case was not reproduced against a live database. Keep it separate from transfer shutdown and verify the final outcome before changing status rules.
 
+### M5 — SQL transaction state
+
+The SQL editor, transaction buttons and cell edits share the session’s pending row count. Rolling back to a named savepoint restores its count. A chained commit or rollback starts a fresh count and clears the previous transaction from the review. PostgreSQL keeps pending changes across a repeated `BEGIN`. A rejected PostgreSQL commit clears stale pending state and asks the user to verify the outcome.
+
+MySQL and MariaDB report whether the transaction is still open after each statement. Rookery uses that status for implicit commits and temporary tables. The toolbar explicitly ends the transaction even when the server defaults to automatic chaining. A lost connection clears pending state and warns the user before retrying. Rookery does not replay the write.
+
+When editing ends during a writable transaction, finish it with a plain commit or rollback. Rookery blocks explicit chaining while server protection is pending and closes an empty automatic successor before restoring read-only mode. The review includes the first MySQL write when autocommit is off. A drop in pending rows invalidates cached table data, including when a rollback leaves the transaction open.
+
+**Live verification on macOS.** Nine database tests passed using disposable PostgreSQL 16.16, MySQL 8.0.46 and MariaDB 11.4.14 servers. They covered temporary tables, savepoints, failed commits, cell edits, read-only restoration, cancellation and connection loss. With autocommit disabled, MySQL left a transaction open after a duplicate key error on the first insert. Rookery now checks server status after a nonfatal error even if the session previously showed no open transaction. Both OpenSSH integration tests passed, including query cancellation through a PostgreSQL tunnel.
+
+The local checks passed 523 core tests, passwordless integration, five SSH recovery checks, four Tauri tests and 434 frontend tests. Typechecking, command coverage, binding comparison, source-map checks and the frontend production and native debug builds passed. Vite still reports large chunks. Table refresh was checked through the cache invalidation tests and source inspection. A manual desktop walkthrough remains unverified.
+
 ### Remaining work
 
-- Verify the M4 native last-window and active-transfer paths on Linux and Windows. M5 SQL transaction state and M6 transfer publication remain separate work.
+- Verify the M4 native last-window and active-transfer paths on Linux and Windows. M6 transfer publication remains separate work.
 - Verify interrupted release recovery with mocked assets before publishing.
 
 ## Phase 5 — UI and UX

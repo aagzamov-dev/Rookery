@@ -192,6 +192,7 @@ pub struct Info {
     pub no_tx: bool,
     /// MySQL creation and removal of temporary tables do not commit, but cannot be rolled back.
     mysql_temporary_table_ddl: bool,
+    chains_transaction: bool,
 }
 
 impl Info {
@@ -199,8 +200,8 @@ impl Info {
         matches!(self.kind, Kind::Write | Kind::Ddl)
     }
 
-    pub fn commits_mysql_transaction(&self) -> bool {
-        self.kind == Kind::Ddl && !self.mysql_temporary_table_ddl
+    pub fn chains_transaction(&self) -> bool {
+        self.chains_transaction
     }
 
     pub fn starts_protected_transaction(&self, engine: DbEngine) -> bool {
@@ -251,10 +252,90 @@ pub fn classify(s: &Statement) -> Info {
         || s.has("CONCURRENTLY")
         || (matches!(first.as_str(), "CREATE" | "DROP") && (s.has_pair(first.as_str(), "DATABASE") || s.has("TABLESPACE")))
         || s.has_pair("ALTER", "SYSTEM");
+    let table_prefix = if first == "CREATE" && s.words.get(1).is_some_and(|word| word.eq_ignore_ascii_case("OR"))
+        && s.words.get(2).is_some_and(|word| word.eq_ignore_ascii_case("REPLACE"))
+    {
+        3
+    } else {
+        1
+    };
     let mysql_temporary_table_ddl = matches!(first.as_str(), "CREATE" | "DROP")
-        && s.words.get(1).is_some_and(|word| word.eq_ignore_ascii_case("TEMPORARY"))
-        && s.words.get(2).is_some_and(|word| word.eq_ignore_ascii_case("TABLE"));
-    Info { kind, no_tx, mysql_temporary_table_ddl }
+        && s.words.get(table_prefix).is_some_and(|word| word.eq_ignore_ascii_case("TEMPORARY"))
+        && s.words.get(table_prefix + 1).is_some_and(|word| word.eq_ignore_ascii_case("TABLE"));
+    let chains_transaction = matches!(kind, Kind::Commit | Kind::Rollback) && s.has_pair("AND", "CHAIN");
+    Info { kind, no_tx, mysql_temporary_table_ddl, chains_transaction }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Savepoint {
+    Create(String),
+    RollbackTo(String),
+    Release(String),
+}
+
+/// Statement.words skips quoted names. Read only the short savepoint grammar
+/// from the original statement so quoted names cannot be mistaken for keywords.
+pub fn savepoint(sql: &str, engine: DbEngine) -> Option<Savepoint> {
+    let mysql = engine == DbEngine::Mysql;
+    let b = sql.as_bytes();
+    let mut i = 0;
+    let mut token = || {
+        while i < b.len() {
+            match b[i] {
+                c if c.is_ascii_whitespace() => i += 1,
+                b'-' if b.get(i + 1) == Some(&b'-') => i = skip_line(b, i),
+                b'#' if mysql => i = skip_line(b, i),
+                b'/' if b.get(i + 1) == Some(&b'*') => i = skip_block(b, i, !mysql),
+                _ => break,
+            }
+        }
+        let start = i;
+        match *b.get(i)? {
+            q @ (b'"' | b'`') if q == b'"' || mysql => i = skip_quoted(b, i, q, false),
+            _ => {
+                while i < b.len() && (is_word(b[i]) || b[i] >= 0x80) {
+                    i += 1;
+                }
+            }
+        }
+        (i > start).then(|| &sql[start..i])
+    };
+
+    let command = token()?;
+    let mut name = token()?;
+    let action = if command.eq_ignore_ascii_case("SAVEPOINT") {
+        Savepoint::Create
+    } else if command.eq_ignore_ascii_case("RELEASE") {
+        Savepoint::Release
+    } else if command.eq_ignore_ascii_case("ROLLBACK") {
+        if name.eq_ignore_ascii_case("WORK") || name.eq_ignore_ascii_case("TRANSACTION") {
+            name = token()?;
+        }
+        if !name.eq_ignore_ascii_case("TO") {
+            return None;
+        }
+        name = token()?;
+        Savepoint::RollbackTo
+    } else {
+        return None;
+    };
+    if !command.eq_ignore_ascii_case("SAVEPOINT") && name.eq_ignore_ascii_case("SAVEPOINT") {
+        name = token()?;
+    }
+    if token().is_some() {
+        return None;
+    }
+    let mut identifier = if let Some(inner) = name.strip_prefix('"') {
+        inner.strip_suffix('"')?.replace("\"\"", "\"")
+    } else if let Some(inner) = name.strip_prefix('`') {
+        inner.strip_suffix('`')?.replace("``", "`")
+    } else {
+        name.to_ascii_lowercase()
+    };
+    if mysql {
+        identifier.make_ascii_lowercase();
+    }
+    Some(action(identifier))
 }
 
 /// Session variables that switch read-only mode.
@@ -347,19 +428,60 @@ mod tests {
     }
 
     #[test]
+    fn explicit_transaction_chaining() {
+        for sql in ["COMMIT AND CHAIN", "rollback work and /* comment */ chain", "END TRANSACTION AND CHAIN", "ABORT AND CHAIN"] {
+            assert!(kind(sql).chains_transaction(), "{sql}");
+        }
+        for sql in ["COMMIT AND NO CHAIN", "ROLLBACK", "ROLLBACK TO SAVEPOINT chain", "SELECT true AND chain"] {
+            assert!(!kind(sql).chains_transaction(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn named_savepoints_follow_the_engine_identifier_rules() {
+        use DbEngine::{Mysql, Postgres};
+        use Savepoint::{Create, Release, RollbackTo};
+        assert_eq!(savepoint("SAVEPOINT Foo_2", Postgres), Some(Create("foo_2".into())));
+        assert_eq!(savepoint(r#"SAVEPOINT "Foo"" 2""#, Postgres), Some(Create(r#"Foo" 2"#.into())));
+        assert_eq!(
+            savepoint("/* outer /* nested */ */ rollback TRANSACTION to -- note\n savepoint A", Postgres),
+            Some(RollbackTo("a".into()))
+        );
+        assert_eq!(savepoint("RELEASE Foo_2", Postgres), Some(Release("foo_2".into())));
+        assert_eq!(savepoint("SAVEPOINT `Foo``2`", Mysql), Some(Create("foo`2".into())));
+        assert_eq!(savepoint("ROLLBACK WORK TO /* a */ `foo``2`", Mysql), Some(RollbackTo("foo`2".into())));
+        assert_eq!(savepoint("ROLLBACK TO SAVEPOINT a", Mysql), Some(RollbackTo("a".into())));
+        assert_eq!(savepoint("RELEASE # note\n SAVEPOINT A", Mysql), Some(Release("a".into())));
+        for sql in ["ROLLBACK", "ROLLBACK AND CHAIN", "SET x = 'SAVEPOINT a'", "SAVEPOINT"] {
+            assert_eq!(savepoint(sql, Postgres), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn savepoint_operations_keep_the_transaction_open() {
+        for engine in [DbEngine::Mysql, DbEngine::Postgres] {
+            for sql in ["SAVEPOINT a", "ROLLBACK WORK TO SAVEPOINT a", "ROLLBACK TO a", "RELEASE SAVEPOINT a"] {
+                let info = classify(&split(sql, engine).unwrap()[0]);
+                assert_eq!(info.kind, Kind::Session, "{sql}");
+                assert!(!info.starts_protected_transaction(engine), "{sql}");
+            }
+        }
+    }
+
+    #[test]
     fn mysql_temporary_table_ddl_keeps_the_current_transaction() {
         let info = |sql| classify(&split(sql, DbEngine::Mysql).unwrap()[0]);
         for sql in [
             "create temporary table if not exists t (a int)",
+            "CREATE OR REPLACE /* MariaDB */ TEMPORARY TABLE t (a int)",
             "drop /* comment */ temporary table if exists t",
         ] {
             let info = info(sql);
             assert!(info.changes_data(), "{sql}");
-            assert!(!info.commits_mysql_transaction(), "{sql}");
             assert!(!info.starts_protected_transaction(DbEngine::Mysql), "{sql}");
         }
         for sql in ["create table t (temporary int)", "drop table t", "alter table temporary add c int"] {
-            assert!(info(sql).commits_mysql_transaction(), "{sql}");
+            assert!(info(sql).starts_protected_transaction(DbEngine::Mysql), "{sql}");
         }
         assert!(kind("create temporary table t (a int)").starts_protected_transaction(DbEngine::Postgres));
     }

@@ -127,6 +127,8 @@ describe("classifySql", () => {
   it("flags MySQL DDL (it commits at once)", () => {
     expect(risk("alter table t add c int", "mysql").mysqlDdl).toBe(true);
     expect(risk("create temporary table t (a int)", "mysql").mysqlDdl).toBe(false);
+    expect(risk("CREATE OR REPLACE /* MariaDB */ TEMPORARY TABLE t (id INT)", "mysql").mysqlDdl).toBe(false);
+    expect(risk("CREATE OR REPLACE TABLE t (id INT)", "mysql").mysqlDdl).toBe(true);
     expect(risk("alter table t add c int").mysqlDdl).toBe(false);
   });
 

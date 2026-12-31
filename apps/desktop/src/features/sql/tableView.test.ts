@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 import { columnOrder, EMPTY_LAYOUT, moveColumn } from "./tableLayout";
-import { filterText } from "./TableView";
+import { filterText, invalidateTableRows } from "./TableView";
 
 describe("table grid layout", () => {
   const names = ["id", "email", "name", "created_at"];
@@ -24,5 +24,16 @@ describe("table grid layout", () => {
     expect(filterText({ column: "email", op: "contains", value: "bob" })).toBe("email contains bob");
     expect(filterText({ column: "deleted_at", op: "is_null", value: null })).toBe("deleted_at is NULL");
     expect(filterText({ column: "id", op: "ge", value: "10" })).toBe("id ≥ 10");
+  });
+});
+
+describe("table transaction cache", () => {
+  it("invalidates on chained rollback, partial rollback and close", () => {
+    const before = { txOpen: true, txRows: 2 };
+    expect(invalidateTableRows(before, { txOpen: true, txRows: 0 })).toBe(true);
+    expect(invalidateTableRows(before, { txOpen: true, txRows: 1 })).toBe(true);
+    expect(invalidateTableRows({ txOpen: true, txRows: 0 }, { txOpen: false, txRows: 0 })).toBe(true);
+    expect(invalidateTableRows(before, { txOpen: true, txRows: 3 })).toBe(false);
+    expect(invalidateTableRows(before, before)).toBe(false);
   });
 });

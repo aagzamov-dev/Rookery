@@ -89,6 +89,26 @@ impl Conn {
         }
     }
 
+    async fn transaction_open(&mut self, kind: Kind, was_open: bool, chain: bool, cut: bool) -> Result<bool> {
+        match self {
+            Conn::Pg(_) => Ok(match kind {
+                Kind::Begin => true,
+                Kind::Commit | Kind::Rollback => chain,
+                _ => was_open,
+            }),
+            // A capped read can finish with an interruption instead of an OK packet.
+            Conn::My(mysql, _) if cut => mysql.transaction_open_after_error().await,
+            Conn::My(mysql, _) => mysql.transaction_open(),
+        }
+    }
+
+    async fn finish_savepoint(&mut self, name: &str, undo: bool) -> std::result::Result<(), StmtError> {
+        if undo {
+            self.tx(&format!("ROLLBACK TO SAVEPOINT {name}")).await?;
+        }
+        self.tx(&format!("RELEASE SAVEPOINT {name}")).await
+    }
+
     async fn set_read_only(&mut self, on: bool) -> Result<()> {
         match self {
             Conn::Pg(c) => c.set_read_only(on).await,
@@ -163,19 +183,75 @@ struct State {
     writes_gen: u64,
     tx_open: bool,
     tx_rows: u64,
+    savepoints: Vec<(String, u64)>,
     database: Option<String>,
     last_used: Instant,
     running: bool,
 }
 
+const READ_ONLY_BOUNDARY: &str = "Changes are off (read-only). Finish the current transaction with Commit or Rollback without chaining.";
+
+// PostgreSQL ignores a nested BEGIN. MySQL commits the previous transaction first.
+fn ends_transaction(engine: DbEngine, kind: Kind) -> bool {
+    matches!(kind, Kind::Commit | Kind::Rollback) || (kind == Kind::Begin && engine == DbEngine::Mysql)
+}
+
 impl State {
+    fn pending_read_only(&self) -> bool {
+        self.read_only && !self.server_read_only
+    }
+
     fn reconcile_transaction(&mut self, server_open: bool) -> bool {
-        if server_open || !self.tx_open {
-            return false;
+        let ended = self.tx_open && !server_open;
+        self.tx_open = server_open;
+        if !server_open {
+            self.tx_rows = 0;
+            self.savepoints.clear();
         }
-        self.tx_open = false;
-        self.tx_rows = 0;
-        true
+        ended
+    }
+
+    fn record_savepoint(&mut self, engine: DbEngine, action: lex::Savepoint) -> bool {
+        use lex::Savepoint::*;
+        match action {
+            Create(name) => {
+                // PostgreSQL shadows earlier names; MySQL replaces the old savepoint.
+                if engine == DbEngine::Mysql {
+                    self.savepoints.retain(|(old, _)| old != &name);
+                }
+                self.savepoints.push((name, self.tx_rows));
+            }
+            RollbackTo(name) => {
+                if let Some(index) = self.savepoints.iter().rposition(|(key, _)| key == &name) {
+                    self.tx_rows = self.savepoints[index].1;
+                    self.savepoints.truncate(index + 1);
+                    return true;
+                }
+            }
+            Release(name) => {
+                if let Some(index) = self.savepoints.iter().rposition(|(key, _)| key == &name) {
+                    if engine == DbEngine::Postgres {
+                        self.savepoints.truncate(index);
+                    } else {
+                        self.savepoints.remove(index);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn record_statement(&mut self, engine: DbEngine, kind: Kind, open: bool, affected: u64) -> bool {
+        let previous = (self.tx_open, self.tx_rows);
+        if ends_transaction(engine, kind) {
+            self.tx_rows = 0;
+            self.savepoints.clear();
+        }
+        self.reconcile_transaction(open);
+        if open && kind == Kind::Write {
+            self.tx_rows += affected;
+        }
+        matches!(kind, Kind::Begin | Kind::Commit | Kind::Rollback) || previous != (self.tx_open, self.tx_rows)
     }
 }
 
@@ -406,6 +482,7 @@ impl SqlManager {
                 writes_gen: 0,
                 tx_open: false,
                 tx_rows: 0,
+                savepoints: Vec::new(),
                 database: database.clone(),
                 last_used: Instant::now(),
                 running: false,
@@ -549,14 +626,7 @@ impl SqlManager {
             if protected {
                 let mut guard = sess.conn.lock().await;
                 if let Some(conn) = guard.as_mut() {
-                    let cleanup = if result.is_err() {
-                        conn.tx("ROLLBACK TO SAVEPOINT rookery_metadata").await
-                    } else { Ok(()) };
-                    let cleanup = match cleanup {
-                        Ok(()) => conn.tx("RELEASE SAVEPOINT rookery_metadata").await,
-                        Err(error) => Err(error),
-                    };
-                    if let Err(error) = cleanup {
+                    if let Err(error) = conn.finish_savepoint("rookery_metadata", result.is_err()).await {
                         self.invalidate(sess, &mut guard, "Metadata transaction cleanup failed; verify the transaction outcome before retrying");
                         return Err(Error::Other(error.message));
                     }
@@ -571,11 +641,7 @@ impl SqlManager {
         *guard = None;
         sess.cancel.lock().take();
         sess.columns.lock().clear();
-        {
-            let mut st = sess.st.lock();
-            st.tx_open = false;
-            st.tx_rows = 0;
-        }
+        sess.st.lock().reconcile_transaction(false);
         if !sess.closed.load(Ordering::SeqCst) {
             self.emit(sess, "lost", Some(message.into()));
         }
@@ -595,20 +661,13 @@ impl SqlManager {
             if sess.conn_gen.load(Ordering::SeqCst) != gen {
                 return;
             }
-            *guard = None;
-            let had_tx = {
-                let mut st = sess.st.lock();
-                let had = st.tx_open;
-                st.tx_open = false;
-                st.tx_rows = 0;
-                had
-            };
+            let had_tx = sess.st.lock().tx_open;
             let msg = if had_tx {
                 "Connection lost — transaction outcome may be unknown; verify changes before retrying".to_string()
             } else {
                 format!("Connection lost{}; it reconnects on the next run", reason.map(|r| format!(" ({r})")).unwrap_or_default())
             };
-            me.emit(&sess, "lost", Some(msg));
+            me.invalidate(&sess, &mut guard, &msg);
         });
     }
 
@@ -634,8 +693,7 @@ impl SqlManager {
             {
                 let mut st = sess.st.lock();
                 st.server_read_only = read_only;
-                st.tx_open = false;
-                st.tx_rows = 0;
+                st.reconcile_transaction(false);
             }
             self.watch(sess, gen, ended);
             *guard = Some(conn);
@@ -829,11 +887,15 @@ impl SqlManager {
             sink.start_statement(n as u32);
             let info = lex::classify(stmt);
             let text = stmt.text(sql);
-            let (read_only, protected, mut tx_open) = {
+            let (read_only, protected, mut tx_open, pending_read_only) = {
                 let st = sess.st.lock();
-                (st.read_only, st.protected, st.tx_open)
+                (st.read_only, st.protected, st.tx_open, st.pending_read_only())
             };
             if read_only {
+                if tx_open && pending_read_only && (info.chains_transaction() || (engine == DbEngine::Mysql && info.kind == Kind::Begin)) {
+                    sink.error(READ_ONLY_BOUNDARY.into(), None);
+                    break;
+                }
                 if let Some(m) = lex::read_only_guard(stmt) {
                     sink.error(m.into(), None);
                     break;
@@ -858,11 +920,7 @@ impl SqlManager {
                     break;
                 }
                 tx_open = true;
-                {
-                    let mut st = sess.st.lock();
-                    st.tx_open = true;
-                    st.tx_rows = 0;
-                }
+                sess.st.lock().reconcile_transaction(true);
                 self.emit(sess, "connected", None);
             }
             let savepoint = tx_open && conn.uses_savepoints() && matches!(info.kind, Kind::Read | Kind::Write | Kind::Ddl);
@@ -890,41 +948,24 @@ impl SqlManager {
             match res {
                 Ok(done) => {
                     if savepoint {
-                        let undo = if done.cut { "ROLLBACK TO SAVEPOINT rookery_stmt" } else { "RELEASE SAVEPOINT rookery_stmt" };
-                        if let Err(error) = conn.tx(undo).await {
+                        if let Err(error) = conn.finish_savepoint("rookery_stmt", done.cut).await {
                             sink.error(format!("Transaction cleanup failed: {}", error.message), None);
                             self.invalidate(sess, &mut guard, "Connection reset after transaction cleanup failed; verify pending changes before retrying");
                             break;
                         }
-                        if done.cut {
-                            if let Err(error) = conn.tx("RELEASE SAVEPOINT rookery_stmt").await {
-                                sink.error(error.message, None);
-                                self.invalidate(sess, &mut guard, "Connection reset after transaction cleanup failed");
-                                break;
-                            }
-                        }
                     }
-                    let mut changed = true;
-                    let mut ended_tx = false;
-                    {
-                        let mut st = sess.st.lock();
-                        match info.kind {
-                            Kind::Begin => {
-                                st.tx_open = true;
-                                st.tx_rows = 0;
-                            }
-                            Kind::Commit | Kind::Rollback => {
-                                st.tx_open = false;
-                                st.tx_rows = 0;
-                                ended_tx = true;
-                            }
-                            Kind::Write if st.tx_open => st.tx_rows += done.affected.unwrap_or(0),
-                            Kind::Ddl if engine == DbEngine::Mysql && info.commits_mysql_transaction() && st.tx_open => {
-                                st.tx_open = false;
-                                st.tx_rows = 0;
-                                ended_tx = true;
-                            }
-                            _ => changed = false,
+                    let open = match conn.transaction_open(info.kind, tx_open, info.chains_transaction(), done.cut).await {
+                        Ok(open) => open,
+                        Err(error) => {
+                            sink.error(error.to_string(), None);
+                            self.invalidate(sess, &mut guard, "Could not verify the MySQL transaction status. Connection reset; verify changes before retrying");
+                            break;
+                        }
+                    };
+                    let mut changed = sess.st.lock().record_statement(engine, info.kind, open, done.affected.unwrap_or(0));
+                    if open && info.kind == Kind::Session {
+                        if let Some(action) = lex::savepoint(text, engine) {
+                            changed |= sess.st.lock().record_savepoint(engine, action);
                         }
                     }
                     if info.kind == Kind::Use {
@@ -933,8 +974,8 @@ impl SqlManager {
                         sess.st.lock().database = db;
                         changed = true;
                     }
-                    if ended_tx {
-                        if let Err(error) = self.after_tx_end(sess, conn).await {
+                    if !open || ends_transaction(engine, info.kind) || (!tx_open && info.kind == Kind::Begin) {
+                        if let Err(error) = self.restore_read_only(sess, conn).await {
                             sink.error(format!("Transaction ended, but restoring read-only mode failed: {error}"), None);
                             self.invalidate(sess, &mut guard, "Connection reset because read-only protection could not be restored");
                             break;
@@ -955,11 +996,7 @@ impl SqlManager {
                     } else if e.fatal {
                         self.invalidate(sess, &mut guard, "Connection lost; the operation was not replayed. Verify its outcome before retrying");
                     } else if savepoint {
-                        let cleanup = match conn.tx("ROLLBACK TO SAVEPOINT rookery_stmt").await {
-                            Ok(()) => conn.tx("RELEASE SAVEPOINT rookery_stmt").await,
-                            Err(error) => Err(error),
-                        };
-                        if let Err(error) = cleanup {
+                        if let Err(error) = conn.finish_savepoint("rookery_stmt", true).await {
                             sink.notice(format!("Transaction cleanup failed: {}", error.message));
                             self.invalidate(sess, &mut guard, "Connection reset after transaction cleanup failed");
                         }
@@ -996,12 +1033,25 @@ impl SqlManager {
                 return Err(Error::Other("No active transaction on this connection; the previous outcome may be unknown".into()));
             }
             let conn = self.ensure_conn(&sess, &mut guard).await?;
-            let sql = match action {
-                TxAction::Begin => "BEGIN",
-                TxAction::Commit => "COMMIT",
-                TxAction::Rollback => "ROLLBACK",
+            if action == TxAction::Begin && matches!(conn, Conn::My(..)) {
+                let st = sess.st.lock();
+                if st.tx_open && st.pending_read_only() {
+                    return Err(Error::Other(READ_ONLY_BOUNDARY.into()));
+                }
+            }
+            // The toolbar ends the transaction even when MySQL completion_type requests a chain or disconnect.
+            let (sql, kind) = match (action, &*conn) {
+                (TxAction::Begin, _) => ("BEGIN", Kind::Begin),
+                (TxAction::Commit, Conn::My(..)) => ("COMMIT AND NO CHAIN NO RELEASE", Kind::Commit),
+                (TxAction::Rollback, Conn::My(..)) => ("ROLLBACK AND NO CHAIN NO RELEASE", Kind::Rollback),
+                (TxAction::Commit, _) => ("COMMIT", Kind::Commit),
+                (TxAction::Rollback, _) => ("ROLLBACK", Kind::Rollback),
             };
             if let Err(e) = conn.tx(sql).await {
+                if matches!(conn, Conn::Pg(_)) {
+                    self.invalidate(&sess, &mut guard, "Transaction command failed; connection reset. Verify the outcome before retrying");
+                    return Err(Error::Other(e.message));
+                }
                 let ended = self.reconcile_mysql_error(&sess, &mut guard, e.fatal).await;
                 let message = if ended {
                     format!("{} The server ended the transaction. Check which changes were applied before retrying.", e.message)
@@ -1010,14 +1060,22 @@ impl SqlManager {
                 };
                 return Err(Error::Other(message));
             }
+            let engine = sess.params.lock().engine;
+            let was_open = sess.st.lock().tx_open;
+            let open = match conn.transaction_open(kind, was_open, false, false).await {
+                Ok(open) => open,
+                Err(error) => {
+                    self.invalidate(&sess, &mut guard, "Could not verify the MySQL transaction status. Connection reset; verify changes before retrying");
+                    return Err(error);
+                }
+            };
             {
                 let mut st = sess.st.lock();
-                st.tx_open = action == TxAction::Begin;
-                st.tx_rows = 0;
+                st.record_statement(engine, kind, open, 0);
                 st.last_used = Instant::now();
             }
-            if action != TxAction::Begin {
-                if let Err(error) = self.after_tx_end(&sess, conn).await {
+            if !was_open || ends_transaction(engine, kind) {
+                if let Err(error) = self.restore_read_only(&sess, conn).await {
                     self.invalidate(&sess, &mut guard, "Connection reset because read-only protection could not be restored");
                     return Err(error);
                 }
@@ -1036,9 +1094,8 @@ impl SqlManager {
             self.invalidate(sess, guard, "Connection lost; the operation was not replayed. Verify its outcome before retrying");
             return false;
         }
-        if !sess.st.lock().tx_open {
-            return false;
-        }
+        // With autocommit off, even a failed first write can acquire transaction locks.
+        let was_open = sess.st.lock().tx_open;
         let open = match mysql.transaction_open_after_error().await {
             Ok(open) => open,
             Err(_) => {
@@ -1046,24 +1103,37 @@ impl SqlManager {
                 return false;
             }
         };
-        if !sess.st.lock().reconcile_transaction(open) {
+        if was_open == open {
             return false;
         }
-        if self.after_tx_end(sess, conn).await.is_err() {
+        let ended = sess.st.lock().reconcile_transaction(open);
+        if ended && self.restore_read_only(sess, conn).await.is_err() {
             self.invalidate(sess, guard, "Connection reset because read-only protection could not be restored");
         } else {
             self.emit(sess, "connected", None);
         }
-        true
+        ended
     }
 
-    /// Writes ran out while a transaction was open: make the server read-only again now.
-    async fn after_tx_end(&self, sess: &Session, conn: &mut Conn) -> Result<()> {
-        let (want, have) = {
+    /// Only call at a transaction boundary. An implicit chain or expiry during
+    /// the command can leave an empty successor using the previous write mode.
+    async fn restore_read_only(&self, sess: &Session, conn: &mut Conn) -> Result<()> {
+        let (pending, open) = {
             let st = sess.st.lock();
-            (st.read_only, st.server_read_only)
+            (st.pending_read_only(), st.tx_open)
         };
-        if want && !have {
+        if pending {
+            if open {
+                let rollback = match conn {
+                    Conn::My(..) => "ROLLBACK AND NO CHAIN NO RELEASE",
+                    Conn::Pg(_) => "ROLLBACK",
+                };
+                conn.tx(rollback).await.map_err(|e| Error::Other(e.message))?;
+                if conn.transaction_open(Kind::Rollback, true, false, false).await? {
+                    return Err(Error::Other("Could not close the chained transaction before restoring read-only mode".into()));
+                }
+                sess.st.lock().reconcile_transaction(false);
+            }
             conn.set_read_only(true).await?;
             sess.st.lock().server_read_only = true;
         }
@@ -1221,7 +1291,15 @@ impl SqlManager {
                 return Err(Error::Other("Read-only: enable edit mode before applying changes".into()));
             }
             let existing_tx = sess.st.lock().tx_open;
-            conn.tx(if existing_tx { "SAVEPOINT rookery_cell" } else { "BEGIN" }).await.map_err(|e| Error::Other(e.message))?;
+            // MySQL replaces a same-named user savepoint, so give the edit its own name.
+            let savepoint = if existing_tx {
+                let name = format!("rookery_cell_{}", new_id().replace('-', ""));
+                conn.tx(&format!("SAVEPOINT {name}")).await.map_err(|e| Error::Other(e.message))?;
+                Some(name)
+            } else {
+                conn.tx("BEGIN").await.map_err(|e| Error::Other(e.message))?;
+                None
+            };
             let timeout_s = sess.params.lock().timeout_s;
             let watchdog = sess.cancel.lock().clone().map(|c| QueryWatchdog(tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(u64::from(timeout_s) + 2)).await;
@@ -1238,32 +1316,25 @@ impl SqlManager {
                 Ok(_) => Err(Error::Other("More than one row matched. The edit was rolled back.".into())),
                 Err(e) => Err(e),
             };
-            let cleanup = if result.is_err() {
-                let undo = conn.tx(if existing_tx { "ROLLBACK TO SAVEPOINT rookery_cell" } else { "ROLLBACK" }).await;
-                if existing_tx && undo.is_ok() { conn.tx("RELEASE SAVEPOINT rookery_cell").await } else { undo }
-            } else if existing_tx {
-                conn.tx("RELEASE SAVEPOINT rookery_cell").await
+            let cleanup = if let Some(name) = savepoint {
+                conn.finish_savepoint(&name, result.is_err()).await
+            } else if result.is_err() {
+                let rollback = if engine == DbEngine::Mysql { "ROLLBACK AND NO CHAIN NO RELEASE" } else { "ROLLBACK" };
+                conn.tx(rollback).await
             } else {
                 Ok(())
             };
             if let Err(e) = cleanup {
-                sess.conn_gen.fetch_add(1, Ordering::SeqCst);
-                *guard = None;
-                let mut st = sess.st.lock();
-                st.tx_open = false;
-                st.tx_rows = 0;
-                drop(st);
-                self.emit(&sess, "lost", Some("Connection reset after an edit failed; uncommitted changes were rolled back".into()));
+                self.invalidate(&sess, &mut guard, "Connection reset after edit cleanup failed; verify pending changes before retrying");
                 return Err(Error::Other(e.message));
             }
             {
                 let mut st = sess.st.lock();
-                st.tx_open = existing_tx || result.is_ok();
-                if result.is_ok() { st.tx_rows += 1; }
+                st.record_statement(engine, Kind::Write, existing_tx || result.is_ok(), u64::from(result.is_ok()));
                 st.last_used = Instant::now();
             }
             if !sess.st.lock().tx_open {
-                if let Err(error) = self.after_tx_end(&sess, conn).await {
+                if let Err(error) = self.restore_read_only(&sess, conn).await {
                     self.invalidate(&sess, &mut guard, "Connection reset because read-only protection could not be restored");
                     return Err(error);
                 }
@@ -1463,6 +1534,10 @@ pub fn parse_url(url: &str) -> Result<ParsedUrl> {
 mod tests {
     use super::*;
 
+    mod mysql_tests;
+    mod postgres_tests;
+    mod transactions;
+
     #[test]
     fn mysql_error_reconciles_pending_rows_with_server_transaction_state() {
         let mut state = State {
@@ -1473,6 +1548,7 @@ mod tests {
             writes_gen: 0,
             tx_open: true,
             tx_rows: 3,
+            savepoints: Vec::new(),
             database: None,
             last_used: Instant::now(),
             running: true,
@@ -1545,6 +1621,26 @@ mod tests {
         assert!(!history_safe("create user 'a'@'%' identified by 'x'"));
     }
 
+    async fn terminate_connection(core: &crate::Core, observer_id: &str, sess: &Session, engine: DbEngine, var: &str) {
+        let id_sql = if engine == DbEngine::Mysql { "SELECT CONNECTION_ID()" } else { "SELECT pg_backend_pid()" };
+        let id = sess.conn.lock().await.as_mut().unwrap().scalar(id_sql).await.unwrap().unwrap();
+        let (kill, check) = match engine {
+            DbEngine::Mysql => (format!("KILL CONNECTION {id}"), format!("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = {id}")),
+            DbEngine::Postgres => (format!("SELECT pg_terminate_backend({id})"), format!("SELECT COUNT(*) FROM pg_stat_activity WHERE pid = {id}")),
+        };
+        raw_exec(core, observer_id, &kill).await.unwrap_or_else(|error| panic!("{var}: {kill} failed: {error}"));
+        // Termination can return before the target exits. Observe it from the other
+        // session so we don't consume the first recovery attempt on a live socket.
+        let observer = core.sql.session(observer_id).unwrap();
+        let mut guard = observer.conn.lock().await;
+        let conn = guard.as_mut().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while conn.scalar(&check).await.unwrap().as_deref() != Some("0") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("{var}: session {id} still present after termination"));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires disposable ROOKERY_TEST_PG_URL / ROOKERY_TEST_MYSQL_URL"]
     async fn real_connection_recovery() {
@@ -1580,13 +1676,10 @@ mod tests {
                 assert_eq!(first_error(&run_and_collect(&core, &mut rx, sid, "SELECT 1", None).await), None);
                 assert!(!sess.st.lock().tx_open);
             }
-            let id_sql = if opened.engine == DbEngine::Mysql { "SELECT CONNECTION_ID()" } else { "SELECT pg_backend_pid()" };
-            let id = sess.conn.lock().await.as_mut().unwrap().scalar(id_sql).await.unwrap().unwrap();
-            let kill = if opened.engine == DbEngine::Mysql { format!("KILL CONNECTION {id}") } else { format!("SELECT pg_terminate_backend({id})") };
-            raw_exec(&core, &observer.session_id, &kill).await.unwrap();
+            terminate_connection(&core, &observer.session_id, &sess, opened.engine, var).await;
             // The first request detects a dead idle socket. The following request must recover.
             let _ = core.sql.schema(sid, false).await;
-            core.sql.schema(sid, false).await.unwrap();
+            core.sql.schema(sid, false).await.unwrap_or_else(|error| panic!("{var}: schema did not reconnect: {error}"));
             assert_eq!(first_error(&run_and_collect(&core, &mut rx, sid, "SELECT 1", None).await), None);
             // Model a network operation that never responds, then explicitly reconnect.
             let sql = core.sql.clone();

@@ -207,6 +207,12 @@ impl MyConn {
             .await
             .map_err(|_| Error::Other("Checking MySQL transaction status timed out".into()))?
             .map_err(other)?;
+        self.transaction_open()
+    }
+
+    /// Successful statements report the server's transaction state in the final
+    /// OK packet, including the terminator of a fully consumed result set.
+    pub fn transaction_open(&self) -> Result<bool> {
         let status = self.conn.last_ok_packet().ok_or_else(|| Error::Other("MySQL did not return transaction status".into()))?;
         Ok(status.status_flags().contains(StatusFlags::SERVER_STATUS_IN_TRANS))
     }

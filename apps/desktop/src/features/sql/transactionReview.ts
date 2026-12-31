@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import type { TableCellUpdate } from "../../ipc/bindings/TableCellUpdate";
-import { useSql } from "../../stores/sql";
+import { useSql, type SqlRun } from "../../stores/sql";
 import { kindOf } from "./classify";
 import { splitSql } from "./split";
 
@@ -20,6 +20,9 @@ export const useTransactionReview = create<ReviewState>((set) => ({
   })),
 }));
 
+// MySQL can report a successful write just before announcing its implicit transaction.
+const awaitingStatus = new WeakMap<SqlRun, number>();
+
 const unsubscribe = useSql.subscribe((state, previous) => {
   const next = { ...useTransactionReview.getState().bySession };
   let changed = false;
@@ -33,16 +36,36 @@ const unsubscribe = useSql.subscribe((state, previous) => {
   for (const run of Object.values(state.runs)) {
     const old = previous.runs[run.queryId];
     const session = state.sessions[run.sessionId];
-    if (old === run || !session?.txOpen) continue;
+    if (!session) continue;
+    const pending = awaitingStatus.get(run);
+    if (old === run) {
+      if (pending === undefined || previous.sessions[run.sessionId] === session) continue;
+      awaitingStatus.delete(run);
+    }
+    if (!session.txOpen) {
+      const last = run.sets.at(-1);
+      if (session.engine !== "mysql" || session.state !== "connected" || run.finished) continue;
+      if (last?.done && !last.error && !old?.sets.some((s) => s.index === last.index && s.done)) {
+        awaitingStatus.set(run, last.index);
+      }
+      continue;
+    }
     const statements = splitSql(run.sql, session.engine === "mysql" ? "mysql" : "postgres").statements;
-    const completed = run.sets.filter((s) => s.done && !s.error);
+    const completed = run.sets.filter((s) => s.done && !s.error && (s.index === pending || !old?.sets.some((prior) => prior.index === s.index && prior.done)));
     const boundary = completed.reduce((last, s) => {
       const statement = statements[s.stmt];
-      return statement && kindOf(statement) === "tx" ? Math.max(last, s.stmt) : last;
+      if (!statement || kindOf(statement) !== "tx") return last;
+      // PostgreSQL keeps the current transaction when BEGIN is repeated.
+      if (session.engine === "postgres" && ["BEGIN", "START"].includes(statement.words[0].toUpperCase())) return last;
+      return Math.max(last, s.stmt);
     }, -1);
+    if (boundary >= 0 && next[run.sessionId]) {
+      delete next[run.sessionId];
+      changed = true;
+    }
     for (const result of completed) {
       const statement = statements[result.stmt];
-      if (!statement || result.stmt <= boundary || old?.sets.some((s) => s.index === result.index && s.done)) continue;
+      if (!statement || result.stmt <= boundary) continue;
       const kind = kindOf(statement);
       if (kind !== "write" && kind !== "ddl" && statement.words[0]?.toUpperCase() !== "ROLLBACK") continue;
       const entries = next[run.sessionId] ?? [];
