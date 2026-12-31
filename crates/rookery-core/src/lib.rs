@@ -30,6 +30,7 @@ pub mod local;
 pub mod model;
 pub mod sessionlog;
 pub mod sftp;
+mod shutdown;
 #[cfg(test)]
 mod recovery_checks;
 pub mod sql;
@@ -244,8 +245,7 @@ impl Core {
         self.sudo.clear();
         // A cancelled import deletes the file it uploaded (SFTP / `rm`, no vault or sudo needed) over
         // its session, which is still open: wait for that before the connections close.
-        let deadline = std::time::Duration::from_secs(30);
-        tokio::join!(self.image_imports.wait_idle(deadline), self.sftp.wait_uploads(deadline));
+        self.wait_for_transfers().await;
         self.image_imports.allow_new();
         self.sftp.allow_uploads();
         self.sql.close_all().await;

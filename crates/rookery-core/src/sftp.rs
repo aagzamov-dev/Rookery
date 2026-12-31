@@ -20,6 +20,7 @@ use tokio::sync::{broadcast, OnceCell, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::model::{FileEntry, FileKind, Transfer, TransferState};
+use crate::shutdown::Admission;
 use crate::ssh::{exec, exec_stream, ConnectionManager, Lease, SshTarget, StreamChunk};
 use crate::terminal::shell_quote;
 use crate::{new_id, CoreEvent, Error, Result};
@@ -68,17 +69,9 @@ impl Drop for EditWatch {
 
 type EditKey = (String, String);
 
-#[derive(Default, PartialEq, Eq)]
-enum UploadAdmission {
-    #[default]
-    Open,
-    Stopping,
-    Exiting,
-}
-
 #[derive(Default)]
 struct Uploads {
-    admission: UploadAdmission,
+    admission: Admission,
     running: HashMap<String, Arc<AtomicBool>>,
 }
 
@@ -91,6 +84,7 @@ pub struct Sftp {
     sessions: tokio::sync::Mutex<HashMap<String, Arc<Conn>>>,
     transfers: Mutex<HashMap<String, JoinHandle<()>>>,
     uploads: Mutex<Uploads>,
+    uploads_idle: tokio::sync::Notify,
     edits: Mutex<HashMap<EditKey, Arc<OnceCell<EditWatch>>>>,
     transfer_slots: Arc<Semaphore>,
     status: Mutex<HashMap<String, Transfer>>,
@@ -149,6 +143,7 @@ impl Sftp {
             sessions: Default::default(),
             transfers: Default::default(),
             uploads: Default::default(),
+            uploads_idle: Default::default(),
             edits: Default::default(),
             transfer_slots: Arc::new(Semaphore::new(4)),
             status: Default::default(),
@@ -533,7 +528,7 @@ impl Sftp {
                 }
             }
             me.emit(&t);
-            me.uploads.lock().running.remove(&t.id);
+            me.complete_upload(&t.id);
         });
         Ok(id)
     }
@@ -1525,6 +1520,50 @@ mod guard_tests {
     }
 
     #[tokio::test]
+    async fn last_upload_wakes_all_shutdown_waiters_after_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        core.vault.lock().create("test master").unwrap();
+        let sftp = &core.sftp;
+        sftp.register_upload("first").unwrap();
+        let id = sftp.upload_dir("host", dir.path().into(), "/remote").await.unwrap();
+        sftp.stop_uploads();
+        sftp.begin_upload_exit();
+        let lock = sftp.wait_uploads(Duration::from_secs(2));
+        let exit = sftp.wait_uploads(Duration::from_secs(2));
+        tokio::pin!(lock, exit);
+        tokio::select! {
+            biased;
+            _ = &mut lock => panic!("lock returned before cleanup"),
+            _ = &mut exit => panic!("exit returned before cleanup"),
+            _ = std::future::ready(()) => {}
+        }
+        sftp.complete_upload("first");
+        tokio::select! {
+            biased;
+            _ = &mut lock => panic!("lock returned with an upload pending"),
+            _ = &mut exit => panic!("exit returned with an upload pending"),
+            _ = std::future::ready(()) => {}
+        }
+        let mut events = core.subscribe_events();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let CoreEvent::Transfer { transfer } = events.recv().await.unwrap() {
+                    if transfer.id == id && transfer.state == TransferState::Cancelled {
+                        break;
+                    }
+                }
+            }
+        }).await.unwrap();
+        assert!(!sftp.has_uploads());
+        tokio::select! {
+            biased;
+            _ = async { tokio::join!(lock, exit); } => {}
+            _ = std::future::ready(()) => panic!("shutdown still waiting after upload cleanup"),
+        }
+    }
+
+    #[tokio::test]
     async fn folder_upload_can_be_cancelled_before_traversal() {
         let dir = tempfile::tempdir().unwrap();
         let core = crate::Core::init(dir.path()).unwrap();
@@ -1675,13 +1714,13 @@ mod guard_tests {
                 response.await.unwrap();
                 Ok(())
             }).await;
-            sftp.uploads.lock().running.remove("publishing");
+            sftp.complete_upload("publishing");
             result
         });
         publishing.await.unwrap();
 
-        core.sftp.begin_upload_exit();
-        let exiting = core.sftp.wait_uploads(Duration::from_secs(2));
+        assert!(core.begin_transfer_exit());
+        let exiting = core.wait_for_transfers();
         let locking = core.lock(true);
         tokio::pin!(exiting, locking);
         tokio::select! {
@@ -1694,7 +1733,9 @@ mod guard_tests {
         assert!(!core.vault.lock().is_unlocked());
         reply.send(()).unwrap();
         assert!(transfer.await.unwrap().is_ok());
-        tokio::join!(exiting, locking);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(exiting, locking);
+        }).await.unwrap();
         assert!(!core.sftp.has_uploads());
 
         core.vault.lock().unlock_master("test master").unwrap();

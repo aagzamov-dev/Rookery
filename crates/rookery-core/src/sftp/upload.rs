@@ -440,34 +440,29 @@ impl Sftp {
     }
 
     pub fn stop_uploads(&self) {
-        self.stop_uploads_with(UploadAdmission::Stopping);
+        self.stop_uploads_with(Admission::Locking);
     }
 
     /// Permanently close upload admission once the native exit has been accepted.
     pub fn begin_upload_exit(&self) {
-        self.stop_uploads_with(UploadAdmission::Exiting);
+        self.stop_uploads_with(Admission::Exiting);
     }
 
-    fn stop_uploads_with(&self, admission: UploadAdmission) {
+    fn stop_uploads_with(&self, admission: Admission) {
         let mut uploads = self.uploads.lock();
-        if uploads.admission != UploadAdmission::Exiting {
-            uploads.admission = admission;
-        }
+        uploads.admission.stop(admission);
         for cancel in uploads.running.values() {
             cancel.store(true, Ordering::SeqCst);
         }
     }
 
     pub fn allow_uploads(&self) {
-        let mut uploads = self.uploads.lock();
-        if uploads.admission == UploadAdmission::Stopping {
-            uploads.admission = UploadAdmission::Open;
-        }
+        self.uploads.lock().admission.resume();
     }
 
     pub(super) fn register_upload(&self, id: &str) -> Result<Arc<AtomicBool>> {
         let mut uploads = self.uploads.lock();
-        if uploads.admission != UploadAdmission::Open || !self.vault.lock().is_unlocked() {
+        if uploads.admission != Admission::Open || !self.vault.lock().is_unlocked() {
             return Err(Error::VaultLocked);
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -475,11 +470,16 @@ impl Sftp {
         Ok(cancel)
     }
 
-    pub async fn wait_uploads(&self, max: Duration) {
-        let deadline = Instant::now() + max;
-        while self.has_uploads() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+    pub(super) fn complete_upload(&self, id: &str) {
+        let mut uploads = self.uploads.lock();
+        if uploads.running.remove(id).is_some() && uploads.running.is_empty() {
+            drop(uploads);
+            self.uploads_idle.notify_waiters();
         }
+    }
+
+    pub async fn wait_uploads(&self, max: Duration) {
+        crate::shutdown::wait_for_idle(&self.uploads_idle, max, || self.has_uploads()).await;
     }
 
     pub(crate) async fn wait_for_upload_connection(
@@ -645,7 +645,7 @@ impl Sftp {
                 }
             }
             service.emit(&t);
-            service.uploads.lock().running.remove(&t.id);
+            service.complete_upload(&t.id);
         });
         Ok(id)
     }

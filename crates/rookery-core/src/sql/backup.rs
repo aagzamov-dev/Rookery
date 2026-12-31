@@ -870,6 +870,29 @@ mod tests {
     fn job() -> DatabaseJob {
         DatabaseJob { id: new_id(), session_id: "fixture".into(), state: "running".into(), stage: "Fixture".into(), started_at: now_ms(), bytes: 0, total: None, elapsed_ms: 0, error: None, log: vec![] }
     }
+    #[tokio::test]
+    async fn backup_cancellation_only_signals_the_matching_active_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(tmp.path()).unwrap();
+        core.vault.lock().create("test master").unwrap();
+        let manager = &core.database_files;
+        let (tx, rx) = watch::channel(false);
+        *manager.cancel.lock() = Some(("active".into(), tx));
+        manager.cancel("unknown");
+        assert!(!rx.has_changed().unwrap());
+        manager.cancel("active");
+        manager.cancel("active");
+        assert!(*rx.borrow());
+
+        *manager.cancel.lock() = None;
+        manager.cancel("active");
+        let (next_tx, next_rx) = watch::channel(false);
+        *manager.cancel.lock() = Some(("next".into(), next_tx));
+        manager.cancel("active");
+        assert!(!next_rx.has_changed().unwrap());
+        core.lock(false).await;
+        assert!(*next_rx.borrow());
+    }
     async fn context() -> NativeContext {
         NativeContext { params: params(DbEngine::Postgres), host_id: None, production: false, conn_key: "fixture".into(), stop: watch::channel(false).1, _guard: Arc::new(tokio::sync::Mutex::new(())).lock_owned().await }
     }

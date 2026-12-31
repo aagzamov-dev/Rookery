@@ -29,7 +29,7 @@ fn shutdown_has_work(s: tauri::State<'_, AppState>, update: bool) -> bool {
             matches!(event, rookery_core::CoreEvent::SqlSession { tx_open: true, .. })
         })
         || core.database_files.status().iter().any(|job| job.state == "running")
-        || (update && (core.sftp.has_uploads() || core.image_imports.has_running()))
+        || (update && core.has_active_transfers())
 }
 
 #[derive(Default)]
@@ -68,21 +68,14 @@ impl NativeExit {
     fn handle(&mut self, app: &tauri::AppHandle, code: Option<i32>, api: tauri::ExitRequestApi) {
         let state = app.state::<AppState>();
         let core = &state.core;
-        match self.request(code, || {
-            core.image_imports.begin_exit();
-            core.sftp.begin_upload_exit();
-            core.image_imports.has_running() || core.sftp.has_uploads()
-        }) {
+        match self.request(code, || core.begin_transfer_exit()) {
             ExitAction::Allow => {}
             ExitAction::Prevent => api.prevent_exit(),
             ExitAction::Drain { code, ready } => {
                 api.prevent_exit();
                 let handle = app.clone();
-                let imports = core.image_imports.clone();
-                let sftp = core.sftp.clone();
                 tauri::async_runtime::spawn(async move {
-                    let deadline = std::time::Duration::from_secs(30);
-                    tokio::join!(imports.wait_idle(deadline), sftp.wait_uploads(deadline));
+                    handle.state::<AppState>().core.wait_for_transfers().await;
                     ready.store(true, Ordering::SeqCst);
                     handle.exit(code);
                 });
@@ -387,6 +380,7 @@ mod tests {
             assert!(matches!(exit.request(initial, || panic!("already draining")), ExitAction::Prevent));
             assert!(matches!(exit.request(Some(expected), || panic!("already draining")), ExitAction::Prevent));
             ready.store(true, Ordering::SeqCst);
+            assert!(matches!(exit.request(Some(expected + 1), || panic!("already drained")), ExitAction::Prevent));
             assert!(matches!(exit.request(Some(expected), || panic!("already drained")), ExitAction::Allow));
         }
     }

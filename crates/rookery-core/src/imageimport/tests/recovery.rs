@@ -734,8 +734,8 @@ async fn locking_and_repeated_exit_drain_a_live_import_before_closing_ssh() {
         while core.vault.lock().is_unlocked() {
             tokio::task::yield_now().await;
         }
-        imports.begin_exit();
-        imports.begin_exit();
+        assert!(core.begin_transfer_exit());
+        assert!(core.begin_transfer_exit());
         assert!(imports.start(request()).unwrap_err().to_string().contains("closing"));
         gates.release_write.notify_one();
         gates.cleanup_started.notified().await;

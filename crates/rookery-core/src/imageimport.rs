@@ -19,13 +19,14 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use ring::digest::{Context, SHA256};
 use sha2::{Digest, Sha256};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
 use ts_rs::TS;
 
 use crate::collectors::valid_image_ref;
 use crate::db::Db;
 use crate::images::{clean_message, sh_quote, DockerImage};
 use crate::sftp::{transport_failed, Sftp, UploadDestination, UploadProgress, UploadStaging};
+use crate::shutdown::{wait_for_idle, Admission};
 use crate::ssh::{exec, ConnectionManager, SshHandle};
 use crate::sudo::Sudo;
 use crate::{new_id, CoreEvent, Error, Result};
@@ -1204,17 +1205,9 @@ fn expired_preview() -> Error {
     Error::Other("The import preview expired. Choose the archive again.".into())
 }
 
-#[derive(Default, PartialEq, Eq)]
-enum ImportAdmission {
-    #[default]
-    Open,
-    Locking,
-    Exiting,
-}
-
 #[derive(Default)]
 struct ImportJobs {
-    admission: ImportAdmission,
+    admission: Admission,
     /// Job id → (cancel flag, host). The slot stays occupied through staging cleanup.
     running: HashMap<String, (Arc<AtomicBool>, String)>,
 }
@@ -1226,6 +1219,7 @@ pub struct ImageImports {
     sftp: Arc<Sftp>,
     events: broadcast::Sender<CoreEvent>,
     jobs: Mutex<ImportJobs>,
+    idle: Notify,
     status: Mutex<Vec<ImageImportJob>>,
     previews: Mutex<HashMap<String, ImportPreviewReceipt>>,
 }
@@ -1234,7 +1228,7 @@ impl ImageImports {
     pub fn new(db: Arc<Db>, conns: Arc<ConnectionManager>, sudo: Arc<Sudo>, sftp: Arc<Sftp>, events: broadcast::Sender<CoreEvent>) -> Self {
         Self {
             db, conns, sudo, sftp, events,
-            jobs: Default::default(), status: Default::default(), previews: Default::default(),
+            jobs: Default::default(), idle: Notify::new(), status: Default::default(), previews: Default::default(),
         }
     }
 
@@ -1257,7 +1251,7 @@ impl ImageImports {
         };
         let archive = Self::inspect_with(path, None).await?;
         let jobs = self.jobs.lock();
-        if jobs.admission != ImportAdmission::Open {
+        if jobs.admission != Admission::Open {
             return Err(Error::VaultLocked);
         }
         let mut previews = self.previews.lock();
@@ -1424,9 +1418,9 @@ impl ImageImports {
         let receipt = {
             let mut jobs = self.jobs.lock();
             match jobs.admission {
-                ImportAdmission::Open => {}
-                ImportAdmission::Locking => return Err(Error::Other("Rookery is locking; no import can start now.".into())),
-                ImportAdmission::Exiting => return Err(Error::Other("Rookery is closing; no import can start now.".into())),
+                Admission::Open => {}
+                Admission::Locking => return Err(Error::Other("Rookery is locking; no import can start now.".into())),
+                Admission::Exiting => return Err(Error::Other("Rookery is closing; no import can start now.".into())),
             }
             if jobs.running.values().any(|(_, host)| *host == req.host_id) {
                 return Err(Error::Other("Another import to this server is still running. Wait for it to finish or cancel it.".into()));
@@ -1452,7 +1446,7 @@ impl ImageImports {
         let job_id = id.clone();
         tokio::spawn(async move {
             let initial = ImageImportJob {
-                id: job_id.clone(),
+                id: job_id,
                 host_id: req.host_id.clone(),
                 path: receipt.path.clone(),
                 state: "running".into(),
@@ -1513,8 +1507,7 @@ impl ImageImports {
             }
             job.phase = String::new();
             job.retry_attempt = None;
-            this.jobs.lock().running.remove(&job_id);
-            this.emit(&job);
+            this.complete_job(&job);
         });
         Ok(id)
     }
@@ -1533,19 +1526,17 @@ impl ImageImports {
 
     /// Stop admitting jobs during vault lock and cancel every running job.
     pub fn begin_shutdown(&self) {
-        self.stop_jobs(ImportAdmission::Locking);
+        self.stop_jobs(Admission::Locking);
     }
 
     /// Permanently close admission once native exit has been accepted.
     pub fn begin_exit(&self) {
-        self.stop_jobs(ImportAdmission::Exiting);
+        self.stop_jobs(Admission::Exiting);
     }
 
-    fn stop_jobs(&self, admission: ImportAdmission) {
+    fn stop_jobs(&self, admission: Admission) {
         let mut jobs = self.jobs.lock();
-        if jobs.admission != ImportAdmission::Exiting {
-            jobs.admission = admission;
-        }
+        jobs.admission.stop(admission);
         self.previews.lock().clear();
         for (flag, _) in jobs.running.values() {
             flag.store(true, Ordering::SeqCst);
@@ -1553,9 +1544,18 @@ impl ImageImports {
     }
 
     pub fn allow_new(&self) {
+        self.jobs.lock().admission.resume();
+    }
+
+    fn complete_job(&self, job: &ImageImportJob) {
         let mut jobs = self.jobs.lock();
-        if jobs.admission == ImportAdmission::Locking {
-            jobs.admission = ImportAdmission::Open;
+        jobs.running.remove(&job.id);
+        // Publish the final status before a waiter can observe the empty registry.
+        self.emit(job);
+        let idle = jobs.running.is_empty();
+        drop(jobs);
+        if idle {
+            self.idle.notify_waiters();
         }
     }
 
@@ -1566,10 +1566,7 @@ impl ImageImports {
     /// Wait (at most `max`) until every job has finished, temporary files cleaned up included.
     /// Used before connections close (vault lock, quit) so the cleanup can still reach the server.
     pub async fn wait_idle(&self, max: Duration) {
-        let end = Instant::now() + max;
-        while self.has_running() && Instant::now() < end {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        wait_for_idle(&self.idle, max, || self.has_running()).await;
     }
 
     /// Recover live imports and missed results without returning unrelated import history.
@@ -2815,24 +2812,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wait_idle_returns_when_jobs_are_gone_or_time_is_up() {
+    async fn import_wait_idle_wakes_all_waiters_after_last_cleanup_even_after_timeout() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
         let dir = tempfile::tempdir().unwrap();
         let core = crate::Core::init(dir.path()).unwrap();
-        let imports = Arc::new(ImageImports::new(core.db.clone(), core.connections.clone(), core.sudo.clone(), core.sftp.clone(), core.events.clone()));
-        imports.wait_idle(Duration::from_secs(5)).await;
-        imports.jobs.lock().running.insert("j".into(), (Arc::new(AtomicBool::new(false)), "h".into()));
+        let imports = &core.image_imports;
+        let mut cx = Context::from_waker(Waker::noop());
+        let limit = Duration::from_secs(60);
+        assert!(std::pin::pin!(imports.wait_idle(limit)).as_mut().poll(&mut cx).is_ready());
+        for id in ["first", "last"] {
+            imports.jobs.lock().running.insert(id.into(), (Arc::new(AtomicBool::new(false)), id.into()));
+        }
+        imports.begin_shutdown();
+        let started = Instant::now();
+        imports.wait_idle(Duration::from_millis(10)).await;
+        assert!(started.elapsed() >= Duration::from_millis(10));
         assert!(imports.has_running());
-        let t = Instant::now();
-        imports.wait_idle(Duration::from_millis(300)).await;
-        assert!(t.elapsed() >= Duration::from_millis(300) && imports.has_running(), "gives up after the limit");
-        let later = imports.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            later.jobs.lock().running.clear();
-        });
-        let t = Instant::now();
-        imports.wait_idle(Duration::from_secs(5)).await;
-        assert!(t.elapsed() < Duration::from_secs(3) && !imports.has_running());
+
+        let mut first = std::pin::pin!(imports.wait_idle(limit));
+        let mut second = std::pin::pin!(imports.wait_idle(limit));
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        let mut job = ImageImportJob {
+            id: "first".into(), host_id: "h".into(), path: "p".into(), state: "cancelled".into(),
+            phase: String::new(), retry_attempt: None, bytes: 0, total: 0,
+            loaded: vec![], expected: vec![], error: None, note: None,
+        };
+        imports.complete_job(&job);
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        job.id = "last".into();
+        imports.complete_job(&job);
+        assert!(first.as_mut().poll(&mut cx).is_ready());
+        assert!(second.as_mut().poll(&mut cx).is_ready());
     }
 
     // ---- arithmetic on numbers from the file never panics or wraps

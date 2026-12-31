@@ -259,11 +259,23 @@ For `desktop_checks::close_while_publishing`, use the same command with that tes
 
 GitHub reported no open Dependabot alerts on main. Both full and production-only npm audits returned zero vulnerabilities. OSV reported four maintenance notices across 734 registry entries in the merged Cargo lockfile. [chrono](https://osv.dev/vulnerability/RUSTSEC-2026-0543) comes through russh-sftp. Linux notification and opener dependencies use [zbus_names](https://osv.dev/vulnerability/RUSTSEC-2026-0371) and [zvariant](https://osv.dev/vulnerability/RUSTSEC-2026-0370) at runtime. [zvariant_derive](https://osv.dev/vulnerability/RUSTSEC-2026-0372) is a build-time macro. Track upstream migrations separately.
 
-The local Tauri 2.13 upgrade resolves GTK 0.19 and GLib 0.22.11 on Linux. The 0.18 patch is no longer active. CI checks the shared upstream version, the original vendored backport checksum and mixed-direction iteration. The Linux dependency tree and checksum passed locally. Native Linux execution remains pending.
+The Tauri 2.13 upgrade resolves GTK 0.19 and GLib 0.22.11 on Linux. The 0.18 patch is no longer active. CI checks the shared upstream version, the original vendored backport checksum and mixed-direction iteration. [CI on 6370767](https://github.com/aagzamov-dev/Rookery/actions/runs/52924977533) passed all four jobs, including Linux GLib verification, before M4.
+
+### M4 — Lock and exit during transfers
+
+Vault lock and native exit share a 30-second cleanup window for Docker imports and SFTP uploads. Both stop new work before requesting cancellation. Lock clears secrets immediately and keeps SSH available during cleanup. Once exit begins, a concurrent lock or unlock cannot reopen either queue. A timeout ends the wait and leaves the worker responsible for its own cleanup.
+
+The last worker now wakes all waiters after cleanup. Both services use the same admission rules and subscribe before checking for active work. They keep their own cancellation flags, status events and remote file handling. Native exit still preserves the original exit code and the updater restart exception.
+
+**Local checks on macOS.** Before the change, both regression tests found pending waiters after the final cleanup. After the change, four checks passed ten consecutive runs covering concurrent waiters, completion during registration, late completion after a timeout and a delayed publication reply. The loopback Docker import test also exercises repeated exit during vault lock. These checks establish wakeup behavior, not an end-to-end speedup.
+
+The locked suite passed 520 core tests, the passwordless integration test, five additional SSH recovery checks and four Tauri tests. All 427 frontend tests, typechecking, command coverage, isolated binding generation, the production frontend build, source-map checks and the native debug build passed. The 34 focused tests were rerun after strengthening the SQL lock test.
+
+**SQL backup audit.** Database file jobs use a single slot and a separate cancellation channel. Tests cover repeated, mismatched and stale cancellation requests and cancellation on lock. The existing status calculation reads the cancel flag after the operation returns. A request in that interval could label a completed job cancelled. This timing case was not reproduced against a live database. Keep it separate from transfer shutdown and verify the final outcome before changing status rules.
 
 ### Remaining work
 
-- Extract focused responsibilities where fixes reveal duplicated logic. Start with work settlement, SQL transaction state and transfer publication.
+- Verify the M4 native last-window and active-transfer paths on Linux and Windows. M5 SQL transaction state and M6 transfer publication remain separate work.
 - Verify interrupted release recovery with mocked assets before publishing.
 
 ## Phase 5 — UI and UX
