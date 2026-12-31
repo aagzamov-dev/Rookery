@@ -1679,7 +1679,7 @@ impl ImageImports {
         job.phase = "uploading".into();
         self.emit(job);
         let sent = self.sftp.put_verified_file(
-            &destination.ssh, &lease, Path::new(&receipt.path), &remote, receipt.archive.hash, cancel,
+            &destination.ssh, &lease, Path::new(&receipt.path), &remote, receipt.archive.hash, cancel, false,
             |progress| {
                 job.retry_attempt = None;
                 match progress {
@@ -1691,7 +1691,7 @@ impl ImageImports {
                         *temp.lock() = None;
                         return;
                     }
-                    UploadProgress::Staged => {
+                    UploadProgress::Staged(_) => {
                         *temp.lock() = Some(UploadStaging::Confirmed(remote.clone()));
                         return;
                     }

@@ -1,5 +1,5 @@
 //! User-started native database file jobs. Dump contents never cross IPC or enter an editor.
-use std::{collections::HashSet, path::{Path, PathBuf}, process::Stdio, sync::Arc, time::{Duration, Instant}};
+use std::{collections::HashSet, path::{Path, PathBuf}, process::Stdio, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use parking_lot::Mutex;
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use serde::{Deserialize, Serialize};
@@ -129,6 +129,31 @@ impl DatabaseFiles {
         if jobs.len() > 20 { jobs.remove(0); }
         let _ = self.events.send(CoreEvent::DatabaseJob { job: job.clone() });
     }
+    async fn run_job(
+        work: impl std::future::Future<Output = Result<()>>,
+        committing: &AtomicBool,
+        mut cancelled: watch::Receiver<bool>,
+        mut stop: watch::Receiver<bool>,
+    ) -> (&'static str, Result<()>) {
+        tokio::pin!(work);
+        let result = tokio::select! {
+            biased;
+            _ = cancelled.changed() => {
+                if !committing.load(Ordering::Acquire) {
+                    return ("cancelled", Err(Error::Other("Cancelled. A created file or partial import may remain; verify before retrying.".into())));
+                }
+                work.await
+            }
+            _ = stop.changed() => {
+                if !committing.load(Ordering::Acquire) {
+                    return ("failed", Err(Error::Other("Database session closed. A created file or partial import may remain; verify the target before retrying.".into())));
+                }
+                work.await
+            }
+            result = &mut work => result,
+        };
+        (if result.is_ok() { "done" } else { "failed" }, result)
+    }
     pub async fn start(self: &Arc<Self>, session: String, operation: DatabaseOperation, confirmed: bool) -> Result<String> {
         let permit = self.slot.clone().try_acquire_owned().map_err(|_| Error::Other("A database file job is already running; wait or cancel it".into()))?;
         let writes_db = matches!(&operation, DatabaseOperation::Import { .. } | DatabaseOperation::Restore { .. });
@@ -159,7 +184,7 @@ impl DatabaseFiles {
         }
         let id = new_id();
         let mut job = DatabaseJob { id: id.clone(), session_id: session, state: "running".into(), stage: "Creating private staging".into(), started_at: now_ms(), bytes: 0, total: None, elapsed_ms: 0, error: None, log: vec![] };
-        let (cancel, mut cancelled) = watch::channel(false);
+        let (cancel, cancelled) = watch::channel(false);
         *self.cancel.lock() = Some((id.clone(), cancel));
         self.emit(&mut job);
         let me = self.clone();
@@ -167,18 +192,16 @@ impl DatabaseFiles {
             let _permit = permit;
             let started = Instant::now();
             let mut job = job;
-            let result = async {
-                let work = WorkDir::new(&me.directory, &job.id).await?;
-                let mut stop = ctx.stop.clone();
-                tokio::select! {
-                    biased;
-                    _ = cancelled.changed() => Err(Error::Other("Cancelled. A created file or partial import may remain; verify before retrying.".into())),
-                    _ = stop.changed() => Err(Error::Other("Database session closed. An import outcome may be partial; verify the target.".into())),
-                    r = me.perform(&mut ctx, operation, record, &work, &mut job, started) => r,
+            let (state, result) = match WorkDir::new(&me.directory, &job.id).await {
+                Ok(work) => {
+                    let stop = ctx.stop.clone();
+                    let task = me.perform(&mut ctx, operation, record, &work, &mut job, started);
+                    Self::run_job(task, &work.committing, cancelled, stop).await
                 }
-            }.await;
+                Err(error) => ("failed", Err(error)),
+            };
             job.elapsed_ms = started.elapsed().as_millis() as u64;
-            job.state = if *cancelled.borrow() { "cancelled" } else if result.is_ok() { "done" } else { "failed" }.into();
+            job.state = state.into();
             job.error = result.err().map(|e| e.to_string());
             me.emit(&mut job);
             *me.cancel.lock() = None;
@@ -198,7 +221,7 @@ impl DatabaseFiles {
                 let _forward = self.forward(&mut p, ctx.host_id.as_deref()).await?;
                 let (tool, version) = dump_tool(p.engine).await?;
                 let auth = AuthFile::new(work, &p).await?;
-                let path = work.0.join("dump");
+                let path = work.path.join("dump");
                 let mut dst = private_file(&path).await?;
                 let commands = dump_arguments(&p, &tables, &tool)?;
                 let mut compressor = gzip.then(|| Compress::new_gzip(Compression::fast(), 15));
@@ -210,12 +233,12 @@ impl DatabaseFiles {
                 dst.flush().await?;
                 drop(dst);
                 let (bytes, sha256) = self.hash(&path, job, started).await?;
-                self.publish(ctx, &path, &file, work, job, started).await?;
+                self.publish(ctx, &path, &file, (bytes, &sha256), work, job, started).await?;
                 (bytes, sha256, version)
                 };
                 let mut records = self.records()?;
                 records.push(DatabaseBackup { id: job.id.clone(), conn_key: ctx.conn_key.clone(), database: p.database.clone().unwrap_or_default(), engine: p.engine, host_id: ctx.host_id.clone(), file, format, created_at: now_ms(), bytes, sha256, tool_version: version, tables, verification: "Native export completed; SHA-256 recorded. Restore has not been tested.".into() });
-                self.db.set_setting(INDEX, &records)?;
+                self.db.set_setting(INDEX, &records).map_err(|e| Error::Other(format!("Backup file created, but its record could not be saved. Verify the destination before retrying. {e}")))?;
                 job.stage = "Export completed · restore not tested".into();
             }
             DatabaseOperation::Import { file, format } => {
@@ -234,21 +257,53 @@ impl DatabaseFiles {
                 let local = self.materialize(ctx, &b.file, work, job, started).await?;
                 let (size, hash) = self.hash(&local, job, started).await?;
                 if size != b.bytes || hash != b.sha256 { return Err(Error::Other("Backup bytes differ from the recorded SHA-256; download refused".into())); }
-                self.publish(ctx, &local, &DatabaseFile::Local { path }, work, job, started).await?;
+                self.publish(ctx, &local, &DatabaseFile::Local { path }, (size, &hash), work, job, started).await?;
                 job.stage = "Download completed · SHA-256 matched".into();
             }
             DatabaseOperation::Delete { .. } => {
                 let b = backup.unwrap();
-                let path = self.materialize(ctx, &b.file, work, job, started).await?;
-                let (size, hash) = self.hash(&path, job, started).await?;
-                if size != b.bytes || hash != b.sha256 { return Err(Error::Other("Backup bytes have changed; deletion refused. Manage this file in Files instead.".into())); }
                 match &b.file {
-                    DatabaseFile::Local { path } => { tokio::fs::remove_file(path).await?; }
-                    DatabaseFile::Server { path } => { self.sftp.conn(ctx.host_id.as_deref().unwrap()).await?.s.remove_file(path).await.map_err(remote_error)?; }
+                    DatabaseFile::Local { path } => {
+                        let original = local_version(Path::new(path)).await?;
+                        let mut file = tokio::fs::File::open(path).await?;
+                        self.verify_delete(&mut file, b, job, started).await?;
+                        if local_version(Path::new(path)).await? != original {
+                            return Err(Error::Other("Backup changed during verification; deletion refused.".into()));
+                        }
+                        work.committing.store(true, Ordering::Release);
+                        tokio::fs::remove_file(path).await?;
+                    }
+                    DatabaseFile::Server { path } => {
+                        let host = ctx.host_id.as_deref().ok_or_else(|| Error::Other("Server files require SSH".into()))?;
+                        let c = self.sftp.conn(host).await?;
+                        let lease = self.connections.acquire(host).await?;
+                        let handle = lease.handle().await?;
+                        let quoted = crate::terminal::shell_quote(path);
+                        let inspect = format!("LC_ALL=C; export LC_ALL; file={quoted}; [ -f \"$file\" ] && [ ! -L \"$file\" ] || exit 2; stat -c '%d:%i:%h:%s:%y:%z' -- \"$file\"");
+                        let before = crate::ssh::exec(&handle, &inspect, Duration::from_secs(10)).await?;
+                        let version = before.stdout.trim();
+                        if before.exit != Some(0) || version.split(':').nth(2) != Some("1") || !version.contains('.') {
+                            return Err(Error::Other("Cannot verify a single regular server backup; deletion refused.".into()));
+                        }
+                        let mut file = c.s.open(path).await.map_err(remote_error)?;
+                        self.verify_delete(&mut file, b, job, started).await?;
+                        drop(file);
+                        // Keep the identity recheck and unlink on the server, without a network round trip between them.
+                        let expected = crate::terminal::shell_quote(version);
+                        let remove = format!("actual=$({inspect}) || exit 2; [ \"$actual\" = {expected} ] || exit 2; rm -- {quoted}");
+                        work.committing.store(true, Ordering::Release);
+                        let reply = crate::ssh::exec(&handle, &remove, Duration::from_secs(10)).await
+                            .map_err(|e| Error::Other(format!("Server deletion could not be confirmed. Check the path before retrying. {e}")))?;
+                        match reply.exit {
+                            Some(0) => {}
+                            Some(2) => return Err(Error::Other("Server backup changed or could not be verified; deletion refused.".into())),
+                            _ => return Err(Error::Other("Server deletion could not be confirmed. Check the path before retrying.".into())),
+                        }
+                    }
                 }
                 let mut records = self.records()?;
                 records.retain(|r| r.id != b.id);
-                self.db.set_setting(INDEX, &records)?;
+                self.db.set_setting(INDEX, &records).map_err(|e| Error::Other(format!("Backup file deleted, but its record could not be removed. Refresh before retrying. {e}")))?;
                 job.stage = "Backup deleted".into();
             }
         }
@@ -272,12 +327,14 @@ impl DatabaseFiles {
         if !candidates.contains(&tool) { return Err(Error::Other("Unexpected server native client".into())); }
         let parent = match file { DatabaseFile::Server { path } => path.rsplit_once('/').map(|(parent, _)| if parent.is_empty() { "/" } else { parent }).unwrap_or("/"), _ => "/tmp" };
         let remote = format!("{parent}/.rookery-database-{}", job.id);
-        let made = crate::ssh::exec(&handle, &format!("umask 077; mkdir -- {}", crate::terminal::shell_quote(&remote)), Duration::from_secs(10)).await?;
+        let owner = new_id();
+        let dir = crate::terminal::shell_quote(&remote);
+        let made = crate::ssh::exec(&handle, &format!("umask 077; mkdir -- {dir} && mkdir -- {dir}/{owner}"), Duration::from_secs(10)).await?;
         if made.exit != Some(0) { return Err(Error::Other("Cannot create private staging directory on the SSH server; check destination parent permissions and free space".into())); }
-        let cleanup = RemoteWork { handle: handle.clone(), path: remote.clone(), _lease: Some(lease) };
+        let cleanup = RemoteWork { handle: handle.clone(), path: remote.clone(), owner, _lease: Some(lease) };
         let auth = AuthFile::new(work, p).await?;
         let secret = zeroize::Zeroizing::new(tokio::fs::read(&auth.0).await?);
-        let command = server_dump_script_compression(p, tables, tool, &remote, file, gzip)?;
+        let command = server_dump_script(p, tables, tool, &remote, gzip)?;
         job.stage = "Exporting on SSH server · total unknown".into(); job.bytes = 0; job.total = None; self.emit(job);
         let (sender, mut receiver) = tokio::sync::mpsc::channel(16);
         let execution = crate::ssh::exec_with_input_progress(&handle, &command, &secret, Duration::from_secs(24 * 60 * 60), sender);
@@ -292,21 +349,41 @@ impl DatabaseFiles {
                     while let Ok(chunk) = receiver.try_recv() { self.server_output(job, started, lines.push(&chunk), password, &mut last_output, &mut pending_output); }
                     self.server_output(job, started, lines.finish(), password, &mut last_output, &mut pending_output);
                     self.emit(job);
-                    break result?;
+                    break result.map_err(|e| Error::Other(format!("SSH export outcome is uncertain. Check the destination before retrying. {e}")))?;
                 }
                 Some(chunk) = receiver.recv() => self.server_output(job, started, lines.push(&chunk), password, &mut last_output, &mut pending_output),
                 _ = tokio::time::sleep_until((last_output + Duration::from_millis(150)).into()), if pending_output => { self.emit(job); last_output = Instant::now(); pending_output = false; },
             }
         };
+        if result.exit.is_none() {
+            return Err(Error::Other("SSH export lost its exit status. Check the destination before retrying.".into()));
+        }
         if result.exit != Some(0) { return Err(Error::Other(format!("SSH server dump failed (exit {}). {}", result.exit.map(|code| code.to_string()).unwrap_or_else(|| "unknown".into()), safe_diagnostic(result.stderr.as_bytes(), password)))); }
-        let mut fields = result.stdout.split_whitespace();
-        let bytes = fields.next().and_then(|v| v.parse::<u64>().ok()).ok_or_else(|| Error::Other("Invalid server dump size".into()))?;
-        let sha256 = fields.next().filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).ok_or_else(|| Error::Other("Invalid server dump SHA-256".into()))?.to_string();
+        let mut lines = result.stdout.lines();
+        let mut fields = lines.next().unwrap_or_default().split_whitespace();
+        let bytes = fields.next().and_then(|v| v.parse::<u64>().ok()).ok_or_else(|| Error::Other("Invalid server dump size. Check the destination before retrying.".into()))?;
+        let sha256 = fields.next().filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).ok_or_else(|| Error::Other("Invalid server dump SHA-256. Check the destination before retrying.".into()))?.to_string();
         if let DatabaseFile::Local { .. } = file {
             let local = self.materialize(ctx, &DatabaseFile::Server { path: format!("{remote}/dump") }, work, job, started).await?;
             let actual = self.hash(&local, job, started).await?;
             if actual != (bytes, sha256.clone()) { return Err(Error::Other("Server dump changed during download; SHA-256 mismatch".into())); }
-            self.publish(ctx, &local, file, work, job, started).await?;
+            self.publish(ctx, &local, file, (bytes, &sha256), work, job, started).await?;
+        } else if let DatabaseFile::Server { path } = file {
+            let revision = lines.next().filter(|v| !v.is_empty())
+                .ok_or_else(|| Error::Other("Missing server dump version; publication refused.".into()))?;
+            let publish = server_publish_command(&remote, path, revision);
+            job.stage = "Publishing server backup".into();
+            self.emit(job);
+            // The dump and checksum are cancellable. Once the link is sent, await its reply
+            // and record a successful backup even if cancellation arrives in the meantime.
+            work.committing.store(true, Ordering::Release);
+            let reply = crate::ssh::exec(&handle, &publish, Duration::from_secs(30)).await
+                .map_err(|e| Error::Other(format!("Server publication unconfirmed. Check the destination before retrying. {e}")))?;
+            match reply.exit {
+                Some(0) => {}
+                None => return Err(Error::Other("Server publication unconfirmed. Check the destination before retrying.".into())),
+                _ => return Err(Error::Other("Cannot publish server backup. Check the staging file and destination. Existing files are never replaced.".into())),
+            }
         }
         drop(cleanup);
         Ok((bytes, sha256, version.trim().into()))
@@ -351,7 +428,7 @@ impl DatabaseFiles {
                 let meta = tokio::fs::symlink_metadata(path).await?;
                 if !meta.is_file() { return Err(Error::Other("Select a regular dump file, not a symlink or directory".into())); }
                 let mut src = tokio::fs::File::open(path).await?;
-                let local = work.0.join("source");
+                let local = work.path.join("source");
                 let mut dst = private_file(&local).await?;
                 self.copy(&mut src, &mut dst, job, started, "Copying source to private local staging", Some(meta.len())).await?;
                 dst.flush().await?;
@@ -362,7 +439,7 @@ impl DatabaseFiles {
                 let meta = c.s.symlink_metadata(path).await.map_err(remote_error)?;
                 if !meta.is_regular() { return Err(Error::Other("Select a regular server dump file".into())); }
                 let mut src = c.s.open(path).await.map_err(remote_error)?;
-                let local = work.0.join("source");
+                let local = work.path.join("source");
                 let mut dst = private_file(&local).await?;
                 self.copy(&mut src, &mut dst, job, started, "Downloading server file to private local staging", meta.size).await?;
                 dst.flush().await?;
@@ -370,18 +447,28 @@ impl DatabaseFiles {
             }
         }
     }
-    async fn publish(&self, ctx: &NativeContext, source: &Path, file: &DatabaseFile, work: &WorkDir, job: &mut DatabaseJob, started: Instant) -> Result<()> {
+    async fn publish(&self, ctx: &NativeContext, source: &Path, file: &DatabaseFile, expected: (u64, &str), work: &WorkDir, job: &mut DatabaseJob, started: Instant) -> Result<()> {
         match file {
             DatabaseFile::Local { path } => {
                 let dest = Path::new(path);
                 let tmp = dest.with_file_name(format!(".rookery-{}.part", job.id));
-                let cleanup = LocalFile(tmp.clone());
-                let mut dst = private_file(&tmp).await?;
+                let (stage, mut dst) = LocalStage::create(tmp).await?;
                 let mut src = tokio::fs::File::open(source).await?;
-                self.copy(&mut src, &mut dst, job, started, "Saving local file", Some(tokio::fs::metadata(source).await?.len())).await?;
-                dst.sync_all().await?; drop(dst);
-                tokio::fs::hard_link(&tmp, dest).await.map_err(|e| Error::Other(format!("Cannot create destination (existing files are never replaced): {e}")))?;
-                drop(cleanup);
+                let size = src.metadata().await?.len();
+                self.copy(&mut src, &mut dst, job, started, "Saving local file", Some(size)).await?;
+                dst.sync_all().await?;
+                drop(dst);
+                // Windows can finalize the write timestamp when the last writer closes.
+                let written = local_version(&stage.path).await?;
+                if !stage.original.same_file(&written) || written.bytes != expected.0 {
+                    return Err(Error::Other("Local backup staging changed; publication refused".into()));
+                }
+                let (size, hash) = self.hash(&stage.path, job, started).await?;
+                if (size, hash.as_str()) != expected || local_version(&stage.path).await? != written {
+                    return Err(Error::Other("Local backup staging changed; publication refused".into()));
+                }
+                work.committing.store(true, Ordering::Release);
+                tokio::fs::hard_link(&stage.path, dest).await.map_err(|e| Error::Other(format!("Cannot create destination (existing files are never replaced): {e}")))?;
             }
             DatabaseFile::Server { path } => {
                 let host = ctx.host_id.as_deref().ok_or_else(|| Error::Other("Server files require SSH".into()))?;
@@ -394,16 +481,27 @@ impl DatabaseFiles {
                 let mut src = tokio::fs::File::open(source).await?;
                 self.copy(&mut src, &mut dst, job, started, &format!("Uploading server file · partial recovery: {tmp}"), Some(tokio::fs::metadata(source).await?.len())).await?;
                 dst.shutdown().await?;
+                work.committing.store(true, Ordering::Release);
                 crate::sftp::finish_upload(&c, &tmp, path, &original).await?;
             }
         }
-        let _ = work;
         Ok(())
     }
     async fn hash(&self, path: &Path, job: &mut DatabaseJob, started: Instant) -> Result<(u64, String)> {
         let mut file = tokio::fs::File::open(path).await?;
+        let size = file.metadata().await?.len();
+        self.hash_stream(&mut file, size, job, started).await
+    }
+    async fn verify_delete(&self, file: &mut (impl AsyncRead + Unpin), backup: &DatabaseBackup, job: &mut DatabaseJob, started: Instant) -> Result<()> {
+        let (size, hash) = self.hash_stream(file, backup.bytes, job, started).await?;
+        if size != backup.bytes || hash != backup.sha256 {
+            return Err(Error::Other("Backup bytes have changed; deletion refused. Manage this file in Files instead.".into()));
+        }
+        Ok(())
+    }
+    async fn hash_stream(&self, file: &mut (impl AsyncRead + Unpin), total: u64, job: &mut DatabaseJob, started: Instant) -> Result<(u64, String)> {
         let mut digest = Sha256::new(); let mut buf = vec![0; CHUNK]; let mut bytes = 0;
-        job.stage = "Checking file SHA-256".into(); job.bytes = 0; job.total = Some(file.metadata().await?.len()); self.emit(job);
+        job.stage = "Checking file SHA-256".into(); job.bytes = 0; job.total = Some(total); self.emit(job);
         let mut last = Instant::now();
         loop { let n = file.read(&mut buf).await?; if n == 0 { break; } digest.update(&buf[..n]); bytes += n as u64; job.bytes = bytes; self.progress(job, started, &mut last); }
         Ok((bytes, format!("{:x}", digest.finalize())))
@@ -429,7 +527,8 @@ impl DatabaseFiles {
         let command = native_command(tool, &args, &p, &auth);
         let mut src = tokio::fs::File::open(source).await?;
         job.total = Some(src.metadata().await?.len());
-        self.process_stream(command, Some(&mut src), None, None, matches!(format, DumpFormat::SqlGzip), job, started, "Importing with native client · changes may be applied immediately", p.password.as_deref().map(|s| s.as_str())).await?;
+        self.process_stream(command, Some(&mut src), None, None, matches!(format, DumpFormat::SqlGzip), job, started, "Importing with native client · changes may be applied immediately", p.password.as_deref().map(|s| s.as_str())).await
+            .map_err(|e| Error::Other(format!("{e} Changes may already have been applied. Verify the database before retrying.")))?;
         job.stage = "Native import completed · verify target data; no restore test recorded".into();
         Ok(())
     }
@@ -531,23 +630,30 @@ impl DatabaseFiles {
     }
 }
 
-struct RemoteWork { handle: Arc<crate::ssh::SshHandle>, path: String, _lease: Option<crate::ssh::Lease> }
+struct RemoteWork { handle: Arc<crate::ssh::SshHandle>, path: String, owner: String, _lease: Option<crate::ssh::Lease> }
 impl Drop for RemoteWork {
     fn drop(&mut self) {
         let handle = self.handle.clone(); let path = crate::terminal::shell_quote(&self.path);
         let lease = self._lease.take();
+        let owner = self.owner.clone();
         tokio::spawn(async move {
             let _lease = lease;
-            let command = format!("if [ -f {path}/pid ]; then read pid < {path}/pid; case $pid in ''|*[!0-9]*) ;; *) kill -TERM \"$pid\" 2>/dev/null || : ;; esac; fi; rm -rf -- {path}");
+            let command = format!("[ ! -L {path} ] && [ -d {path}/{owner} ] && [ ! -L {path}/{owner} ] || exit 1; if [ -f {path}/pid ] && [ ! -L {path}/pid ]; then read pid < {path}/pid; case $pid in ''|*[!0-9]*) ;; *) kill -TERM \"$pid\" 2>/dev/null || : ;; esac; fi; rm -f -- {path}/pid {path}/auth {path}/hash {path}/stream {path}/dump; rmdir -- {path}/{owner} {path}");
             let _ = crate::ssh::exec(&handle, &command, Duration::from_secs(10)).await;
         });
     }
 }
-#[cfg(test)]
-fn server_dump_script(p: &ConnParams, tables: &[TableSelection], tool: &str, remote: &str, file: &DatabaseFile) -> Result<String> {
-    server_dump_script_compression(p, tables, tool, remote, file, false)
+const DUMP_VERSION: &str = "stat -c '%d:%i:%h:%s:%y:%z' --";
+
+fn server_publish_command(remote: &str, path: &str, revision: &str) -> String {
+    use crate::terminal::shell_quote as q;
+    let dump = q(&format!("{remote}/dump"));
+    let expected = q(revision);
+    let target = q(path);
+    format!(r#"[ -f {dump} ] && [ ! -L {dump} ] && [ "$({DUMP_VERSION} {dump})" = {expected} ] && ln -T -- {dump} {target}"#)
 }
-fn server_dump_script_compression(p: &ConnParams, tables: &[TableSelection], tool: &str, remote: &str, file: &DatabaseFile, gzip: bool) -> Result<String> {
+
+fn server_dump_script(p: &ConnParams, tables: &[TableSelection], tool: &str, remote: &str, gzip: bool) -> Result<String> {
     use crate::terminal::shell_quote as q;
     let auth = AuthFile(PathBuf::from(format!("{remote}/auth")));
     let command = native_command(tool, &[], p, &auth);
@@ -559,14 +665,13 @@ fn server_dump_script_compression(p: &ConnParams, tables: &[TableSelection], too
     prefix.extend(command.as_std().get_args().map(|s| s.to_string_lossy().into_owned()));
     let passes = dump_arguments(p, tables, tool)?.into_iter().map(|args| prefix.iter().chain(args.iter()).map(|s| q(s)).collect::<Vec<_>>().join(" ")).enumerate().map(|(index, cmd)| format!("printf 'ROOKERY_PASS:%s\\n' {} >&2; {cmd} & native=$!; wait \"$native\" || exit $?;", index + 1)).collect::<Vec<_>>().join(" ");
     let dir = q(remote);
-    let publish = match file { DatabaseFile::Server { path } => format!("printf '%s\\n' 'ROOKERY_STAGE:Publishing server backup' >&2; ln -T -- {dir}/dump {} || {{ echo 'Cannot create server destination: existing paths are never replaced; check parent permissions and free space.' >&2; exit 1; }};", q(path)), _ => String::new() };
     let producer = format!("( trap 'kill \"$native\" 2>/dev/null || :; wait \"$native\" 2>/dev/null || :; exit 143' HUP INT TERM; {passes} )");
     let export = if gzip {
         format!("command -v gzip >/dev/null 2>&1 || {{ echo 'SSH compressed exports require gzip on the server' >&2; exit 126; }}; mkfifo -- {dir}/stream || exit; gzip -1 -c < {dir}/stream > {dir}/dump & compressor=$!; {producer} > {dir}/stream & child=$!; wait \"$compressor\"; compression_status=$?; compressor=; if [ \"$compression_status\" != 0 ]; then kill \"$child\" 2>/dev/null || :; wait \"$child\" 2>/dev/null || :; exit 1; fi; wait \"$child\"; status=$?; child=; rm -f -- {dir}/stream; if [ \"$status\" != 0 ]; then exit 1; fi;")
     } else {
         format!("{producer} > {dir}/dump & child=$!; wait \"$child\"; status=$?; child=; if [ \"$status\" != 0 ]; then exit 1; fi;")
     };
-    Ok(format!("umask 077; dir={dir}; echo $$ > {dir}/pid; child=; compressor=; trap 'rm -f -- \"$dir/auth\" \"$dir/pid\" \"$dir/stream\"' EXIT; trap 'kill \"$child\" \"$compressor\" 2>/dev/null || :; wait \"$child\" 2>/dev/null || :; wait \"$compressor\" 2>/dev/null || :; exit 143' HUP INT TERM; cat > {dir}/auth || exit; {export} rm -f -- {dir}/auth; printf '%s\\n' 'ROOKERY_STAGE:Verifying server dump checksum' >&2; bytes=$(wc -c < {dir}/dump) || exit; sha256sum < {dir}/dump > {dir}/hash & child=$!; wait \"$child\" || exit; child=; read hash rest < {dir}/hash; {publish} printf '%s %s\\n' \"$bytes\" \"$hash\""))
+    Ok(format!("umask 077; dir={dir}; echo $$ > {dir}/pid; child=; compressor=; trap 'rm -f -- \"$dir/auth\" \"$dir/pid\" \"$dir/stream\"' EXIT; trap 'kill \"$child\" \"$compressor\" 2>/dev/null || :; wait \"$child\" 2>/dev/null || :; wait \"$compressor\" 2>/dev/null || :; exit 143' HUP INT TERM; cat > {dir}/auth || exit; {export} rm -f -- {dir}/auth; printf '%s\\n' 'ROOKERY_STAGE:Verifying server dump checksum' >&2; revision=$({DUMP_VERSION} {dir}/dump) || exit; bytes=$(wc -c < {dir}/dump) || exit; sha256sum < {dir}/dump > {dir}/hash & child=$!; wait \"$child\" || exit; child=; read hash rest < {dir}/hash; printf '%s %s\\n%s\\n' \"$bytes\" \"$hash\" \"$revision\""))
 }
 
 struct ReapChild(Option<tokio::process::Child>);
@@ -749,17 +854,83 @@ fn safe_diagnostic(bytes: &[u8], password: Option<&str>) -> String {
     }
     output.join("\n")
 }
-struct WorkDir(PathBuf);
+#[derive(PartialEq)]
+struct LocalVersion {
+    bytes: u64,
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+impl LocalVersion {
+    fn from_metadata(meta: &std::fs::Metadata) -> Result<Self> {
+        if !meta.is_file() { return Err(Error::Other("Expected a regular backup file".into())); }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            bytes: meta.len(),
+            modified: meta.modified()?,
+            created: meta.created().ok(),
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino()),
+        })
+    }
+
+    fn same_file(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        { self.identity == other.identity && self.created == other.created }
+        #[cfg(not(unix))]
+        { self.created.is_some() && self.created == other.created }
+    }
+}
+
+async fn local_version(path: &Path) -> Result<LocalVersion> {
+    LocalVersion::from_metadata(&tokio::fs::symlink_metadata(path).await?)
+}
+
+struct LocalStage {
+    path: PathBuf,
+    original: LocalVersion,
+}
+impl LocalStage {
+    async fn create(path: PathBuf) -> Result<(Self, tokio::fs::File)> {
+        // Create the guard in the same blocking task as the exclusive open. Cancellation
+        // before join must not orphan a successful create or claim someone else's file.
+        tokio::task::spawn_blocking(move || {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+            let file = options.open(&path)?;
+            let original = LocalVersion::from_metadata(&file.metadata()?)?;
+            Ok((Self { path, original }, tokio::fs::File::from_std(file)))
+        }).await.map_err(|e| Error::Other(format!("Local staging failed: {e}")))?
+    }
+}
+impl Drop for LocalStage {
+    fn drop(&mut self) {
+        let current = std::fs::symlink_metadata(&self.path).ok().and_then(|meta| LocalVersion::from_metadata(&meta).ok());
+        if current.is_some_and(|version| self.original.same_file(&version)) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct WorkDir {
+    path: PathBuf,
+    // Once an irreversible filesystem request is dispatched, dropping its future
+    // would lose the reply while the operation could still complete.
+    committing: AtomicBool,
+}
 impl WorkDir {
     async fn new(root: &Path, id: &str) -> Result<Self> {
         tokio::fs::create_dir_all(root).await?; let path = root.join(id); tokio::fs::create_dir(&path).await?;
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).await?; }
-        Ok(Self(path))
+        Ok(Self { path, committing: AtomicBool::new(false) })
     }
 }
-impl Drop for WorkDir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
-struct LocalFile(PathBuf);
-impl Drop for LocalFile { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+impl Drop for WorkDir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.path); } }
 async fn private_file(path: &Path) -> Result<tokio::fs::File> {
     let mut options = tokio::fs::OpenOptions::new(); options.write(true).create_new(true);
     #[cfg(unix)] { options.mode(0o600); }
@@ -768,7 +939,7 @@ async fn private_file(path: &Path) -> Result<tokio::fs::File> {
 struct AuthFile(PathBuf);
 impl AuthFile {
     async fn new(work: &WorkDir, p: &ConnParams) -> Result<Self> {
-        let path = work.0.join("auth"); let password = p.password.as_deref().map(|p| p.as_str()).unwrap_or("");
+        let path = work.path.join("auth"); let password = p.password.as_deref().map(|p| p.as_str()).unwrap_or("");
         if p.host.contains(['\0', '\n', '\r']) || p.database.as_deref().unwrap_or_default().contains(['\0', '\n', '\r']) || password.contains(['\0', '\n', '\r']) || p.user.contains(['\0', '\n', '\r']) { return Err(Error::Other("Native client authentication does not support line breaks or NUL in credentials".into())); }
         let contents = if p.engine == DbEngine::Postgres {
             let escape = |s: &str| s.replace('\\', "\\\\").replace(':', "\\:");
@@ -871,6 +1042,39 @@ mod tests {
         DatabaseJob { id: new_id(), session_id: "fixture".into(), state: "running".into(), stage: "Fixture".into(), started_at: now_ms(), bytes: 0, total: None, elapsed_ms: 0, error: None, log: vec![] }
     }
     #[tokio::test]
+    async fn late_cancel_cannot_relabel_a_completed_or_failed_database_job() {
+        for success in [true, false] {
+            let (cancel, cancelled) = watch::channel(false);
+            let (_session, stop) = watch::channel(false);
+            let work = async {
+                cancel.send(true).unwrap();
+                if success { Ok(()) } else { Err(Error::Other("client failed".into())) }
+            };
+            let (state, result) = DatabaseFiles::run_job(work, &AtomicBool::new(false), cancelled, stop).await;
+            assert_eq!(state, if success { "done" } else { "failed" });
+            assert_eq!(result.is_ok(), success);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_staging_but_waits_for_dispatched_publication() {
+        for dispatched in [false, true] {
+            let (cancel, cancelled) = watch::channel(false);
+            let (_session, stop) = watch::channel(false);
+            let committing = AtomicBool::new(false);
+            let work = async {
+                committing.store(dispatched, Ordering::Release);
+                cancel.send(true).unwrap();
+                tokio::task::yield_now().await;
+                Ok(())
+            };
+            let (state, result) = DatabaseFiles::run_job(work, &committing, cancelled, stop).await;
+            assert_eq!(state, if dispatched { "done" } else { "cancelled" });
+            assert_eq!(result.is_ok(), dispatched);
+        }
+    }
+
+    #[tokio::test]
     async fn backup_cancellation_only_signals_the_matching_active_job() {
         let tmp = tempfile::tempdir().unwrap();
         let core = crate::Core::init(tmp.path()).unwrap();
@@ -897,6 +1101,15 @@ mod tests {
         NativeContext { params: params(DbEngine::Postgres), host_id: None, production: false, conn_key: "fixture".into(), stop: watch::channel(false).1, _guard: Arc::new(tokio::sync::Mutex::new(())).lock_owned().await }
     }
     #[cfg(unix)]
+    fn fixture_dump_script(p: &ConnParams, tool: &str, remote: &Path, target: &Path, gzip: bool) -> String {
+        // macOS lacks GNU stat. Give both commands the same fixture revision.
+        let remote = remote.to_str().unwrap();
+        let dump = server_dump_script(p, &tables(), tool, remote, gzip).unwrap();
+        let publish = server_publish_command(remote, target.to_str().unwrap(), "fixture");
+        format!("{dump} && {publish}").replace(DUMP_VERSION, "printf fixture")
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn server_script_streams_dump_and_publishes_without_replacing_paths() {
         let tmp = tempfile::tempdir().unwrap();
@@ -907,8 +1120,7 @@ mod tests {
         let remote = tmp.path().join("private ' staging");
         let target = tmp.path().join("backup ' $(touch injected).dump");
         tokio::fs::create_dir(&remote).await.unwrap();
-        let file = DatabaseFile::Server { path: target.to_string_lossy().into() };
-        let script = server_dump_script(&params(DbEngine::Postgres), &tables(), "pg_dump", remote.to_str().unwrap(), &file).unwrap()
+        let script = fixture_dump_script(&params(DbEngine::Postgres), "pg_dump", &remote, &target, false)
             .replace("'pg_dump'", &crate::terminal::shell_quote(executable.to_str().unwrap()));
         assert!(script.contains("ln -T --"));
         assert!(script.contains("--verbose"));
@@ -945,7 +1157,7 @@ mod tests {
             tokio::fs::write(&blocker, format!("#!/bin/sh\necho $$ > {}\nexec sleep 60\n", crate::terminal::shell_quote(marker.to_str().unwrap()))).await.unwrap();
             tokio::fs::set_permissions(&blocker, std::fs::Permissions::from_mode(0o700)).await.unwrap();
             let target = tmp.path().join("target");
-            let script = server_dump_script_compression(&params(DbEngine::Postgres), &tables(), "pg_dump", remote.to_str().unwrap(), &DatabaseFile::Server { path: target.to_string_lossy().into() }, gzip).unwrap();
+            let script = fixture_dump_script(&params(DbEngine::Postgres), "pg_dump", &remote, &target, gzip);
             let script = if hash_stage { script.replace("'pg_dump'", "'/bin/echo'").replace("sha256sum", &crate::terminal::shell_quote(blocker.to_str().unwrap())) }
                 else { script.replace("'pg_dump'", &crate::terminal::shell_quote(blocker.to_str().unwrap())) };
             let mut shell = Command::new("sh").args(["-c", &script]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
@@ -1013,7 +1225,7 @@ mod tests {
         let mut p = params(DbEngine::Mysql); p.password = Some(zeroize::Zeroizing::new("quote\"and\\slash".into()));
         let auth = AuthFile::new(&work, &p).await.unwrap();
         assert_eq!(tokio::fs::read_to_string(&auth.0).await.unwrap(), "[client]\npassword=\"quote\\\"and\\\\slash\"\n");
-        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(&auth.0).unwrap().permissions().mode() & 0o777, 0o600); assert_eq!(std::fs::metadata(&work.0).unwrap().permissions().mode() & 0o777, 0o700); }
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(&auth.0).unwrap().permissions().mode() & 0o777, 0o600); assert_eq!(std::fs::metadata(&work.path).unwrap().permissions().mode() & 0o777, 0o700); }
         let cmd = native_command("mysqldump", &["--host".into(), "127.0.0.1".into()], &p, &auth);
         let args: Vec<_> = cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
         assert!(args[0].starts_with("--defaults-file=")); assert!(!args.join(" ").contains("quote"));
@@ -1022,16 +1234,81 @@ mod tests {
         assert!(AuthFile::new(&work, &p).await.is_err());
     }
     #[tokio::test]
+    async fn publish_preserves_a_competing_partial_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(tmp.path()).unwrap();
+        let work = WorkDir::new(tmp.path(), "publish-test").await.unwrap();
+        let source = work.path.join("dump");
+        let target = tmp.path().join("new.dump");
+        let mut job = job();
+        let other = tmp.path().join(format!(".rookery-{}.part", job.id));
+        tokio::fs::write(&source, b"new dump").await.unwrap();
+        tokio::fs::write(&other, b"another writer").await.unwrap();
+        let file = DatabaseFile::Local { path: target.to_string_lossy().into() };
+        let result = core.database_files.publish(&context().await, &source, &file, (8, &format!("{:x}", Sha256::digest(b"new dump"))), &work, &mut job, Instant::now()).await;
+        assert!(result.is_err());
+        assert_eq!(tokio::fs::read(other).await.unwrap(), b"another writer");
+        assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn staging_cleanup_preserves_a_replaced_partial() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("part");
+        let (stage, file) = LocalStage::create(path.clone()).await.unwrap();
+        drop(file);
+        tokio::fs::rename(&path, tmp.path().join("moved")).await.unwrap();
+        tokio::fs::write(&path, b"other job").await.unwrap();
+        drop(stage);
+        assert_eq!(tokio::fs::read(path).await.unwrap(), b"other job");
+    }
+
+    #[tokio::test]
     async fn publish_never_overwrites_existing_destination_and_removes_private_partial() {
         let tmp = tempfile::tempdir().unwrap(); let core = crate::Core::init(tmp.path()).unwrap();
-        let work = WorkDir::new(tmp.path(), "publish-test").await.unwrap(); let source = work.0.join("dump"); let target = tmp.path().join("existing.dump");
+        let work = WorkDir::new(tmp.path(), "publish-test").await.unwrap(); let source = work.path.join("dump"); let target = tmp.path().join("existing.dump");
         tokio::fs::write(&source, b"new dump").await.unwrap(); tokio::fs::write(&target, b"original").await.unwrap();
         let mut job = job(); let ctx = context().await;
-        assert!(core.database_files.publish(&ctx, &source, &DatabaseFile::Local { path: target.to_string_lossy().into() }, &work, &mut job, Instant::now()).await.is_err());
+        assert!(core.database_files.publish(&ctx, &source, &DatabaseFile::Local { path: target.to_string_lossy().into() }, (8, &format!("{:x}", Sha256::digest(b"new dump"))), &work, &mut job, Instant::now()).await.is_err());
         assert_eq!(tokio::fs::read(&target).await.unwrap(), b"original");
         assert!(!target.with_file_name(format!(".rookery-{}.part", job.id)).exists());
         assert!(core.database_files.records().unwrap().is_empty());
     }
+    #[tokio::test]
+    async fn delete_preserves_a_replacement_after_taking_the_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(tmp.path()).unwrap();
+        let mut events = core.subscribe_events();
+        let work = WorkDir::new(tmp.path(), "delete-test").await.unwrap();
+        let source = tmp.path().join("dump");
+        tokio::fs::write(&source, b"original").await.unwrap();
+        let mut ctx = context().await;
+        let mut job = job();
+        let record = DatabaseBackup {
+            id: "known".into(), conn_key: "fixture".into(), database: "shop".into(), engine: DbEngine::Postgres,
+            host_id: None, file: DatabaseFile::Local { path: source.to_string_lossy().into() },
+            format: DumpFormat::PostgresArchive, created_at: 0, bytes: 8, sha256: format!("{:x}", Sha256::digest(b"original")),
+            tool_version: "fixture".into(), tables: vec![], verification: "Not restored".into(),
+        };
+        let delete = core.database_files.perform(&mut ctx, DatabaseOperation::Delete { backup_id: record.id.clone() }, Some(record), &work, &mut job, Instant::now());
+        tokio::pin!(delete);
+        loop {
+            tokio::select! {
+                biased;
+                event = events.recv() => {
+                    if matches!(event.unwrap(), CoreEvent::DatabaseJob { job } if job.stage == "Checking file SHA-256") {
+                        std::fs::rename(&source, tmp.path().join("old")).unwrap();
+                        std::fs::write(&source, b"replaced").unwrap();
+                        break;
+                    }
+                }
+                result = &mut delete => panic!("snapshot verification missing: {result:?}"),
+            }
+        }
+        assert!(delete.await.is_err());
+        assert_eq!(tokio::fs::read(source).await.unwrap(), b"replaced");
+    }
+
     #[tokio::test]
     async fn changed_backup_is_refused_before_any_restore_client_is_started() {
         let tmp = tempfile::tempdir().unwrap(); let core = crate::Core::init(tmp.path()).unwrap();
@@ -1143,13 +1420,13 @@ mod tests {
     #[tokio::test]
     async fn gzip_and_zip_format_mismatches_fail_before_native_client() {
         let tmp = tempfile::tempdir().unwrap(); let core = crate::Core::init(tmp.path()).unwrap();
-        let work = WorkDir::new(tmp.path(), "formats").await.unwrap(); let path = work.0.join("input");
+        let work = WorkDir::new(tmp.path(), "formats").await.unwrap(); let path = work.path.join("input");
         let ctx = context().await; let mut job = job();
         for (bytes, format, message) in [(gzip_fixture(b"SELECT 1;"), DumpFormat::Sql, "Select Compressed SQL"), (b"SELECT 1;".to_vec(), DumpFormat::SqlGzip, "not gzip"), (b"PK\x03\x04archive".to_vec(), DumpFormat::Sql, "ZIP archives"), (vec![0x1f, 0x8b, 0, 0], DumpFormat::SqlGzip, "gzip SQL stream")] {
             tokio::fs::write(&path, bytes).await.unwrap();
             let error = core.database_files.restore(&ctx, &path, format, &work, &mut job, Instant::now()).await.unwrap_err().to_string();
             assert!(error.contains(message), "{error}");
-            assert!(!work.0.join("auth").exists());
+            assert!(!work.path.join("auth").exists());
         }
     }
     #[cfg(unix)]
@@ -1160,7 +1437,7 @@ mod tests {
         let tool = tmp.path().join("fake-dump"); tokio::fs::write(&tool, b"#!/bin/sh\nprintf 'fixture dump'\n").await.unwrap();
         tokio::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).await.unwrap();
         let target = tmp.path().join("output.sql.gz");
-        let script = server_dump_script_compression(&params(DbEngine::Mysql), &tables(), "mysqldump", remote.to_str().unwrap(), &DatabaseFile::Server { path: target.to_string_lossy().into() }, true).unwrap()
+        let script = fixture_dump_script(&params(DbEngine::Mysql), "mysqldump", &remote, &target, true)
             .replace("'mysqldump'", &crate::terminal::shell_quote(tool.to_str().unwrap()))
             .replace("ln -T --", "python3 -c 'import os,sys; os.link(sys.argv[1],sys.argv[2])'");
         let run = async |script: &str| {

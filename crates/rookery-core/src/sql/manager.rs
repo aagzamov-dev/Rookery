@@ -1534,6 +1534,7 @@ pub fn parse_url(url: &str) -> Result<ParsedUrl> {
 mod tests {
     use super::*;
 
+    mod backup_tests;
     mod mysql_tests;
     mod postgres_tests;
     mod transactions;

@@ -12,7 +12,7 @@ const UPLOAD_IO_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) enum UploadProgress {
     CreatingStage,
     StageNotCreated,
-    Staged,
+    Staged(Option<String>),
     StageUncertain,
     Sending(u64),
     Checkpoint(u64),
@@ -42,7 +42,7 @@ pub(super) fn stopped(cancel: &AtomicBool) -> bool {
     cancel.load(Ordering::SeqCst)
 }
 
-async fn wait_for_cancel(cancel: &AtomicBool) {
+pub(super) async fn wait_for_cancel(cancel: &AtomicBool) {
     while !stopped(cancel) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -97,7 +97,7 @@ async fn hash_reader(
     Ok((finish_hash(digest), bytes))
 }
 
-fn finish_hash(digest: Context) -> [u8; 32] {
+pub(super) fn finish_hash(digest: Context) -> [u8; 32] {
     let mut hash = [0; 32];
     hash.copy_from_slice(digest.finish().as_ref());
     hash
@@ -283,7 +283,7 @@ const STAGING_VERSION_FORMAT: &str = "%d:%i:%u:%h:%s|%y";
 
 pub(super) struct PublicationStage<'a> {
     pub(super) version: &'a str,
-    access: Option<(u32, u32)>,
+    pub(super) access: Option<(u32, u32)>,
 }
 
 impl PublicationStage<'_> {
@@ -296,6 +296,34 @@ impl PublicationStage<'_> {
             shell_quote(self.version)
         )
     }
+}
+
+async fn capture_staging_identity(c: &Conn, path: &str, owner: u32) -> Result<String> {
+    let path = shell_quote(path);
+    let command = format!(
+        "[ -f {path} ] && [ ! -L {path} ] && stat -c 'ROOKERY-OWNER:%d:%i:%u:%h' -- {path}",
+    );
+    let out = exec(&c.handle, &command, Duration::from_secs(30)).await?;
+    if out.exit.is_none() {
+        return Err(Error::Ssh("The connection ended while checking staging ownership".into()));
+    }
+    if out.exit == Some(0) {
+        if let Some(identity) = out.stdout.lines().find_map(|line| line.strip_prefix("ROOKERY-OWNER:")) {
+            if identity.ends_with(&format!(":{owner}:1")) {
+                return Ok(identity.into());
+            }
+        }
+    }
+    Err(Error::Other("Could not verify staging ownership".into()))
+}
+
+pub(super) async fn folder_stage_version(c: &Conn, path: &str, owner: u32, total: u64, digest: [u8; 32]) -> Result<String> {
+    let staging = Staging { owner, total };
+    let version = capture_staging_version(c, path, &staging).await?;
+    if require_staging(c, path, &staging).await?.0 != total || !remote_matches(c, path, digest, total).await? {
+        return Err(Error::Other("The folder upload staging file changed before publication".into()));
+    }
+    Ok(version)
 }
 
 async fn capture_staging_version(c: &Conn, path: &str, staging: &Staging) -> Result<String> {
@@ -568,6 +596,21 @@ impl Sftp {
         }
     }
 
+    async fn remove_owned_stage(&self, host_id: &str, path: &str, identity: Option<&str>) -> Result<()> {
+        let identity = identity.ok_or_else(|| Error::Other("Unconfirmed staging ownership".into()))?;
+        let conn = self.conn(host_id).await?;
+        let path = shell_quote(path);
+        let command = format!(
+            "[ -f {path} ] && [ ! -L {path} ] && [ \"$(stat -c '%d:%i:%u:%h' -- {path})\" = {} ] && rm -- {path}",
+            shell_quote(identity)
+        );
+        let out = exec(&conn.handle, &command, Duration::from_secs(5)).await?;
+        if out.exit != Some(0) {
+            return Err(Error::Other("Could not confirm staging cleanup".into()));
+        }
+        Ok(())
+    }
+
     pub async fn upload(
         self: &Arc<Self>,
         host_id: &str,
@@ -611,8 +654,9 @@ impl Sftp {
         tokio::spawn(async move {
             let _permit = permit;
             let mut recovery = None;
+            let mut identity = None;
             let result = service
-                .upload_regular(&destination, &local, &cancel, &mut t, &mut recovery)
+                .upload_regular(&destination, &local, &cancel, &mut t, &mut recovery, &mut identity)
                 .await;
             t.retry_attempt = None;
             t.upload_phase = None;
@@ -634,7 +678,7 @@ impl Sftp {
                     || !matches!(
                         tokio::time::timeout(
                             Duration::from_secs(5),
-                            service.remove_file_best_effort(host_id, &path)
+                            service.remove_owned_stage(host_id, &path, identity.as_deref())
                         )
                         .await,
                         Ok(Ok(()))
@@ -671,6 +715,7 @@ impl Sftp {
         cancel: &AtomicBool,
         t: &mut Transfer,
         recovery: &mut Option<UploadStaging>,
+        identity: &mut Option<String>,
     ) -> Result<()> {
         let host_id = &destination.host.id;
         let lease = self
@@ -719,12 +764,16 @@ impl Sftp {
                 &staging,
                 digest,
                 cancel,
+                true,
                 |progress| match progress {
                     UploadProgress::CreatingStage | UploadProgress::StageUncertain => {
                         *recovery = Some(UploadStaging::Possible(staging.clone()))
                     }
                     UploadProgress::StageNotCreated => *recovery = None,
-                    UploadProgress::Staged => *recovery = Some(UploadStaging::Confirmed(staging.clone())),
+                    UploadProgress::Staged(owner) => {
+                        *identity = owner;
+                        *recovery = Some(UploadStaging::Confirmed(staging.clone()));
+                    }
                     UploadProgress::Resuming => self.upload_stage(t, "resuming"),
                     UploadProgress::Sending(bytes) | UploadProgress::Checkpoint(bytes) => {
                         t.bytes = bytes;
@@ -751,16 +800,20 @@ impl Sftp {
         let mut attempt = 0;
         let (current, stage_version) = loop {
             let result = cancellable(cancel, async {
-                let conn = self.check_verified_upload(destination, &lease, &staging, &uploaded).await?;
-                let version = if original == "missing" {
-                    None
-                } else {
-                    let check = capture_staging_version(&conn, &staging, &uploaded.staging).await;
-                    if check.as_ref().is_err_and(transport_failed) {
-                        self.forget_upload_session(host_id, &conn).await;
+                let conn = self.upload_connection(destination, &lease).await?;
+                let check = async {
+                    let version = capture_staging_version(&conn, &staging, &uploaded.staging).await?;
+                    if identity.as_ref().is_none_or(|id| !version.starts_with(&format!("{id}:"))) {
+                        return Err(Error::Other("The verified upload changed before publication.".into()));
                     }
-                    Some(check?)
-                };
+                    // A live SSH session does not guarantee the staging path still holds the verified bytes.
+                    validate_verified_upload(&conn, &staging, &uploaded, true).await?;
+                    Ok(version)
+                }.await;
+                if check.as_ref().is_err_and(transport_failed) {
+                    self.forget_upload_session(host_id, &conn).await;
+                }
+                let version = check?;
                 Ok((conn, version))
             }).await;
             match result {
@@ -778,8 +831,8 @@ impl Sftp {
             }
         };
         destination.validate(&self.db)?;
-        let version = stage_version.as_deref();
-        let initial_stage = version.map(|version| PublicationStage { version, access: None });
+        let version = stage_version.as_str();
+        let initial_stage = Some(PublicationStage { version, access: None });
         let result = publish_if_running(cancel, async {
             // Once dispatched, publication errors already identify the stage.
             *recovery = None;
@@ -816,13 +869,16 @@ impl Sftp {
                                 ));
                             }
                             // A lost command reply can leave the transport open.
-                            let stage = if let Some(version) = version {
+                            let stage = if original != "missing" {
                                 // The original command may still rename the stage, so leave its mode alone.
                                 let access = recheck_replacement_stage(&conn, &staging, &original, version, &uploaded).await?;
                                 Some(PublicationStage { version, access: Some(access) })
                             } else {
+                                if capture_staging_version(&conn, &staging, &uploaded.staging).await? != version {
+                                    return Err(Error::Other("The upload staging file changed during publication".into()));
+                                }
                                 validate_verified_upload(&conn, &staging, &uploaded, true).await?;
-                                None
+                                Some(PublicationStage { version, access: None })
                             };
                             Ok(Some((conn, stage)))
                         })
@@ -885,6 +941,19 @@ impl Sftp {
         Ok(())
     }
 
+    async fn upload_connection(
+        &self,
+        destination: &UploadDestination,
+        lease: &Arc<Lease>,
+    ) -> Result<Arc<Conn>> {
+        destination.validate(&self.db)?;
+        let conn = self
+            .conn_with_lease(destination.host_id(), Some(lease))
+            .await?;
+        destination.validate(&self.db)?;
+        Ok(conn)
+    }
+
     pub(crate) async fn check_verified_upload(
         &self,
         destination: &UploadDestination,
@@ -892,11 +961,7 @@ impl Sftp {
         remote: &str,
         uploaded: &VerifiedUpload,
     ) -> Result<Arc<Conn>> {
-        destination.validate(&self.db)?;
-        let conn = self
-            .conn_with_lease(destination.host_id(), Some(lease))
-            .await?;
-        destination.validate(&self.db)?;
+        let conn = self.upload_connection(destination, lease).await?;
         let rehash = !Arc::ptr_eq(&uploaded.handle, &conn.handle);
         let check = validate_verified_upload(&conn, remote, uploaded, rehash).await;
         if check.as_ref().is_err_and(transport_failed) {
@@ -914,6 +979,7 @@ impl Sftp {
         remote: &str,
         expected: [u8; 32],
         cancel: &AtomicBool,
+        track_identity: bool,
         mut progress: impl FnMut(UploadProgress) + Send,
     ) -> Result<Option<VerifiedUpload>> {
         let host_id = destination.host_id();
@@ -921,6 +987,7 @@ impl Sftp {
         let source_metadata = source.metadata().await?;
         let total = source_metadata.len();
         let mut staging = None;
+        let mut original_identity = None;
         let mut create_attempted = false;
         let mut create_confirmed = false;
         let mut checkpoint = (0, Context::new(&SHA256));
@@ -966,7 +1033,13 @@ impl Sftp {
                             return Err(Error::Other("The upload staging file was changed during setup.".into()));
                         }
                         create_confirmed = true;
-                        progress(UploadProgress::Staged);
+                        let identity = if track_identity {
+                            Some(capture_staging_identity(&conn, remote, owner).await?)
+                        } else {
+                            None
+                        };
+                        original_identity = identity.clone();
+                        progress(UploadProgress::Staged(identity));
                         staging = Some(candidate);
                         new_file = Some(file);
                     }
@@ -1000,8 +1073,16 @@ impl Sftp {
                     }
                     checkpoint = (offset, digest.clone());
                 }
-                progress(UploadProgress::Sending(offset));
                 if offset < total {
+                    if new_file.is_none() && track_identity {
+                        let current = capture_staging_identity(&conn, remote, staging.owner).await
+                            .inspect_err(|_| progress(UploadProgress::StageUncertain))?;
+                        if original_identity.as_ref() != Some(&current) {
+                            progress(UploadProgress::StageUncertain);
+                            return Err(Error::Other("The partial upload no longer matches the original staging file.".into()));
+                        }
+                    }
+                    progress(UploadProgress::Sending(offset));
                     let mut dst = match new_file {
                         Some(file) => file,
                         None => conn.s.open_with_flags(remote, OpenFlags::WRITE).await.map_err(sftp_err)?,
@@ -1049,7 +1130,7 @@ impl Sftp {
                 }
                 if !create_confirmed {
                     // The empty candidate was ambiguous until the entire approved upload was verified.
-                    progress(UploadProgress::Staged);
+                    progress(UploadProgress::Staged(None));
                 }
                 Ok(VerifiedUpload {
                     staging: Staging { owner: staging.owner, total },

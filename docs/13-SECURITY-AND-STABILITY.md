@@ -271,7 +271,7 @@ The last worker now wakes all waiters after cleanup. Both services use the same 
 
 The locked suite passed 520 core tests, the passwordless integration test, five additional SSH recovery checks and four Tauri tests. All 427 frontend tests, typechecking, command coverage, isolated binding generation, the production frontend build, source-map checks and the native debug build passed. The 34 focused tests were rerun after strengthening the SQL lock test.
 
-**SQL backup audit.** Database file jobs use a single slot and a separate cancellation channel. Tests cover repeated, mismatched and stale cancellation requests and cancellation on lock. The existing status calculation reads the cancel flag after the operation returns. A request in that interval could label a completed job cancelled. This timing case was not reproduced against a live database. Keep it separate from transfer shutdown and verify the final outcome before changing status rules.
+**SQL backup audit.** M4 identified a race where late cancellation could label a completed database file job cancelled. M6 addresses it separately from transfer shutdown.
 
 ### M5 — SQL transaction state
 
@@ -285,9 +285,25 @@ When editing ends during a writable transaction, finish it with a plain commit o
 
 The local checks passed 523 core tests, passwordless integration, five SSH recovery checks, four Tauri tests and 434 frontend tests. Typechecking, command coverage, binding comparison, source-map checks and the frontend production and native debug builds passed. Vite still reports large chunks. Table refresh was checked through the cache invalidation tests and source inspection. A manual desktop walkthrough remains unverified.
 
+### M6 — Safe transfers and database backups
+
+**SFTP.** A live folder upload previously reported success after another writer replaced its staging file. The same test now rejects the upload, preserves the replacement and leaves the original destination intact. Uploads check the staged content and file identity before publication. Downloads check the source length and modification time, verify the local copy and refuse a changed destination. Once a local rename starts, cancellation waits for its result.
+
+Independent review found that a replacement with the same owner and matching contents could receive resumed writes. The OpenSSH regression reproduced this after 8 MiB by replacing the partial file with a copy that retained its permissions and timestamps. Files now checks the original device and inode before resuming writes and publishing. The replacement stayed untouched, and a normal upload resumed after two interruptions. If the server loses the reply to exclusive creation and ownership cannot be established, Files leaves the path for inspection.
+
+**Database files.** A late cancellation no longer changes a completed job to cancelled. Server exports finish the dump and checksum before sending a separate command to create the destination. Once publication or deletion is dispatched, Rookery waits for the result. A lost reply prompts verification before retrying. Deletion checks the recorded checksum and rechecks the file identity. A cancelled import may have committed some statements.
+
+**Live verification on macOS.** Both OpenSSH integration tests passed, covering a lost reply, interrupted and resumed SFTP uploads, a substituted folder stage, download cancellation, a competing local writer and SQL forwarding. Nine direct SQL tests passed. Native backup tests exported, refused a duplicate destination, downloaded, restored, checked the restored rows and deleted the backup on PostgreSQL 16.16, MySQL 8.0.46 and MariaDB 11.4.14. They also covered compressed SQL on both MySQL-family servers and a PostgreSQL server backup through SSH. A separate PostgreSQL cancellation test confirmed that the first insert survived and the second did not run.
+
+To repeat the backup checks, use an empty disposable `rookery_backup_test` database and set `ROOKERY_TEST_BACKUP_URL` for one engine at a time. Run the ignored `native_backup_round_trip` test with compatible native clients. PostgreSQL also supports `postgres_partial_import_cancellation` and, with `ROOKERY_TEST_SSH` and server-side `pg_dump`, `server_backup_round_trip`. Run them serially. The local PostgreSQL 18 restore client failed against PostgreSQL 16, and the installed MySQL client lacked MariaDB’s authentication plugin. The reruns used PostgreSQL 16 and MariaDB 11.4 tools respectively.
+
+**Local checks on macOS.** The locked run passed 534 core tests, passwordless integration, five additional SSH recovery tests and four Tauri tests. All 434 frontend tests passed, along with typechecking, command coverage, isolated binding comparison, the production frontend build, source-map checks and the native debug build. Two shell fixtures for backup cancellation and gzip timed out during an intermediate run. Both passed three consecutive isolated runs and the full rerun without changing their timeouts.
+
+**Limits.** Verifying staged files adds reads and remote commands. The tested SSH host provides GNU coreutils, including `stat -c`, `ln -T` and `mv -T`. A final identity check and a rename or unlink are separate filesystem operations, so a competing writer can still race that interval. A change that preserves source size and modification time may escape download detection.
+
 ### Remaining work
 
-- Verify the M4 native last-window and active-transfer paths on Linux and Windows. M6 transfer publication remains separate work.
+- Verify native shutdown and M6 filesystem behavior on Linux and Windows.
 - Verify interrupted release recovery with mocked assets before publishing.
 
 ## Phase 5 — UI and UX

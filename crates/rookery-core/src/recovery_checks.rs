@@ -55,6 +55,18 @@ pub(crate) async fn exercise_files(core: &Core, profile: &Path, host: &str) {
         .unwrap();
     assert_eq!(status.state, TransferState::Done, "{:?}", status.error);
     let path = format!("{dir}/project/test.txt");
+    // Replace the staged file after the transfer finished and before the server's final check.
+    let conn = core.sftp.conn(host).await.unwrap();
+    conn.swap_before_publication.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut events = core.subscribe_events();
+    let id = core.sftp.upload_dir(host, folder.clone(), &dir).await.unwrap();
+    let outcome = terminal_transfer(&mut events, &id).await;
+    assert_eq!(outcome.state, TransferState::Failed, "{outcome:?}");
+    assert!(!conn.swap_before_publication.load(std::sync::atomic::Ordering::Relaxed));
+    drop(conn);
+    let files = core.sftp.list(host, &format!("{dir}/project")).await.unwrap();
+    let stage = files.iter().find(|entry| entry.name.ends_with(".part")).expect("preserve the unrelated file");
+    assert_eq!(core.sftp.read_small(host, &format!("{dir}/project/{}", stage.name), 100).await.unwrap(), b"swapped");
     let opened = core.editor.open(host, &path).await.unwrap();
     assert_eq!(opened.content, "initial");
     let draft = core.sftp.edit_open(host, &path).await.unwrap();
@@ -169,6 +181,45 @@ pub(crate) async fn exercise_files(core: &Core, profile: &Path, host: &str) {
             .await
             .unwrap();
         assert_eq!(out.stdout, "agent-ok");
+    }
+}
+
+async fn terminal_transfer(
+    events: &mut tokio::sync::broadcast::Receiver<CoreEvent>,
+    id: &str,
+) -> crate::model::Transfer {
+    tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let CoreEvent::Transfer { transfer } = events.recv().await.unwrap() else { continue };
+            if transfer.id == id && matches!(transfer.state, TransferState::Done | TransferState::Failed | TransferState::Cancelled) {
+                break transfer;
+            }
+        }
+    }).await.expect("transfer should report a terminal outcome")
+}
+
+/// Use the large file from the resumable upload so another writer can intervene
+/// after the download starts and before publication.
+pub(crate) async fn exercise_downloads(core: &Core, host: &str, remote: &str, bytes: &[u8]) {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("download.bin");
+    let mut events = core.subscribe_events();
+    for expected in [TransferState::Done, TransferState::Cancelled, TransferState::Failed] {
+        let id = core.sftp.download(host, remote, target.clone()).await.unwrap();
+        match expected {
+            TransferState::Cancelled => core.sftp.cancel(&id),
+            TransferState::Failed => std::fs::write(&target, b"other writer").unwrap(),
+            _ => {}
+        }
+        let outcome = terminal_transfer(&mut events, &id).await;
+        assert_eq!(outcome.state, expected, "{:?}", outcome.error);
+        let content = std::fs::read(&target).unwrap();
+        if expected == TransferState::Failed {
+            assert_eq!(content, b"other writer");
+            assert!(outcome.error.unwrap().contains("destination changed"));
+        } else {
+            assert!(content == bytes);
+        }
     }
 }
 

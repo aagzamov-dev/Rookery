@@ -209,6 +209,9 @@ impl russh::server::Handler for Client {
                 remote.data.as_slice()
             };
             let checksum = sha(data);
+            if remote.scenario == Scenario::PublishSameSizeChange {
+                remote.data[0] ^= 1;
+            }
             if remote.scenario == Scenario::DockerStageChanged {
                 // Return the valid initial checksum, then replace the staging path.
                 remote.stage_inode += 1;
@@ -255,6 +258,15 @@ impl russh::server::Handler for Client {
             "ROOKERY-DIR:/var/tmp\n".into()
         } else if cmd == "id -u" {
             "1000\n".into()
+        } else if cmd.contains("ROOKERY-OWNER:") {
+            format!("ROOKERY-OWNER:1:{}:1000:1\n", remote.stage_inode)
+        } else if cmd.contains("stat -c '%d:%i:%u:%h'") && cmd.contains("rm --") {
+            if cmd.contains(&format!("'1:{}:1000:1'", remote.stage_inode)) {
+                remote.stage = None;
+            } else {
+                exit = 1;
+            }
+            String::new()
         } else if cmd.contains("ROOKERY-STAGE:") {
             remote.stage_identity_checks += 1;
             lose_reply = remote.scenario == Scenario::PublishIdentityReplyLost && remote.stage_identity_checks == 1;
@@ -279,10 +291,14 @@ impl russh::server::Handler for Client {
                 None => "missing\n".into(),
                 Some(target) => format!("{}\n", target_stat(&cmd, target, remote.scenario)),
             }
-        } else if cmd.contains("ln --") || cmd.contains("mv -f --") {
+        } else if cmd.contains("ln -T --") || cmd.contains("mv -fT --") {
             remote.publication_requests += 1;
             let first = remote.publication_requests == 1;
-            if first && remote.scenario == (Scenario::PublishStageRejected { before_publication: false }) {
+            if remote.scenario == Scenario::PublishNewStageSwapped && cmd.contains("stat -c '%d:%i:%u:%h:%s|%y'") {
+                remote.stage_inode += 1;
+                remote.data = b"unrelated replacement".to_vec();
+                exit = 1;
+            } else if first && remote.scenario == (Scenario::PublishStageRejected { before_publication: false }) {
                 // A different file took the staging name after capture. The server
                 // checks the inode before chmod or rename and rejects publication.
                 assert!(cmd.contains("stat -c '%d:%i:%u:%h:%s|%y'"));
@@ -320,7 +336,7 @@ impl russh::server::Handler for Client {
                 }
                 disconnect = true;
             } else if remote.stage.is_some()
-                && ((cmd.contains("ln --") && remote.target.is_none())
+                && ((cmd.contains("ln -T --") && remote.target.is_none())
                     || remote.target.as_deref().is_some_and(|target| {
                         cmd.contains(&target_stat(&cmd, target, remote.scenario))
                     }))
@@ -441,7 +457,11 @@ impl russh_sftp::server::Handler for Files {
         }
         {
             let mut remote = self.remote.lock();
-            if remote.scenario == Scenario::DiskFull {
+            if matches!(remote.scenario, Scenario::DiskFull | Scenario::DiskFullSwapped) {
+                if remote.scenario == Scenario::DiskFullSwapped {
+                    remote.stage_inode += 1;
+                    remote.data = b"unrelated".to_vec();
+                }
                 return Ok(Status {
                     status_code: StatusCode::Failure,
                     error_message: "No space left on device".into(),
@@ -452,7 +472,7 @@ impl russh_sftp::server::Handler for Files {
                 return Err(StatusCode::Failure);
             }
             remote.data.extend(data);
-            if !matches!(remote.scenario, Scenario::Resume | Scenario::Cancel | Scenario::Corrupt | Scenario::MissingKey)
+            if !matches!(remote.scenario, Scenario::Resume | Scenario::Cancel | Scenario::SwappedPrefix | Scenario::Corrupt | Scenario::MissingKey)
                 && !remote.scenario.interrupts_reauthentication()
             {
                 return Ok(ok(id));
@@ -466,6 +486,7 @@ impl russh_sftp::server::Handler for Files {
             if remote.data.len() < limit {
                 return Ok(ok(id));
             }
+            if remote.scenario == Scenario::SwappedPrefix { remote.stage_inode += 1; }
             if remote.scenario == Scenario::Corrupt {
                 remote.data[0] ^= 1;
             }
@@ -701,6 +722,7 @@ async fn docker_resumes_using_a_connection_reused_after_idle() {
 #[tokio::test]
 async fn changed_partial_file_is_neither_published_nor_removed() {
     exercise(false, Scenario::Corrupt).await;
+    exercise(false, Scenario::SwappedPrefix).await;
 }
 
 #[tokio::test]
@@ -761,6 +783,11 @@ async fn docker_does_not_load_or_remove_a_stage_replaced_before_use() {
 }
 
 #[tokio::test]
+async fn files_keep_a_substituted_stage_after_write_failure() {
+    exercise(false, Scenario::DiskFullSwapped).await;
+}
+
+#[tokio::test]
 async fn disk_full_stops_both_uploads_without_retrying() {
     exercise(false, Scenario::DiskFull).await;
     exercise(true, Scenario::DiskFull).await;
@@ -785,7 +812,7 @@ async fn definitive_exclusive_create_failure_reports_no_possible_stage() {
 }
 
 #[tokio::test]
-async fn both_uploads_can_resume_after_the_exclusive_create_reply_is_lost() {
+async fn files_preserve_unconfirmed_create_while_docker_resumes() {
     exercise(false, Scenario::ResumeCreate).await;
     exercise(true, Scenario::ResumeCreate).await;
 }
@@ -845,6 +872,16 @@ async fn files_do_not_chmod_a_substituted_stage_even_with_identical_bytes() {
 #[tokio::test]
 async fn files_do_not_delete_a_substituted_stage_after_publication_rejection() {
     exercise(false, Scenario::PublishStageRejected { before_publication: false }).await;
+}
+
+#[tokio::test]
+async fn files_reject_a_swapped_stage_when_creating_a_new_target() {
+    exercise(false, Scenario::PublishNewStageSwapped).await;
+}
+
+#[tokio::test]
+async fn files_refuse_same_size_stage_change_on_same_connection() {
+    exercise(false, Scenario::PublishSameSizeChange).await;
 }
 
 #[tokio::test]
@@ -923,7 +960,9 @@ enum Scenario {
     DropReauthentication(AuthKind),
     RejectReauthentication(AuthKind),
     OpenSshRejectReauthentication,
+    SwappedPrefix,
     Corrupt,
+    DiskFullSwapped,
     DiskFull,
     DockerTagChanged,
     DockerDaemonChanged,
@@ -939,6 +978,8 @@ enum Scenario {
     PublishUnsafeMode,
     PublishStageLinked,
     PublishStageReplaced,
+    PublishNewStageSwapped,
+    PublishSameSizeChange,
     PublishStageRejected { before_publication: bool },
     PublishIdentityReplyLost,
     PublishChanged,
@@ -964,13 +1005,13 @@ async fn exercise(docker: bool, scenario: Scenario) {
     let with_key = scenario == Scenario::ResumeWithKey;
     let scenario = if after_idle || with_key { Scenario::Resume } else { scenario };
     let cancel = matches!(scenario, Scenario::Cancel | Scenario::CancelCreate);
-    let corrupt = scenario == Scenario::Corrupt;
-    let full = scenario == Scenario::DiskFull;
+    let corrupt = (!docker && scenario == Scenario::ResumeCreate) || matches!(scenario, Scenario::Corrupt | Scenario::SwappedPrefix);
+    let full = matches!(scenario, Scenario::DiskFull | Scenario::DiskFullSwapped);
     let unsafe_publication = matches!(
         scenario,
         Scenario::PublishWrongGroup | Scenario::PublishChanged | Scenario::PublishChangedBeforeRetry | Scenario::PublishCoarseTimestamps
             | Scenario::PublishStageChanged | Scenario::PublishStageLinked | Scenario::PublishStageReplaced
-            | Scenario::PublishStageRejected { .. } | Scenario::PublishUnsafeMode
+            | Scenario::PublishNewStageSwapped | Scenario::PublishSameSizeChange | Scenario::PublishStageRejected { .. } | Scenario::PublishUnsafeMode
     );
     let target = matches!(
         scenario,
@@ -1294,6 +1335,17 @@ async fn exercise(docker: bool, scenario: Scenario) {
             assert_eq!(server.target.as_deref(), Some(b"original".as_slice()));
             return;
         }
+        Scenario::PublishNewStageSwapped => {
+            assert_eq!(server.publication_requests, 1);
+            assert_eq!(server.data, b"unrelated replacement");
+            assert!(server.target.is_none());
+            return;
+        }
+        Scenario::PublishSameSizeChange => {
+            assert_eq!(server.publication_requests, 0);
+            assert!(server.target.is_none());
+            return;
+        }
         Scenario::PublishStageRejected { before_publication } => {
             assert_eq!(server.publication_requests, usize::from(!before_publication));
             assert_eq!(server.publications, 0);
@@ -1328,6 +1380,12 @@ async fn exercise(docker: bool, scenario: Scenario) {
             return;
         }
         Scenario::ResumeCreate => {
+            if !docker {
+                assert_eq!(server.offsets, [0]);
+                assert!(server.stage.is_some() && server.data.is_empty());
+                assert_eq!(server.publication_requests, 0);
+                return;
+            }
             assert_eq!(server.offsets, [0, 0]);
             assert_eq!(server.data, bytes);
             assert_eq!(server.publications, usize::from(!docker));
@@ -1363,7 +1421,10 @@ async fn exercise(docker: bool, scenario: Scenario) {
         assert_eq!(server.loads, 0);
         assert_eq!(server.offsets, [0]);
         assert_eq!(phases.iter().any(|phase| phase == "paused"), cancel);
-        if full {
+        if scenario == Scenario::DiskFullSwapped {
+            assert!(server.stage.is_some());
+            assert_eq!(server.data, b"unrelated");
+        } else if full {
             assert!(server.stage.is_none(), "an owned, unchanged stage should be cleaned up");
         }
         return;
@@ -1378,7 +1439,7 @@ async fn exercise(docker: bool, scenario: Scenario) {
     assert_eq!(server.logins, 3);
     assert_eq!(paused_bytes, [0, (9 * MIB) as u64, bytes.len() as u64]);
     assert!(server.data == bytes);
-    assert_eq!(server.checksum_checks, 2);
+    assert_eq!(server.checksum_checks, if docker { 2 } else { 3 });
     assert_eq!(phases.iter().filter(|p| p.as_str() == "resuming").count(), 2, "{phases:?}");
     if docker {
         assert_eq!(server.inventory_checks, 2);
