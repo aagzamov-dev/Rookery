@@ -88,11 +88,7 @@ pub fn list(value: &str) -> Result<Vec<FileEntry>> {
             mode,
         });
     }
-    entries.sort_by(|a, b| {
-        (a.kind != FileKind::Dir)
-            .cmp(&(b.kind != FileKind::Dir))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    entries.sort_by_cached_key(|entry| (entry.kind != FileKind::Dir, entry.name.to_lowercase()));
     Ok(entries)
 }
 pub fn mkdir(value: &str) -> Result<()> {
@@ -156,7 +152,7 @@ pub fn rename(from: &str, to: &str) -> Result<()> {
     }
     rename_exclusive(&path(from)?, &to)
 }
-fn rename_exclusive(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -353,10 +349,15 @@ pub fn executable(program: &str) -> PathBuf {
 }
 
 pub fn command(program: &str) -> tokio::process::Command {
-    let mut c = tokio::process::Command::new(executable(program));
+    let mut c = process_command(program);
     if program == "docker" {
         pin_docker_command(&mut c, &docker_endpoint());
     }
+    c
+}
+
+fn process_command(program: &str) -> tokio::process::Command {
+    let mut c = tokio::process::Command::new(executable(program));
     c.kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -380,9 +381,32 @@ pub async fn run_output(
     seconds: u64,
     combine: bool,
 ) -> Result<String> {
-    let mut command = command(program);
+    run_command_output(program, command(program).args(args), cwd, seconds, combine).await
+}
+
+pub(crate) async fn run_docker_at(
+    endpoint: &str,
+    args: &[&str],
+    seconds: u64,
+    combine: bool,
+    stdin: Option<std::fs::File>,
+) -> Result<String> {
+    let mut command = process_command("docker");
+    pin_docker_command(&mut command, endpoint);
+    if let Some(file) = stdin {
+        command.stdin(Stdio::from(file));
+    }
+    run_command_output("docker", command.args(args), None, seconds, combine).await
+}
+
+async fn run_command_output(
+    program: &str,
+    command: &mut tokio::process::Command,
+    cwd: Option<&Path>,
+    seconds: u64,
+    combine: bool,
+) -> Result<String> {
     command
-        .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -515,16 +539,24 @@ impl Metrics {
     }
 }
 
-pub async fn docker_stream<F, Fut>(values: Vec<String>, mut emit: F) -> Result<()>
+pub async fn docker_stream<F, Fut>(values: Vec<String>, emit: F) -> Result<()>
 where
     F: FnMut(Vec<String>) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
-    let mut child = command("docker").args(values).spawn().map_err(|e| {
+    let child = command("docker").args(values).spawn().map_err(|e| {
         Error::Other(format!(
             "Cannot start Docker CLI: {e}. Install Docker and restart Rookery, then Reload Docker."
         ))
     })?;
+    stream_docker_child(child, emit).await
+}
+
+async fn stream_docker_child<F, Fut>(mut child: tokio::process::Child, mut emit: F) -> Result<()>
+where
+    F: FnMut(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
     let mut out = child.stdout.take().unwrap();
     let mut err = child.stderr.take().unwrap();
     let mut stdout = crate::ssh::LineSplitter::default();
@@ -534,9 +566,31 @@ where
     let mut eb = [0u8; 16384];
     let mut error = String::new();
     while out_open || err_open {
-        tokio::select! {
-            n=out.read(&mut ob),if out_open=>{let n=n?;if n==0 {out_open=false;} else {let lines=stdout.push(&ob[..n]);if !lines.is_empty(){emit(lines).await?;}}},
-            n=err.read(&mut eb),if err_open=>{let n=n?;if n==0 {err_open=false;} else {if error.len()<8192 {error.push_str(&String::from_utf8_lossy(&eb[..n.min(8192-error.len())]));}let lines=stderr.push(&eb[..n]);if !lines.is_empty(){emit(lines).await?;}}},
+        let lines = tokio::select! {
+            n = out.read(&mut ob), if out_open => {
+                let n = n?;
+                if n == 0 {
+                    out_open = false;
+                    stdout.finish().into_iter().collect()
+                } else {
+                    stdout.push(&ob[..n])
+                }
+            }
+            n = err.read(&mut eb), if err_open => {
+                let n = n?;
+                if n == 0 {
+                    err_open = false;
+                    stderr.finish().into_iter().collect()
+                } else {
+                    if error.len() < 8192 {
+                        error.push_str(&String::from_utf8_lossy(&eb[..n.min(8192 - error.len())]));
+                    }
+                    stderr.push(&eb[..n])
+                }
+            }
+        };
+        if !lines.is_empty() {
+            emit(lines).await?;
         }
     }
     let status = child.wait().await?;
@@ -599,6 +653,108 @@ pub fn docker_stream_bytes(values: Vec<String>) -> Result<tokio::sync::mpsc::Rec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn docker_stream_flushes_both_final_lines_before_returning_exit_error() {
+        let child = command("sh")
+            .args([
+                "-c",
+                "printf 'out\\nlast out'; printf 'err\\nlast err' >&2; exit 7",
+            ])
+            .spawn()
+            .unwrap();
+        let mut lines = Vec::new();
+        let error = stream_docker_child(child, |batch| {
+            lines.extend(batch);
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap_err();
+
+        assert!(matches!(error, Error::Other(s) if s == "err\nlast err"));
+        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|s| s.ends_with("out"))
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["out", "last out"]
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|s| s.ends_with("err"))
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["err", "last err"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn docker_stream_flushes_each_pipe_while_the_other_is_still_open() {
+        for script in [
+            "printf first; exec 1>&-; read -r _; printf second >&2",
+            "printf first >&2; exec 2>&-; read -r _; printf second",
+        ] {
+            let mut child = command("sh")
+                .args(["-c", script])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take();
+            let mut lines = Vec::new();
+            let stream = stream_docker_child(child, |batch| {
+                if batch.iter().any(|line| line == "first") {
+                    // Release the child only after the first pipe's tail has arrived.
+                    drop(stdin.take());
+                }
+                lines.extend(batch);
+                std::future::ready(Ok(()))
+            });
+            tokio::time::timeout(Duration::from_secs(5), stream)
+                .await
+                .expect("the first pipe's EOF must be handled before the other pipe closes")
+                .unwrap();
+
+            assert_eq!(lines, ["first", "second"]);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_list_sorts_directories_first_with_stable_unicode_ties() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["Zoo", "apple"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        for name in ["i\u{307}-file", "Zebra", "İ-file", "banana", "Ä-file"] {
+            std::fs::File::create(dir.path().join(name)).unwrap();
+        }
+        let tied_names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name == "İ-file" || name == "i\u{307}-file")
+            .collect();
+        let entries = list(&display(dir.path())).unwrap();
+        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(tied_names.len(), 2);
+        assert_eq!(
+            names,
+            [
+                "apple",
+                "Zoo",
+                "banana",
+                &tied_names[0],
+                &tied_names[1],
+                "Zebra",
+                "Ä-file",
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn computer_resource_never_acquires_an_ssh_session() {
         let dir = tempfile::tempdir().unwrap();

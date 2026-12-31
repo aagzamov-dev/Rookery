@@ -1,6 +1,7 @@
 //! SQLite storage (docs/04-DATA-SYNC-SECURITY.md §1).
 //! Secrets are never stored here — only references into the vault.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 
 use parking_lot::{Mutex, MutexGuard, ReentrantMutex, ReentrantMutexGuard};
@@ -162,6 +163,8 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX sql_history_conn ON sql_history(conn_key, ran_at DESC);
     "#,
+    "ALTER TABLE hosts ADD COLUMN terminal_mode TEXT NOT NULL DEFAULT 'standard';
+     ALTER TABLE hosts ADD COLUMN restore_terminals INTEGER NOT NULL DEFAULT 1;",
 ];
 
 /// Query history entries kept per connection.
@@ -207,16 +210,17 @@ impl Db {
         let _gate = self.gate.lock();
         self.connection().execute_batch("SAVEPOINT rookery_import")?;
         let result = work();
+        let conn = self.connection();
         match result {
             Ok(value) => {
-                if let Err(error) = self.connection().execute_batch("RELEASE SAVEPOINT rookery_import") {
-                    let _ = self.connection().execute_batch("ROLLBACK TO SAVEPOINT rookery_import; RELEASE SAVEPOINT rookery_import");
+                if let Err(error) = conn.execute_batch("RELEASE SAVEPOINT rookery_import") {
+                    let _ = conn.execute_batch("ROLLBACK TO SAVEPOINT rookery_import; RELEASE SAVEPOINT rookery_import");
                     return Err(error.into());
                 }
                 Ok(value)
             }
             Err(error) => {
-                self.connection().execute_batch("ROLLBACK TO SAVEPOINT rookery_import; RELEASE SAVEPOINT rookery_import")?;
+                conn.execute_batch("ROLLBACK TO SAVEPOINT rookery_import; RELEASE SAVEPOINT rookery_import")?;
                 Err(error)
             }
         }
@@ -224,6 +228,7 @@ impl Db {
 
     fn configure(conn: &mut Connection) -> Result<()> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let migrations = Migrations::new(MIGRATIONS.iter().map(|s| M::up(s)).collect());
         migrations.to_latest(conn)?;
@@ -334,13 +339,14 @@ impl Db {
         c.execute(
             "INSERT INTO hosts (id, group_id, name, address, port, env_label, tags_json, identity_id,
                                 jump_host_id, theme, start_view, start_folder, auto_reconnect, keepalive_s,
-                                log_session, refresh_json, sort, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                                log_session, refresh_json, sort, created_at, updated_at, terminal_mode, restore_terminals)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
              ON CONFLICT(id) DO UPDATE SET
                 group_id=excluded.group_id, name=excluded.name, address=excluded.address, port=excluded.port,
                 env_label=excluded.env_label, tags_json=excluded.tags_json, identity_id=excluded.identity_id,
                 jump_host_id=excluded.jump_host_id, theme=excluded.theme, start_view=excluded.start_view,
                 start_folder=excluded.start_folder, auto_reconnect=excluded.auto_reconnect,
+                terminal_mode=excluded.terminal_mode, restore_terminals=excluded.restore_terminals,
                 keepalive_s=excluded.keepalive_s, log_session=excluded.log_session,
                 refresh_json=excluded.refresh_json, sort=excluded.sort, updated_at=excluded.updated_at",
             params![
@@ -363,6 +369,8 @@ impl Db {
                 h.sort,
                 h.created_at,
                 h.updated_at,
+                enum_str(&h.terminal_mode)?,
+                h.restore_terminals,
             ],
         )?;
         Ok(())
@@ -393,12 +401,26 @@ impl Db {
     }
 
     pub fn save_identity(&self, mut i: Identity) -> Result<Identity> {
+        let _gate = self.gate.lock();
         if i.id.is_empty() {
             i.id = new_id();
         }
-        i.updated_at = now_ms();
+        i.updated_at = self.next_credential_version("identities", &i.id, now_ms())?;
         self.put_identity(&i)?;
         Ok(i)
+    }
+
+    /// Call under the database gate so a credential write supersedes the stored
+    /// version even within one clock tick or after syncing with a faster peer.
+    fn next_credential_version(&self, table: &str, id: &str, now: i64) -> Result<i64> {
+        let previous: Option<i64> = self.connection().query_row(
+            &format!("SELECT MAX(updated_at) FROM {table} WHERE id = ?1"),
+            [id],
+            |row| row.get(0),
+        )?;
+        let Some(previous) = previous else { return Ok(now) };
+        let next = previous.checked_add(1).ok_or_else(|| Error::Other("credential record version is out of range".into()))?;
+        Ok(now.max(next))
     }
 
     /// Write an identity as is, keeping `updated_at` (device sync / backup import).
@@ -445,6 +467,7 @@ impl Db {
         }
         d.row_limit = d.row_limit.clamp(1, 100_000);
         d.timeout_s = d.timeout_s.clamp(1, 24 * 3600);
+        let _gate = self.gate.lock();
         let now = now_ms();
         if d.id.is_empty() {
             d.id = new_id();
@@ -453,7 +476,7 @@ impl Db {
         if d.created_at == 0 {
             d.created_at = now;
         }
-        d.updated_at = now;
+        d.updated_at = self.next_credential_version("db_connections", &d.id, now)?;
         self.put_db_connection(&d)?;
         Ok(d)
     }
@@ -757,6 +780,14 @@ impl Db {
 
     // -------------------------------------------------------------- settings
 
+    pub(crate) fn credential_commit(&self) -> Result<Option<String>> {
+        let _gate = self.gate.lock();
+        if !self.connection().is_autocommit() {
+            return Err(Error::Other("SQLite has not settled the credential transaction.".into()));
+        }
+        self.get_setting(CREDENTIAL_COMMIT_KEY)
+    }
+
     pub fn get_setting<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
         let c = self.connection();
         let v: Option<String> = c
@@ -813,12 +844,20 @@ impl Db {
     fn delete_tracked(&self, table: &str, key_col: &str, kind: &str, id: &str) -> Result<()> {
         let mut c = self.connection();
         let tx = c.savepoint()?;
+        let version: Option<i64> = if matches!(kind, "identity" | "db_connection") {
+            // A credential record's sync version may be ahead of the local clock.
+            tx.query_row(&format!("SELECT MAX(updated_at) FROM {table} WHERE id = ?1"), [id], |row| row.get(0))?
+        } else {
+            None
+        };
         let n = tx.execute(&format!("DELETE FROM {table} WHERE {key_col} = ?1"), [id])?;
         if n > 0 {
+            let now = now_ms();
+            let deleted_at = version.map_or(now, |version| now.max(version));
             tx.execute(
                 "INSERT INTO tombstones (kind, id, deleted_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT(kind, id) DO UPDATE SET deleted_at = excluded.deleted_at",
-                params![kind, id, now_ms()],
+                params![kind, id, deleted_at],
             )?;
         }
         tx.commit()?;
@@ -875,7 +914,7 @@ impl Db {
         Ok(())
     }
 
-    /// Changes whenever anything that syncs changes. Cheap: a few MAX / COUNT queries.
+    /// Token used by the backup scheduler to detect changes.
     pub fn data_revision(&self) -> Result<String> {
         let c = self.connection();
         let local: Vec<String> = LOCAL_SETTING_KEYS.iter().map(|k| format!("'{k}'")).collect();
@@ -883,19 +922,32 @@ impl Db {
             "SELECT
                (SELECT COALESCE(MAX(updated_at), 0) FROM groups),
                (SELECT COALESCE(MAX(updated_at), 0) FROM hosts),
-               (SELECT COALESCE(MAX(updated_at), 0) FROM identities),
                (SELECT COALESCE(MAX(updated_at), 0) FROM snippets),
                (SELECT COALESCE(MAX(first_seen), 0) FROM known_hosts),
                (SELECT COALESCE(MAX(updated_at), 0) FROM settings WHERE key NOT IN ({}) AND key NOT LIKE 'backup.%'),
                (SELECT COALESCE(MAX(deleted_at), 0) FROM tombstones),
-               (SELECT COALESCE(MAX(updated_at), 0) FROM db_connections),
                (SELECT COUNT(*) FROM groups) + (SELECT COUNT(*) FROM hosts) + (SELECT COUNT(*) FROM identities)
                  + (SELECT COUNT(*) FROM snippets) + (SELECT COUNT(*) FROM known_hosts) + (SELECT COUNT(*) FROM tombstones)
                  + (SELECT COUNT(*) FROM db_connections)",
             local.join(",")
         );
-        let v: Vec<i64> = c.query_row(&sql, [], |r| (0..9).map(|i| r.get::<_, i64>(i)).collect())?;
-        Ok(v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(":"))
+        let v: Vec<i64> = c.query_row(&sql, [], |r| (0..7).map(|i| r.get::<_, i64>(i)).collect())?;
+        // An unrelated record with a newer version must not hide a credential change.
+        let mut credentials = DefaultHasher::new();
+        let mut query = c.prepare(
+            "SELECT 0 AS kind, id, updated_at FROM identities
+             UNION ALL SELECT 1, id, updated_at FROM db_connections
+             ORDER BY kind, id",
+        )?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            row.get::<_, i64>(0)?.hash(&mut credentials);
+            row.get::<_, String>(1)?.hash(&mut credentials);
+            row.get::<_, i64>(2)?.hash(&mut credentials);
+        }
+        let mut revision: Vec<String> = v.iter().map(|x| x.to_string()).collect();
+        revision.push(credentials.finish().to_string());
+        Ok(revision.join(":"))
     }
 
     // -------------------------------------------------------- inheritance
@@ -996,9 +1048,11 @@ pub fn resolve_refresh(chain: &[(String, RefreshSetting)]) -> EffectiveRefresh {
 
 const HOST_SELECT: &str = "SELECT id, group_id, name, address, port, env_label, tags_json, identity_id, jump_host_id,
     theme, start_view, start_folder, auto_reconnect, keepalive_s, log_session, refresh_json, sort,
-    created_at, updated_at FROM hosts";
+    created_at, updated_at, terminal_mode, restore_terminals FROM hosts";
 
 /// Settings that stay on this device (open tabs, dashboard tab, sync / backup config, SQL editor text).
+// Use the reserved local backup namespace so older versions also exclude it.
+pub(crate) const CREDENTIAL_COMMIT_KEY: &str = "backup.credential_commit";
 pub const LOCAL_SETTING_KEYS: &[&str] = &["ui.session", "ui.dashboard.tab", "sync.settings", "ui.sql.drafts", "ui.sql.tables", "ui.computer.enabled", "ui.computer.editor", "ui.git.folders.__computer__", crate::sudo::AUTO_HOSTS_KEY];
 
 pub fn is_local_setting(key: &str) -> bool {
@@ -1095,6 +1149,8 @@ fn row_host(r: &Row) -> rusqlite::Result<Host> {
         start_folder: r.get(11)?,
         auto_reconnect: r.get::<_, i64>(12)? != 0,
         keepalive_s: r.get(13)?,
+        terminal_mode: enum_parse(r.get(19)?),
+        restore_terminals: r.get(20)?,
         log_session: r.get::<_, i64>(14)? != 0,
         refresh: json_or_default(r.get(15)?),
         sort: r.get(16)?,
@@ -1150,7 +1206,7 @@ fn row_identity(r: &Row) -> rusqlite::Result<Identity> {
 pub(crate) mod tests {
     use super::*;
 
-    fn host(name: &str, group: Option<&str>) -> Host {
+    pub(crate) fn host(name: &str, group: Option<&str>) -> Host {
         Host {
             id: String::new(),
             group_id: group.map(String::from),
@@ -1166,6 +1222,8 @@ pub(crate) mod tests {
             start_folder: Some("/var/www".into()),
             auto_reconnect: true,
             keepalive_s: 30,
+            terminal_mode: Default::default(),
+            restore_terminals: true,
             log_session: false,
             refresh: RefreshSetting::default(),
             sort: 0,
@@ -1192,11 +1250,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn failed_savepoint_release_rolls_back_without_hanging() {
+        let (done, result) = std::sync::mpsc::channel();
+        // A separate thread puts an upper limit on the test when the database locks itself.
+        std::thread::spawn(move || {
+            let db = Db::open_in_memory().unwrap();
+            db.connection().execute_batch(
+                "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE child (
+                    parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED
+                 );",
+            )
+            .unwrap();
+            let save = db.atomic(|| {
+                db.connection().execute("INSERT INTO child VALUES (42)", [])?;
+                Ok(())
+            });
+            let conn = db.connection();
+            let rows: i64 = conn.query_row("SELECT COUNT(*) FROM child", [], |row| row.get(0)).unwrap();
+            done.send((save.is_err(), rows, conn.is_autocommit())).unwrap();
+        });
+        assert_eq!(
+            result.recv_timeout(std::time::Duration::from_secs(5)).expect("savepoint cleanup did not finish"),
+            (true, 0, true),
+        );
+    }
+
+    #[test]
+    fn existing_hosts_keep_standard_ssh_after_migration() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let previous = &MIGRATIONS[..MIGRATIONS.len() - 1];
+        Migrations::new(previous.iter().map(|s| M::up(s)).collect()).to_latest(&mut conn).unwrap();
+        conn.execute_batch("INSERT INTO hosts (id, name, address, created_at, updated_at)
+                            VALUES ('old', 'old', 'example.org', 1, 1)").unwrap();
+        Db::configure(&mut conn).unwrap();
+        let old = conn.query_row(HOST_SELECT, [], row_host).unwrap();
+        assert_eq!(old.terminal_mode, TerminalMode::Standard);
+        assert_eq!(old.keepalive_s, 30);
+        assert!(old.restore_terminals);
+    }
+
+    #[test]
     fn host_roundtrip() {
         let db = Db::open_in_memory().unwrap();
         let g = db.save_group(group("Production", None)).unwrap();
         let h = db.save_host(host("prod-api-01", Some(&g.id))).unwrap();
         let loaded = db.get_host(&h.id).unwrap();
+        assert_eq!(loaded.terminal_mode, TerminalMode::Standard);
+        assert!(loaded.restore_terminals);
+        let mut changed = loaded.clone();
+        changed.terminal_mode = TerminalMode::Persistent;
+        changed.restore_terminals = false;
+        db.save_host(changed).unwrap();
+        let updated = db.get_host(&h.id).unwrap();
+        assert_eq!(updated.terminal_mode, TerminalMode::Persistent);
+        assert!(!updated.restore_terminals);
         assert_eq!(loaded.name, "prod-api-01");
         assert_eq!(loaded.env_label, EnvLabel::Prod);
         assert_eq!(loaded.tags, vec!["laravel".to_string()]);

@@ -82,7 +82,7 @@ docs/                   all documentation (this file, specs, CHANGELOG, screensh
    - On Windows the shell owns plain Ctrl+letter unless the user bound it.
 10. **zustand v5:** a selector must not return a new array or object on every call (it loops forever). Use `useMemo`, or select primitives.
 11. **Dependencies:**
-    - The workspace has `rust-version = "1.90"`.
+    - The workspace has `rust-version = "1.94"`.
     - Before adding a crate, check `cargo info <crate>@<ver>` for `rust-version`, features, and yanked transitive deps. Example: all `zip` 2.x / 4.x are yanked, so `tauri-plugin-updater` runs with `default-features = false`.
 
 ## 5. Working rules (how the product owner wants us to work)

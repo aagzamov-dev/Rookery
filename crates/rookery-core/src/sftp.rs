@@ -6,24 +6,27 @@
 //! and preserve remote-version conflict checks.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{broadcast, Semaphore};
+use tokio::sync::{broadcast, OnceCell, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::model::{FileEntry, FileKind, Transfer, TransferState};
-use crate::ssh::{exec, exec_stream, ConnectionManager, Lease, StreamChunk};
+use crate::ssh::{exec, exec_stream, ConnectionManager, Lease, SshTarget, StreamChunk};
 use crate::terminal::shell_quote;
 use crate::{new_id, CoreEvent, Error, Result};
 
+mod draft;
 mod upload;
+use draft::{Baseline, Draft};
 pub(crate) use upload::{transport_failed, UploadDestination, UploadProgress, UploadStaging};
 
 const CHUNK: usize = 64 * 1024;
@@ -40,12 +43,43 @@ pub(crate) struct Conn {
     pub(crate) lease: Arc<Lease>,
     pub(crate) s: SftpSession,
     pub(crate) handle: Arc<crate::ssh::SshHandle>,
+    target: SshTarget,
+    #[cfg(test)]
+    pub(crate) delay_publication_reply: AtomicBool,
 }
 
 struct EditWatch {
     task: JoinHandle<()>,
-    base_mtime: Arc<Mutex<i64>>,
-    local: PathBuf,
+    draft: Arc<Draft>,
+}
+
+struct EditSource {
+    bytes: Vec<u8>,
+    mtime: Option<u32>,
+    target: SshTarget,
+    canonical_remote: String,
+}
+
+impl Drop for EditWatch {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+type EditKey = (String, String);
+
+#[derive(Default, PartialEq, Eq)]
+enum UploadAdmission {
+    #[default]
+    Open,
+    Stopping,
+    Exiting,
+}
+
+#[derive(Default)]
+struct Uploads {
+    admission: UploadAdmission,
+    running: HashMap<String, Arc<AtomicBool>>,
 }
 
 pub struct Sftp {
@@ -56,9 +90,8 @@ pub struct Sftp {
     cache_dir: PathBuf,
     sessions: tokio::sync::Mutex<HashMap<String, Arc<Conn>>>,
     transfers: Mutex<HashMap<String, JoinHandle<()>>>,
-    uploads: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    stopping_uploads: AtomicBool,
-    edits: Mutex<HashMap<String, EditWatch>>,
+    uploads: Mutex<Uploads>,
+    edits: Mutex<HashMap<EditKey, Arc<OnceCell<EditWatch>>>>,
     transfer_slots: Arc<Semaphore>,
     status: Mutex<HashMap<String, Transfer>>,
     /// Running ZIP / tar.gz jobs by the id the UI gave them, for Cancel.
@@ -116,7 +149,6 @@ impl Sftp {
             sessions: Default::default(),
             transfers: Default::default(),
             uploads: Default::default(),
-            stopping_uploads: AtomicBool::new(false),
             edits: Default::default(),
             transfer_slots: Arc::new(Semaphore::new(4)),
             status: Default::default(),
@@ -141,11 +173,15 @@ impl Sftp {
                 Some(lease) => lease.clone(),
                 None => Arc::new(self.conns.acquire(host_id).await?),
             };
-            let handle = lease.handle().await?;
+            let crate::ssh::ConnectedSsh { handle, target } = lease.connected().await?;
             let ch = handle.channel_open_session().await?;
             ch.request_subsystem(true, "sftp").await?;
             let s = SftpSession::new(ch.into_stream()).await.map_err(sftp_err)?;
-            Ok::<_, Error>(Arc::new(Conn { lease, s, handle }))
+            Ok::<_, Error>(Arc::new(Conn {
+                lease, s, handle, target,
+                #[cfg(test)]
+                delay_publication_reply: AtomicBool::new(false),
+            }))
         }).await.map_err(|_| Error::Ssh("SFTP connection timed out; retry after checking the network".into()))??;
         map.insert(host_id.to_string(), c.clone());
         Ok(c)
@@ -241,7 +277,7 @@ impl Sftp {
              if [ -e {dst} ] || [ -L {dst} ]; then echo 'A file or folder with this name already exists; nothing was replaced.'; exit 1; fi; \
              cp -p -- {src} {dst} 2>&1"
         );
-        let out = exec(&h, &command, Duration::from_secs(600)).await?;
+        let out = crate::ssh::action_reply(exec(&h, &command, Duration::from_secs(600)).await)?;
         if out.exit != Some(0) {
             return Err(Error::Other(out.stdout.trim().to_string()));
         }
@@ -359,14 +395,17 @@ impl Sftp {
                 },
                 // Dropping the receiver closes the channel: the server sends SIGHUP and the
                 // script deletes its temporary file or folder.
-                _ = cancel.notified() => return Err(Error::Other("Cancelled; nothing was created.".into())),
-                _ = &mut deadline => return Err(Error::Other("Stopped after 3 hours; nothing was created.".into())),
+                _ = cancel.notified() => return Err(Error::Other(format!("Cancelled. {}", crate::ssh::UNKNOWN_OUTCOME))),
+                _ = &mut deadline => return Err(Error::Other(format!("Stopped after 3 hours. {}", crate::ssh::UNKNOWN_OUTCOME))),
             }
+        }
+        if exit.is_none() {
+            return Err(Error::Ssh(crate::ssh::UNKNOWN_OUTCOME.into()));
         }
         if exit != Some(0) {
             let text = String::from_utf8_lossy(&output).replace('\r', "");
             let message = text.trim();
-            return Err(Error::Other(if message.is_empty() { "The archive was not created (the connection closed).".into() } else { message.to_string() }));
+            return Err(Error::Other(if message.is_empty() { "The remote archive command failed.".into() } else { message.to_string() }));
         }
         Ok(())
     }
@@ -387,8 +426,8 @@ impl Sftp {
         if recursive {
             let lease = self.conns.acquire(host_id).await?;
             let h = lease.handle().await?;
-            let out = exec(&h, &format!("rm -rf -- {} 2>&1", shell_quote(p)), Duration::from_secs(120)).await?;
-            if out.exit.unwrap_or(0) != 0 {
+            let out = crate::ssh::action_reply(exec(&h, &format!("rm -rf -- {} 2>&1", shell_quote(p)), Duration::from_secs(120)).await)?;
+            if out.exit != Some(0) {
                 return Err(Error::Other(out.stdout.trim().to_string()));
             }
             return Ok(());
@@ -445,7 +484,7 @@ impl Sftp {
         }
         let lease = self.conns.acquire(host_id).await?;
         let h = lease.handle().await?;
-        let out = exec(&h, &format!("rm -f -- {} 2>&1", shell_quote(remote)), Duration::from_secs(30)).await?;
+        let out = crate::ssh::action_reply(exec(&h, &format!("rm -f -- {} 2>&1", shell_quote(remote)), Duration::from_secs(30)).await)?;
         if out.exit == Some(0) { Ok(()) } else { Err(Error::Other(out.stdout.trim().chars().take(200).collect())) }
     }
 
@@ -455,100 +494,141 @@ impl Sftp {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .ok_or_else(|| Error::Other("not a folder".into()))?;
-        // Walk first: folder list + files with sizes (so progress has a total).
-        let mut dirs: Vec<String> = vec![String::new()];
-        let mut files: Vec<(PathBuf, String, u64)> = Vec::new();
-        let mut stack = vec![(local.clone(), String::new())];
-        while let Some((dir, rel)) = stack.pop() {
-            let mut rd = tokio::fs::read_dir(&dir).await?;
-            while let Some(e) = rd.next_entry().await? {
-                let ft = e.file_type().await?;
-                let child_rel = if rel.is_empty() { e.file_name().to_string_lossy().into_owned() } else { format!("{rel}/{}", e.file_name().to_string_lossy()) };
-                if ft.is_dir() {
-                    dirs.push(child_rel.clone());
-                    stack.push((e.path(), child_rel));
-                } else if ft.is_file() {
-                    files.push((e.path(), child_rel, e.metadata().await?.len()));
-                }
-            }
-        }
-        let root = format!("{}/{}", remote_dir.trim_end_matches('/'), name);
         let id = new_id();
         let mut t = Transfer {
             id: id.clone(),
             host_id: host_id.to_string(),
-            name: format!("{name}/ ({} files)", files.len()),
+            name: format!("{name}/"),
             upload: true,
-            remote: root.clone(),
+            remote: format!("{}/{}", remote_dir.trim_end_matches('/'), name),
             bytes: 0,
-            total: files.iter().map(|f| f.2).sum(),
+            total: 0,
             state: TransferState::Running,
-            upload_phase: None,
+            upload_phase: Some("preparing".into()),
             retry_attempt: None,
             error: None,
         };
-        let me = self.clone();
-        let host = host_id.to_string();
         let permit = self.transfer_slots.clone().try_acquire_owned()
             .map_err(|_| Error::Other("Four transfers are already running; wait for one to finish".into()))?;
+        let cancel = self.register_upload(&id)?;
+        let me = self.clone();
         self.emit(&t);
-        let (start, ready) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
+        tokio::spawn(async move {
             let _permit = permit;
-            if ready.await.is_err() { return; }
             let mut recovery = None;
-            let res: Result<()> = async {
-                let c = me.conn(&host).await?;
-                for d in &dirs {
-                    let p = if d.is_empty() { root.clone() } else { format!("{root}/{d}") };
-                    if c.s.metadata(&p).await.is_err() {
-                        c.s.create_dir(&p).await.map_err(sftp_err)?;
-                    }
-                }
-                let mut buf = vec![0u8; CHUNK];
-                let mut last = Instant::now();
-                for (path, rel, _) in &files {
-                    let mut src = tokio::fs::File::open(path).await?;
-                    let remote = format!("{root}/{rel}");
-                    let (staging, original) = prepare_upload(&c, &remote).await?;
-                    recovery = Some(staging.clone());
-                    let mut dst = create_staging(&c, &staging).await?;
-                    loop {
-                        let n = src.read(&mut buf).await?;
-                        if n == 0 {
-                            break;
-                        }
-                        dst.write_all(&buf[..n]).await?;
-                        t.bytes += n as u64;
-                        if last.elapsed() >= PROGRESS_EVERY {
-                            me.emit(&t);
-                            last = Instant::now();
-                        }
-                    }
-                    dst.shutdown().await?;
-                    finish_upload(&c, &staging, &remote, &original).await?;
-                    recovery = None;
-                }
-                Ok(())
-            }
-            .await;
-            match res {
+            let mut session = None;
+            let result = me.upload_folder(local, &cancel, &mut t, &mut session, &mut recovery).await;
+            t.upload_phase = None;
+            match result {
                 Ok(()) => t.state = TransferState::Done,
-                Err(e) => {
-                    t.state = TransferState::Failed;
-                    me.sessions.lock().await.remove(&t.host_id);
-                    t.error = Some(match &recovery {
-                        Some(path) => format!("{e}. Partial recovery file: {path}"),
-                        None => e.to_string(),
+                Err(error) => {
+                    t.state = if upload::stopped(&cancel) { TransferState::Cancelled } else { TransferState::Failed };
+                    if let Some(conn) = session {
+                        me.forget_upload_session(&t.host_id, &conn).await;
+                    }
+                    t.error = Some(match recovery {
+                        Some(path) => format!("{error}. Partial recovery file may remain at {path}."),
+                        None => error.to_string(),
                     });
                 }
             }
             me.emit(&t);
-            me.transfers.lock().remove(&t.id);
+            me.uploads.lock().running.remove(&t.id);
         });
-        self.transfers.lock().insert(id.clone(), task);
-        let _ = start.send(());
         Ok(id)
+    }
+
+    async fn upload_folder(
+        &self,
+        local: PathBuf,
+        cancel: &AtomicBool,
+        t: &mut Transfer,
+        session: &mut Option<Arc<Conn>>,
+        recovery: &mut Option<String>,
+    ) -> Result<()> {
+        use upload::{cancellable, publish_if_running, stopped};
+
+        // Get the total before sending files. Dropping the walk stops waiting on local I/O.
+        let (dirs, files) = cancellable(cancel, async {
+            let mut dirs = vec![String::new()];
+            let mut files = Vec::new();
+            let mut stack = vec![(local, String::new())];
+            while let Some((dir, rel)) = stack.pop() {
+                let mut rd = tokio::fs::read_dir(dir).await?;
+                while let Some(entry) = rd.next_entry().await? {
+                    let kind = entry.file_type().await?;
+                    let name = entry.file_name();
+                    let child_rel = if rel.is_empty() {
+                        name.to_string_lossy().into_owned()
+                    } else {
+                        format!("{rel}/{}", name.to_string_lossy())
+                    };
+                    if kind.is_dir() {
+                        dirs.push(child_rel.clone());
+                        stack.push((entry.path(), child_rel));
+                    } else if kind.is_file() {
+                        files.push((entry.path(), child_rel, entry.metadata().await?.len()));
+                    }
+                }
+            }
+            Ok((dirs, files))
+        }).await?;
+        t.name.push_str(&format!(" ({} files)", files.len()));
+        t.total = files.iter().map(|file| file.2).sum();
+        self.emit(t);
+
+        let conn = cancellable(cancel, self.conn(&t.host_id)).await?;
+        *session = Some(conn.clone());
+        cancellable(cancel, async {
+            for dir in dirs {
+                let path = if dir.is_empty() { t.remote.clone() } else { format!("{}/{dir}", t.remote) };
+                if conn.s.metadata(&path).await.is_err() {
+                    conn.s.create_dir(&path).await.map_err(sftp_err)?;
+                }
+            }
+            Ok(())
+        }).await?;
+
+        let mut buffer = vec![0; CHUNK];
+        let mut last = Instant::now();
+        for (path, rel, _) in files {
+            if stopped(cancel) {
+                return Err(Error::Other("Upload cancelled".into()));
+            }
+            self.upload_stage(t, "uploading");
+            let remote = format!("{}/{rel}", t.remote);
+            let (staging, original) = cancellable(cancel, async {
+                let mut src = tokio::fs::File::open(path).await?;
+                let (staging, original) = prepare_upload(&conn, &remote).await?;
+                let mut dst = open_folder_staging(&conn.s, &staging, recovery).await?;
+                loop {
+                    let n = src.read(&mut buffer).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    dst.write_all(&buffer[..n]).await?;
+                    t.bytes += n as u64;
+                    if last.elapsed() >= PROGRESS_EVERY {
+                        self.emit(t);
+                        last = Instant::now();
+                    }
+                }
+                dst.shutdown().await?;
+                Ok((staging, original))
+            }).await?;
+            publish_if_running(cancel, async {
+                self.upload_stage(t, "publishing");
+                finish_upload(&conn, &staging, &remote, &original).await
+            }).await.map_err(|error| {
+                if transport_failed(&error) {
+                    Error::Ssh(format!("{error}. Publication of {remote} could not be confirmed"))
+                } else {
+                    error
+                }
+            })?;
+            *recovery = None;
+        }
+        Ok(())
     }
 
     pub async fn download(self: &Arc<Self>, host_id: &str, remote: &str, local: PathBuf) -> Result<String> {
@@ -582,8 +662,7 @@ impl Sftp {
             let res: Result<()> = async {
                 let mut src = c.s.open(&remote).await.map_err(sftp_err)?;
                 let tmp = local.with_file_name(format!(".{}.{}.rookerypart", local.file_name().unwrap_or_default().to_string_lossy(), t.id));
-                recovery = Some(tmp.to_string_lossy().into_owned());
-                let mut dst = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).await?;
+                let mut dst = open_download_staging(&tmp, &mut recovery).await?;
                 let mut buf = vec![0u8; CHUNK];
                 let mut last = Instant::now();
                 loop {
@@ -611,7 +690,7 @@ impl Sftp {
                     t.state = TransferState::Failed;
                     me.sessions.lock().await.remove(&t.host_id);
                     t.error = Some(match &recovery {
-                        Some(path) => format!("{e}. Partial recovery file: {path}"),
+                        Some(path) => format!("{e}. Partial recovery file: {}", path.display()),
                         None => e.to_string(),
                     });
                 }
@@ -625,7 +704,7 @@ impl Sftp {
     }
 
     pub fn cancel(&self, transfer_id: &str) {
-        if let Some(cancel) = self.uploads.lock().get(transfer_id) {
+        if let Some(cancel) = self.uploads.lock().running.get(transfer_id) {
             cancel.store(true, Ordering::SeqCst);
             return;
         }
@@ -642,22 +721,11 @@ impl Sftp {
 
     // --------------------------------------------------------- edit locally
 
-    fn edit_key(host_id: &str, remote: &str) -> String {
-        format!("{host_id}|{remote}")
+    fn edit_key(host_id: &str, remote: &str) -> EditKey {
+        (host_id.to_owned(), remote.to_owned())
     }
 
-    fn local_copy_path(&self, host_id: &str, remote: &str) -> PathBuf {
-        let (dir, name) = remote.rsplit_once('/').unwrap_or(("", remote));
-        let safe_dir: String = dir.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
-        self.cache_dir.join("edit").join(host_id).join(safe_dir).join(name)
-    }
-
-    async fn remote_mtime(&self, host_id: &str, remote: &str) -> Result<i64> {
-        let c = self.conn(host_id).await?;
-        let r = c.s.metadata(remote).await;
-        Ok(self.on_err(host_id, r).await?.mtime.unwrap_or(0) as i64)
-    }
-
+    #[cfg(test)]
     async fn upload_bytes(&self, host_id: &str, remote: &str, bytes: &[u8]) -> Result<()> {
         let c = self.conn(host_id).await?;
         let (staging, original) = prepare_upload(&c, remote).await?;
@@ -683,9 +751,34 @@ impl Sftp {
         Ok(data)
     }
 
-    /// Download `remote` to the edit cache, start watching it, return the local path to open.
+    /// Reopen a local draft or download a new copy, then watch for saves.
     pub async fn edit_open(self: &Arc<Self>, host_id: &str, remote: &str) -> Result<PathBuf> {
+        if !self.vault.lock().is_unlocked() {
+            return Err(Error::VaultLocked);
+        }
+        if !remote.starts_with('/') || remote.ends_with('/') || remote.contains('\0') {
+            return Err(Error::Other("Enter an absolute file path".into()));
+        }
+        let target = self.configured_edit_target(host_id)?;
+        self.open_edit_with(host_id, remote, target.as_ref(), || self.read_edit_source(host_id, remote)).await
+    }
+
+    fn configured_edit_target(&self, host_id: &str) -> Result<Option<SshTarget>> {
+        let host = self.db.get_host(host_id)?;
+        let Some(known) = self.db.get_known_host(host_id)? else { return Ok(None) };
+        let Some(identity) = self.db.resolve_identity_id(&host)? else { return Ok(None) };
+        let username = self.db.get_identity(&identity)?.username;
+        Ok(Some(SshTarget { address: host.address, port: host.port, username, fingerprint: known.fingerprint }))
+    }
+
+    async fn read_edit_source(&self, host_id: &str, remote: &str) -> Result<EditSource> {
         let c = self.conn(host_id).await?;
+        let canonical_remote = self.on_err(host_id, c.s.canonicalize(remote).await).await?;
+        let (bytes, mtime) = self.read_edit_bytes(&c, host_id, &canonical_remote).await?;
+        Ok(EditSource { bytes, mtime, target: c.target.clone(), canonical_remote })
+    }
+
+    async fn read_edit_bytes(&self, c: &Conn, host_id: &str, remote: &str) -> Result<(Vec<u8>, Option<u32>)> {
         let r = c.s.metadata(remote).await;
         let meta = self.on_err(host_id, r).await?;
         if meta.size.unwrap_or(0) > EDIT_MAX_BYTES {
@@ -695,52 +788,150 @@ impl Sftp {
         let mut data = Vec::new();
         src.take(EDIT_MAX_BYTES + 1).read_to_end(&mut data).await?;
         if data.len() as u64 > EDIT_MAX_BYTES { return Err(Error::Other("file is larger than 20 MB — download it or use Database → Import".into())); }
-        let local = self.local_copy_path(host_id, remote);
-        if let Some(p) = local.parent() {
-            tokio::fs::create_dir_all(p).await?;
-        }
-        tokio::fs::write(&local, &data).await?;
+        Ok((data, meta.mtime))
+    }
 
-        self.edit_stop(host_id, remote);
-        let base_mtime = Arc::new(Mutex::new(meta.mtime.unwrap_or(0) as i64));
-        let me = self.clone();
-        let (host, rem, path) = (host_id.to_string(), remote.to_string(), local.clone());
+    async fn open_edit_with<F>(
+        self: &Arc<Self>,
+        host_id: &str,
+        remote: &str,
+        target: Option<&SshTarget>,
+        read: impl FnOnce() -> F,
+    ) -> Result<PathBuf>
+    where
+        F: Future<Output = Result<EditSource>>,
+    {
+        let key = Self::edit_key(host_id, remote);
+        let entry = self.edits.lock().entry(key.clone()).or_default().clone();
+        let is_current = || self.edits.lock().get(&key).is_some_and(|current| Arc::ptr_eq(current, &entry));
+        let watch = entry.get_or_try_init(|| async {
+            let recovered = Draft::recover(&self.cache_dir, host_id, remote).await?;
+            let draft = match recovered {
+                Some(draft) => {
+                    self.check_edit_target(&draft, target).await?;
+                    draft
+                }
+                None => {
+                    let source = read().await?;
+                    if Some(&source.target) != target {
+                        return Err(Error::Other("The live SSH session differs from the saved server. Reconnect and try again.".into()));
+                    }
+                    if !is_current() {
+                        return Err(Error::Other("Local editing was stopped".into()));
+                    }
+                    Draft::create(&self.cache_dir, host_id, remote, source.target, source.canonical_remote, &source.bytes, source.mtime).await?
+                }
+            };
+            if !is_current() {
+                return Err(Error::Other("Local editing was stopped".into()));
+            }
+            self.watch_edit(host_id, remote, draft).await
+        }).await;
+        match watch {
+            Ok(watch) if is_current() => {
+                self.check_edit_target(&watch.draft, target).await?;
+                let meta = watch.draft.metadata.lock().await;
+                if watch.draft.pending(&meta).await? {
+                    let state = if meta.conflict.is_some() { "conflict" } else { "pending" };
+                    emit_edit(&self.events, host_id, remote, state, None);
+                }
+                if !is_current() {
+                    return Err(Error::Other("Local editing was stopped".into()));
+                }
+                Ok(watch.draft.local.clone())
+            }
+            Ok(_) => Err(Error::Other("Local editing was stopped".into())),
+            Err(error) => {
+                let mut edits = self.edits.lock();
+                if Arc::strong_count(&entry) == 2 && edits.get(&key).is_some_and(|current| Arc::ptr_eq(current, &entry)) {
+                    edits.remove(&key);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn check_edit_target(&self, draft: &Draft, target: Option<&SshTarget>) -> Result<()> {
+        if Some(&draft.metadata.lock().await.target) != target {
+            return Err(edit_target_changed(draft));
+        }
+        Ok(())
+    }
+
+    async fn watch_edit(&self, host_id: &str, remote: &str, draft: Draft) -> Result<EditWatch> {
+        let draft = Arc::new(draft);
+        let mut last_local = Some(draft.modified().await?);
+        let events = self.events.clone();
+        let (host, rem, watched) = (host_id.to_string(), remote.to_string(), draft.clone());
         let task = tokio::spawn(async move {
-            let mut last_local = local_mtime(&path).await;
             loop {
                 tokio::time::sleep(EDIT_POLL).await;
-                let now = local_mtime(&path).await;
+                let now = watched.modified().await.ok();
                 if now.is_none() || now == last_local {
                     continue;
                 }
                 last_local = now;
-                let _ = me.events.send(CoreEvent::EditSync { host_id: host.clone(), remote: rem.clone(), state: "pending".into(), message: Some("Local changes await upload. Review and upload from Files.".into()) });
+                let state = if watched.metadata.lock().await.conflict.is_some() { "conflict" } else { "pending" };
+                emit_edit(&events, &host, &rem, state, None);
             }
         });
-        self.edits.lock().insert(Self::edit_key(host_id, remote), EditWatch { task, base_mtime, local: local.clone() });
-        Ok(local)
+        Ok(EditWatch { task, draft })
     }
 
-    async fn sync_edit(&self, host_id: &str, remote: &str, local: &Path, base: &Arc<Mutex<i64>>, force: bool, confirmed: bool) -> Result<()> {
-        let emit = |state: &str, message: Option<String>| {
-            let _ = self.events.send(CoreEvent::EditSync {
-                host_id: host_id.to_string(),
-                remote: remote.to_string(),
-                state: state.to_string(),
-                message,
-            });
-        };
+    async fn sync_edit(&self, host_id: &str, remote: &str, draft: &Draft, force: bool, confirmed: bool) -> Result<()> {
+        let emit = |state, message| emit_edit(&self.events, host_id, remote, state, message);
         let res: Result<()> = async {
             if !self.vault.lock().is_unlocked() { return Err(Error::VaultLocked); }
             crate::git::require_confirmation(&self.db, host_id, confirmed)?;
-            let current = self.remote_mtime(host_id, remote).await?;
-            if !force && current != *base.lock() {
-                emit("conflict", Some("The file changed on the server since you opened it.".into()));
+            let mut meta = draft.metadata.lock().await;
+            if self.configured_edit_target(host_id)?.as_ref() != Some(&meta.target) {
+                return Err(edit_target_changed(draft));
+            }
+            if Draft::recover(&self.cache_dir, host_id, remote).await?.is_some_and(|other| other.local != draft.local) {
+                return Err(Error::Other("A separate draft needs review. Reopen this file from Files.".into()));
+            }
+            let c = self.conn(host_id).await?;
+            if c.target != meta.target {
+                return Err(edit_target_changed(draft));
+            }
+            let (staging, original) = prepare_upload(&c, remote).await?;
+            // Force only applies to the destination seen when the conflict was raised.
+            if original == "missing" || (force && !meta.can_overwrite(&original)) {
+                draft.note_conflict(&mut meta, &original).await?;
+                emit("conflict", None);
                 return Ok(());
             }
-            let bytes = tokio::fs::read(local).await?;
-            self.upload_bytes(host_id, remote, &bytes).await?;
-            *base.lock() = self.remote_mtime(host_id, remote).await?;
+            let canonical = self.on_err(host_id, c.s.canonicalize(remote).await).await?;
+            if canonical != meta.canonical_remote {
+                return Err(Error::Other("The remote path now points to a different file location. The draft is still on this computer.".into()));
+            }
+            if !force {
+                if meta.conflict.is_some() {
+                    emit("conflict", None);
+                    return Ok(());
+                }
+                let (bytes, mtime) = self.read_edit_bytes(&c, host_id, &canonical).await?;
+                if mtime.is_none() || Baseline::new(&bytes, mtime) != meta.baseline {
+                    draft.note_conflict(&mut meta, &original).await?;
+                    emit("conflict", None);
+                    return Ok(());
+                }
+            }
+            let bytes = draft.read().await?;
+            let mut f = create_staging(&c, &staging).await?;
+            f.write_all(&bytes).await?;
+            f.shutdown().await?;
+            // Record the timestamp of the staged file. Reading the destination
+            // after publishing could accidentally record another writer's version.
+            let staged = self.on_err(host_id, c.s.metadata(&staging).await).await?;
+            finish_upload(&c, &staging, remote, &original).await?;
+            let mut updated = meta.clone();
+            updated.baseline = Baseline::new(&bytes, staged.mtime);
+            updated.conflict = None;
+            draft.save_metadata(&updated).await.map_err(|error| {
+                Error::Other(format!("The server received the upload, but Rookery could not update the local draft: {error}"))
+            })?;
+            *meta = updated;
             emit("uploaded", None);
             Ok(())
         }
@@ -753,44 +944,61 @@ impl Sftp {
 
     /// Upload the local copy now. `force` overwrites a file that changed on the server.
     pub async fn edit_upload(&self, host_id: &str, remote: &str, force: bool, confirmed: bool) -> Result<()> {
-        let (local, base) = {
+        let draft = {
             let edits = self.edits.lock();
             let w = edits
                 .get(&Self::edit_key(host_id, remote))
+                .and_then(|entry| entry.get())
                 .ok_or_else(|| Error::NotFound("this file is not open for editing".into()))?;
-            (w.local.clone(), w.base_mtime.clone())
+            w.draft.clone()
         };
-        self.sync_edit(host_id, remote, &local, &base, force, confirmed).await
+        self.sync_edit(host_id, remote, &draft, force, confirmed).await
     }
 
     pub fn edit_stop(&self, host_id: &str, remote: &str) {
-        if let Some(w) = self.edits.lock().remove(&Self::edit_key(host_id, remote)) {
-            w.task.abort();
-        }
+        self.edits.lock().remove(&Self::edit_key(host_id, remote));
     }
 
     /// Server tab closed: stop edit watchers and drop the SFTP channel.
     pub async fn close(&self, host_id: &str) {
-        let prefix = format!("{host_id}|");
-        self.edits.lock().retain(|k, w| {
-            let keep = !k.starts_with(&prefix);
-            if !keep {
-                w.task.abort();
-            }
-            keep
-        });
+        self.edits.lock().retain(|(host, _), _| host != host_id);
         self.sessions.lock().await.remove(host_id);
     }
 }
 
-pub(crate) async fn create_staging(c: &Conn, path: &str) -> Result<russh_sftp::client::fs::File> {
-    open_staging(c, path).await.map_err(sftp_err)
+async fn open_download_staging(path: &Path, recovery: &mut Option<PathBuf>) -> Result<tokio::fs::File> {
+    let file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(path).await?;
+    *recovery = Some(path.to_owned());
+    Ok(file)
 }
 
-async fn open_staging(c: &Conn, path: &str) -> std::result::Result<russh_sftp::client::fs::File, russh_sftp::client::error::Error> {
+pub(crate) async fn create_staging(c: &Conn, path: &str) -> Result<russh_sftp::client::fs::File> {
+    open_staging(&c.s, path).await.map_err(sftp_err)
+}
+
+async fn open_folder_staging(sftp: &SftpSession, path: &str, recovery: &mut Option<String>) -> Result<russh_sftp::client::fs::File> {
+    *recovery = Some(path.to_owned());
+    open_staging(sftp, path).await.map_err(|error| {
+        // Keep the candidate path only if the server may have created the file.
+        if staging_create_rejected(&error) {
+            *recovery = None;
+        }
+        sftp_err(error)
+    })
+}
+
+fn staging_create_rejected(error: &russh_sftp::client::error::Error) -> bool {
+    use russh_sftp::client::error::Error as SftpError;
+
+    matches!(error, SftpError::Status(status) if matches!(status.status_code,
+        StatusCode::NoSuchFile | StatusCode::PermissionDenied | StatusCode::Failure
+        | StatusCode::BadMessage | StatusCode::OpUnsupported))
+}
+
+async fn open_staging(sftp: &SftpSession, path: &str) -> std::result::Result<russh_sftp::client::fs::File, russh_sftp::client::error::Error> {
     let mut attributes = FileAttributes::empty();
     attributes.permissions = Some(0o600);
-    c.s.open_with_flags_and_attributes(path, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE, attributes).await
+    sftp.open_with_flags_and_attributes(path, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE, attributes).await
 }
 
 pub(crate) async fn prepare_upload(c: &Conn, remote: &str) -> Result<(String, String)> {
@@ -851,6 +1059,12 @@ async fn publish_upload(c: &Conn, staging: &str, remote: &str, original: &str, s
         format!("chgrp -- +{gid} {temp} && chmod -- {mode:o} {temp} && mv -f -- {temp} {target}")
     };
     let command = format!("{stage_check}{target_check} && {install}");
+    #[cfg(test)]
+    let command = if c.delay_publication_reply.swap(false, Ordering::Relaxed) {
+        format!("{command} && sleep 10")
+    } else {
+        command
+    };
     let result = exec(&c.handle, &command, Duration::from_secs(30)).await?;
     if result.exit.is_none() {
         return Err(Error::Ssh("The connection ended without confirming publication".into()));
@@ -861,8 +1075,38 @@ async fn publish_upload(c: &Conn, staging: &str, remote: &str, original: &str, s
     Ok(())
 }
 
-async fn local_mtime(p: &Path) -> Option<SystemTime> {
-    tokio::fs::metadata(p).await.ok()?.modified().ok()
+fn edit_target_changed(draft: &Draft) -> Error {
+    Error::Other(format!("This draft belongs to a different SSH server or login. The local copy is at {}", draft.local.display()))
+}
+
+fn emit_edit(events: &broadcast::Sender<CoreEvent>, host_id: &str, remote: &str, state: &str, message: Option<String>) {
+    let message = message.or_else(|| match state {
+        "pending" => Some("Local changes await upload. Review and upload from Files.".into()),
+        "conflict" => Some("The file changed on the server since you opened it.".into()),
+        _ => None,
+    });
+    let _ = events.send(CoreEvent::EditSync { host_id: host_id.into(), remote: remote.into(), state: state.into(), message });
+}
+
+fn local_edit_name(remote: &str) -> String {
+    let mut name = String::new();
+    for c in remote.rsplit('/').next().unwrap_or_default().chars() {
+        let c = if c.is_control() || "<>:\"\\|?*".contains(c) { '_' } else { c };
+        if name.len() + c.len_utf8() > 240 {
+            break;
+        }
+        name.push(c);
+    }
+    let name = name.trim_end_matches([' ', '.']);
+    if name.is_empty() {
+        return "file".into();
+    }
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let dos_device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")).is_some_and(|suffix| {
+            matches!(suffix, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        });
+    if dos_device { format!("edit-{name}") } else { name.into() }
 }
 
 #[cfg(test)]
@@ -1013,6 +1257,238 @@ mod guard_tests {
     use super::*;
     use crate::model::{EnvLabel, Host, RefreshSetting, StartView};
 
+    fn test_edit_target() -> SshTarget {
+        SshTarget { address: "server.example".into(), port: 22, username: "user".into(), fingerprint: "test-fingerprint".into() }
+    }
+
+    async fn open_test_edit<F>(sftp: &Arc<Sftp>, host: &str, remote: &str, read: impl FnOnce() -> F) -> Result<PathBuf>
+    where
+        F: Future<Output = Result<(Vec<u8>, u32)>>,
+    {
+        let target = test_edit_target();
+        sftp.open_edit_with(host, remote, Some(&target), || async {
+            let (bytes, mtime) = read().await?;
+            Ok(EditSource { bytes, mtime: Some(mtime), target: target.clone(), canonical_remote: remote.into() })
+        }).await
+    }
+
+    #[tokio::test]
+    async fn edit_copies_isolate_remote_paths_and_keep_legacy_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        let legacy = core.sftp.cache_dir.join("edit/host/_a_b/config.toml");
+        tokio::fs::create_dir_all(legacy.parent().unwrap()).await.unwrap();
+        tokio::fs::write(&legacy, b"legacy draft").await.unwrap();
+        let unbound = core.sftp.cache_dir.join("edit-copies").join(new_id()).join("config.toml");
+        tokio::fs::create_dir_all(unbound.parent().unwrap()).await.unwrap();
+        tokio::fs::write(&unbound, b"unbound draft").await.unwrap();
+        let first = open_test_edit(&core.sftp, "host", "/a/b/config.toml", || async { Ok((b"first".to_vec(), 1)) }).await.unwrap();
+        let second = open_test_edit(&core.sftp, "host", "/a_b/config.toml", || async { Ok((b"second".to_vec(), 1)) }).await.unwrap();
+        let third = open_test_edit(&core.sftp, "other", "/a/b/config.toml", || async { Ok((b"third".to_vec(), 1)) }).await.unwrap();
+        assert_ne!(first, second);
+        assert_ne!(first, third);
+        assert_eq!(first.file_name().unwrap(), "config.toml");
+        assert_eq!(tokio::fs::read(first).await.unwrap(), b"first");
+        assert_eq!(tokio::fs::read(second).await.unwrap(), b"second");
+        assert_eq!(tokio::fs::read(third).await.unwrap(), b"third");
+        assert_eq!(tokio::fs::read(legacy).await.unwrap(), b"legacy draft");
+        assert_eq!(tokio::fs::read(unbound).await.unwrap(), b"unbound draft");
+    }
+
+    #[tokio::test]
+    async fn edit_copies_reopen_without_resetting_the_active_watch_or_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        let remote = "/draft.txt";
+        let path = open_test_edit(&core.sftp, "host", remote, || async { Ok((b"remote".to_vec(), 1)) }).await.unwrap();
+        let key = Sftp::edit_key("host", remote);
+        let task = core.sftp.edits.lock().get(&key).unwrap().get().unwrap().task.id();
+        tokio::fs::write(&path, b"unsaved draft").await.unwrap();
+        let reopened = open_test_edit(&core.sftp, "host", remote, || async { Err(Error::Other("reopen does not need the server".into())) }).await.unwrap();
+        let edits = core.sftp.edits.lock();
+        let watch = edits.get(&key).unwrap().get().unwrap();
+        assert_eq!(watch.task.id(), task);
+        assert_eq!(watch.draft.metadata.try_lock().unwrap().baseline.mtime, Some(1));
+        assert_eq!(reopened, path);
+        drop(edits);
+        assert_eq!(tokio::fs::read(path).await.unwrap(), b"unsaved draft");
+    }
+
+    #[tokio::test]
+    async fn edit_copies_recover_a_pending_draft_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = "/draft.txt";
+        let path = {
+            let core = crate::Core::init(dir.path()).unwrap();
+            let path = open_test_edit(&core.sftp, "host", remote, || async { Ok((b"remote".to_vec(), 1)) }).await.unwrap();
+            tokio::fs::write(&path, b"edited").await.unwrap();
+            path
+        };
+        let core = crate::Core::init(dir.path()).unwrap();
+        let mut events = core.events.subscribe();
+        let reopened = open_test_edit(&core.sftp, "host", remote, || async { Err(Error::Other("recovery should not download".into())) }).await.unwrap();
+        assert_eq!(reopened, path);
+        assert_eq!(tokio::fs::read(path).await.unwrap(), b"edited");
+        assert!(matches!(events.try_recv(), Ok(CoreEvent::EditSync { state, .. }) if state == "pending"));
+    }
+
+    #[tokio::test]
+    async fn edit_copies_reject_oversized_local_replacements_without_losing_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        let remote = "/draft.txt";
+        let path = open_test_edit(&core.sftp, "host", remote, || async { Ok((b"remote".to_vec(), 1)) }).await.unwrap();
+        let key = Sftp::edit_key("host", remote);
+        let draft = core.sftp.edits.lock().get(&key).unwrap().get().unwrap().draft.clone();
+        let file = tokio::fs::File::create(&path).await.unwrap();
+        file.set_len(EDIT_MAX_BYTES + 1).await.unwrap();
+        assert!(draft.read().await.is_err());
+        assert_eq!(file.metadata().await.unwrap().len(), EDIT_MAX_BYTES + 1);
+    }
+
+    #[tokio::test]
+    async fn edit_copies_reopen_with_the_saved_conflict_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = "/draft.txt";
+        let path = {
+            let core = crate::Core::init(dir.path()).unwrap();
+            let path = open_test_edit(&core.sftp, "host", remote, || async { Ok((b"remote".to_vec(), 1)) }).await.unwrap();
+            tokio::fs::write(&path, b"unsent draft").await.unwrap();
+            let key = Sftp::edit_key("host", remote);
+            let draft = core.sftp.edits.lock().get(&key).unwrap().get().unwrap().draft.clone();
+            let mut metadata = draft.metadata.lock().await;
+            draft.note_conflict(&mut metadata, "reviewed").await.unwrap();
+            path
+        };
+        let core = crate::Core::init(dir.path()).unwrap();
+        let mut events = core.events.subscribe();
+        let reopened = open_test_edit(&core.sftp, "host", remote, || async { panic!("conflict recovery should not download") }).await.unwrap();
+        assert_eq!(reopened, path);
+        assert_eq!(tokio::fs::read(path).await.unwrap(), b"unsent draft");
+        let key = Sftp::edit_key("host", remote);
+        let draft = core.sftp.edits.lock().get(&key).unwrap().get().unwrap().draft.clone();
+        let metadata = draft.metadata.lock().await;
+        assert!(metadata.can_overwrite("reviewed"));
+        assert!(!metadata.can_overwrite("later change"));
+        assert!(!metadata.can_overwrite("missing"));
+        assert!(matches!(events.try_recv(), Ok(CoreEvent::EditSync { state, .. }) if state == "conflict"));
+    }
+
+    #[tokio::test]
+    async fn edit_copies_preserve_drafts_when_the_server_identity_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = "/draft.txt";
+        let path = {
+            let core = crate::Core::init(dir.path()).unwrap();
+            let path = open_test_edit(&core.sftp, "host", remote, || async { Ok((b"remote".to_vec(), 1)) }).await.unwrap();
+            tokio::fs::write(&path, b"draft for original server").await.unwrap();
+            path
+        };
+        let core = crate::Core::init(dir.path()).unwrap();
+        let original = test_edit_target();
+        for replacement in [
+            SshTarget { fingerprint: "replacement-key".into(), ..original.clone() },
+            SshTarget { username: "different-user".into(), ..original.clone() },
+            SshTarget { port: 2222, ..original.clone() },
+            SshTarget { address: "replacement.example".into(), ..original },
+        ] {
+            let error = core.sftp.open_edit_with("host", remote, Some(&replacement), || async { panic!("identity mismatch should not download") }).await.unwrap_err();
+            assert!(error.to_string().contains("different SSH server or login"));
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), b"draft for original server");
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_copies_preserve_ambiguous_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = "/draft.txt";
+        let core = crate::Core::init(dir.path()).unwrap();
+        let first = open_test_edit(&core.sftp, "host", remote, || async { Ok((b"remote".to_vec(), 1)) }).await.unwrap();
+        core.sftp.edit_stop("host", remote);
+        let second = open_test_edit(&core.sftp, "host", remote, || async { Ok((b"new remote".to_vec(), 2)) }).await.unwrap();
+        assert_ne!(first, second);
+        core.sftp.edit_stop("host", remote);
+        tokio::fs::write(&first, b"first draft").await.unwrap();
+        tokio::fs::write(&second, b"second draft").await.unwrap();
+        let error = open_test_edit(&core.sftp, "host", remote, || async { panic!("ambiguous drafts should not download") }).await.unwrap_err();
+        assert!(error.to_string().contains("Multiple local drafts"));
+        assert_eq!(tokio::fs::read(first).await.unwrap(), b"first draft");
+        assert_eq!(tokio::fs::read(second).await.unwrap(), b"second draft");
+    }
+
+    #[tokio::test]
+    async fn edit_copies_preserve_an_interrupted_first_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        let remote = "/draft.txt";
+        let path = open_test_edit(&core.sftp, "host", remote, || async { Ok((b"remote".to_vec(), 1)) }).await.unwrap();
+        core.sftp.edit_stop("host", remote);
+        let bucket = path.ancestors().nth(3).unwrap();
+        let interrupted = bucket.join(format!(".creating-{}", new_id()));
+        tokio::fs::create_dir(&interrupted).await.unwrap();
+        let interrupted_file = interrupted.join("partial");
+        tokio::fs::write(&interrupted_file, b"partial").await.unwrap();
+        let reopened = open_test_edit(&core.sftp, "host", remote, || async { Ok((b"fresh".to_vec(), 2)) }).await.unwrap();
+        assert_ne!(reopened, path);
+        assert_eq!(tokio::fs::read(reopened).await.unwrap(), b"fresh");
+        assert_eq!(tokio::fs::read(interrupted_file).await.unwrap(), b"partial");
+        assert_eq!(tokio::fs::read(path).await.unwrap(), b"remote");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edit_copies_reject_a_symlink_in_the_saved_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        let remote = "/draft.txt";
+        let path = open_test_edit(&core.sftp, "host", remote, || async { Ok((b"remote".to_vec(), 1)) }).await.unwrap();
+        core.sftp.edit_stop("host", remote);
+        let untracked = dir.path().join("untracked.txt");
+        tokio::fs::write(&untracked, b"unrelated contents").await.unwrap();
+        let original = path.with_extension("original");
+        tokio::fs::rename(&path, &original).await.unwrap();
+        tokio::fs::symlink(&untracked, &path).await.unwrap();
+        let error = open_test_edit(&core.sftp, "host", remote, || async { panic!("unsafe drafts should not download") }).await.unwrap_err();
+        assert!(error.to_string().contains("Could not verify the local editing copy"));
+        assert_eq!(tokio::fs::read(untracked).await.unwrap(), b"unrelated contents");
+        assert_eq!(tokio::fs::read(original).await.unwrap(), b"remote");
+        assert!(tokio::fs::symlink_metadata(path).await.unwrap().is_symlink());
+    }
+
+    #[tokio::test]
+    async fn edit_copies_concurrent_first_opens_share_one_download() {
+        use std::sync::atomic::AtomicUsize;
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        let calls = AtomicUsize::new(0);
+        let read = || async {
+            calls.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            Ok((b"remote".to_vec(), 1))
+        };
+        let (first, second) = tokio::join!(
+            open_test_edit(&core.sftp, "host", "/draft.txt", read),
+            open_test_edit(&core.sftp, "host", "/draft.txt", read),
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(first.unwrap(), second.unwrap());
+        assert_eq!(core.sftp.edits.lock().len(), 1);
+    }
+
+    #[test]
+    fn edit_copies_keep_a_portable_filename() {
+        for (remote, expected) in [
+            ("/root/.env", ".env"),
+            ("/root/my file.json", "my file.json"),
+            ("/root/..", "file"),
+            ("/root/a:b\\file.json", "a_b_file.json"),
+            ("/root/NUL.txt", "edit-NUL.txt"),
+            ("/root/LPT¹.log", "edit-LPT¹.log"),
+        ] {
+            assert_eq!(local_edit_name(remote), expected);
+        }
+    }
+
     #[test]
     fn new_names_allow_no_extension_and_dot_files_only() {
         for ok in ["Dockerfile", "Makefile", ".env", "a.b.c", "файл", "with space"] {
@@ -1038,26 +1514,219 @@ mod guard_tests {
     }
 
     #[tokio::test]
+    async fn folder_upload_rejects_new_work_during_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        core.vault.lock().create("test master").unwrap();
+        core.sftp.stop_uploads();
+        let result = core.sftp.upload_dir("host", dir.path().into(), "/remote").await;
+        assert!(matches!(result, Err(Error::VaultLocked)), "{result:?}");
+        assert!(core.sftp.transfer_status().is_empty());
+    }
+
+    #[tokio::test]
+    async fn folder_upload_can_be_cancelled_before_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        core.vault.lock().create("test master").unwrap();
+        let id = core.sftp.upload_dir("host", dir.path().into(), "/remote").await.unwrap();
+        assert!(core.sftp.has_uploads());
+        let transfer = core.sftp.transfer_status().into_iter().find(|t| t.id == id).unwrap();
+        assert_eq!(transfer.upload_phase.as_deref(), Some("preparing"));
+        core.sftp.cancel(&id);
+        core.sftp.wait_uploads(Duration::from_secs(2)).await;
+        assert!(!core.sftp.has_uploads());
+        let transfer = core.sftp.transfer_status().into_iter().find(|t| t.id == id).unwrap();
+        assert_eq!(transfer.state, TransferState::Cancelled);
+        assert!(core.connections.all_info().is_empty());
+    }
+
+    #[tokio::test]
+    async fn folder_upload_cancels_while_waiting_to_connect_after_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        core.vault.lock().create("test master").unwrap();
+        let local = dir.path().join("folder");
+        tokio::fs::create_dir(&local).await.unwrap();
+        tokio::fs::write(local.join("data"), b"example").await.unwrap();
+        let sessions = core.sftp.sessions.lock().await;
+        let mut events = core.subscribe_events();
+        let id = core.sftp.upload_dir("host", local, "/remote").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let CoreEvent::Transfer { transfer } = events.recv().await.unwrap() {
+                    if transfer.id == id && transfer.total == 7 {
+                        break;
+                    }
+                }
+            }
+        }).await.unwrap();
+        core.sftp.cancel(&id);
+        core.sftp.wait_uploads(Duration::from_secs(2)).await;
+        drop(sessions);
+        assert!(!core.sftp.has_uploads());
+        let transfer = core.sftp.transfer_status().into_iter().find(|t| t.id == id).unwrap();
+        assert_eq!(transfer.state, TransferState::Cancelled);
+        assert!(core.connections.all_info().is_empty());
+    }
+
+    #[tokio::test]
+    async fn folder_upload_lock_drains_work_before_reporting_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        core.vault.lock().create("test master").unwrap();
+        let id = core.sftp.upload_dir("host", dir.path().into(), "/remote").await.unwrap();
+        assert!(core.sftp.has_uploads());
+        core.lock(false).await;
+        assert!(!core.sftp.has_uploads());
+        let transfer = core.sftp.transfer_status().into_iter().find(|t| t.id == id).unwrap();
+        assert_eq!(transfer.state, TransferState::Cancelled);
+        let result = core.sftp.upload_dir("host", dir.path().into(), "/remote").await;
+        assert!(matches!(result, Err(Error::VaultLocked)), "{result:?}");
+
+        core.vault.lock().unlock_master("test master").unwrap();
+        let id = core.sftp.upload_dir("host", dir.path().into(), "/remote").await.unwrap();
+        core.sftp.cancel(&id);
+        core.sftp.wait_uploads(Duration::from_secs(2)).await;
+        assert!(!core.sftp.has_uploads());
+    }
+
+    #[tokio::test]
+    async fn folder_upload_exit_admission_stays_closed_after_vault_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        core.vault.lock().create("test master").unwrap();
+        let id = core.sftp.upload_dir("host", dir.path().into(), "/remote").await.unwrap();
+        core.sftp.begin_upload_exit();
+        core.lock(false).await;
+        core.vault.lock().unlock_master("test master").unwrap();
+        let result = core.sftp.upload_dir("host", dir.path().into(), "/remote").await;
+        assert!(matches!(result, Err(Error::VaultLocked)), "{result:?}");
+        let transfer = core.sftp.transfer_status().into_iter().find(|t| t.id == id).unwrap();
+        assert_eq!(transfer.state, TransferState::Cancelled);
+        assert!(!core.sftp.has_uploads());
+    }
+
+    #[tokio::test]
+    async fn download_staging_only_reports_recovery_after_exclusive_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir.path().join(".notes.collision.rookerypart");
+        tokio::fs::write(&sentinel, b"other transfer").await.unwrap();
+        let mut recovery = None;
+        assert!(open_download_staging(&sentinel, &mut recovery).await.is_err());
+        assert_eq!(tokio::fs::read(&sentinel).await.unwrap(), b"other transfer");
+        assert_eq!(recovery, None);
+
+        let owned = dir.path().join(".notes.owned.rookerypart");
+        let mut staging = open_download_staging(&owned, &mut recovery).await.unwrap();
+        staging.write_all(b"partial download").await.unwrap();
+        staging.shutdown().await.unwrap();
+        assert_eq!(recovery.as_deref(), Some(owned.as_path()));
+        assert_eq!(tokio::fs::read(owned).await.unwrap(), b"partial download");
+    }
+
+    #[tokio::test]
+    async fn folder_upload_exclusive_creation_preserves_an_unrelated_file() {
+        use russh_sftp::protocol::Handle;
+
+        struct StagingCollision(PathBuf);
+
+        impl russh_sftp::server::Handler for StagingCollision {
+            type Error = StatusCode;
+
+            fn unimplemented(&self) -> Self::Error {
+                StatusCode::OpUnsupported
+            }
+
+            async fn open(&mut self, _: u32, name: String, flags: OpenFlags, _: FileAttributes) -> std::result::Result<Handle, Self::Error> {
+                assert_eq!(name, "/remote/.rookery-collision.part");
+                assert!(flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUDE));
+                let error = std::fs::OpenOptions::new().write(true).create_new(true).open(&self.0).unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+                Err(StatusCode::Failure)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir.path().join("sentinel");
+        std::fs::write(&sentinel, b"other transfer").unwrap();
+        let (client, server) = tokio::io::duplex(4096);
+        russh_sftp::server::run(server, StagingCollision(sentinel.clone())).await;
+        let sftp = SftpSession::new(client).await.unwrap();
+        let mut recovery = None;
+        assert!(open_folder_staging(&sftp, "/remote/.rookery-collision.part", &mut recovery).await.is_err());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"other transfer");
+        assert_eq!(recovery, None);
+    }
+
+    #[tokio::test]
+    async fn folder_upload_publication_keeps_lock_and_exit_waiting_for_the_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        core.vault.lock().create("test master").unwrap();
+
+        let cancel = core.sftp.register_upload("publishing").unwrap();
+        let (started, publishing) = tokio::sync::oneshot::channel();
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let sftp = core.sftp.clone();
+        let transfer = tokio::spawn(async move {
+            let result = upload::publish_if_running(&cancel, async {
+                started.send(()).unwrap();
+                response.await.unwrap();
+                Ok(())
+            }).await;
+            sftp.uploads.lock().running.remove("publishing");
+            result
+        });
+        publishing.await.unwrap();
+
+        core.sftp.begin_upload_exit();
+        let exiting = core.sftp.wait_uploads(Duration::from_secs(2));
+        let locking = core.lock(true);
+        tokio::pin!(exiting, locking);
+        tokio::select! {
+            biased;
+            _ = &mut exiting => panic!("exit completed during publication"),
+            _ = &mut locking => panic!("lock cleanup completed during publication"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(core.sftp.has_uploads());
+        assert!(!core.vault.lock().is_unlocked());
+        reply.send(()).unwrap();
+        assert!(transfer.await.unwrap().is_ok());
+        tokio::join!(exiting, locking);
+        assert!(!core.sftp.has_uploads());
+
+        core.vault.lock().unlock_master("test master").unwrap();
+        let result = core.sftp.upload_dir("host", dir.path().to_owned(), "/remote").await;
+        assert!(matches!(result, Err(Error::VaultLocked)), "{result:?}");
+    }
+
+    #[tokio::test]
     async fn external_upload_uses_saved_environment_and_lock_before_connecting() {
         let dir = tempfile::tempdir().unwrap();
         let core = crate::Core::init(dir.path()).unwrap();
         let mut host = core.db.save_host(Host {
             id: String::new(), group_id: None, name: "server".into(), address: "unreachable.invalid".into(), port: 22,
             env_label: EnvLabel::Dev, tags: vec![], identity_id: None, jump_host_id: None, theme: None,
-            start_view: StartView::Terminal, start_folder: None, auto_reconnect: false, keepalive_s: 30,
+            start_view: StartView::Terminal, start_folder: None, auto_reconnect: false, keepalive_s: 30, terminal_mode: Default::default(), restore_terminals: true,
             log_session: false, refresh: RefreshSetting::default(), sort: 0, created_at: 0, updated_at: 0,
         }).unwrap();
-        let local = dir.path().join("draft.txt");
+        let remote = "/remote";
+        let draft = Arc::new(Draft::create(&core.sftp.cache_dir, &host.id, remote, test_edit_target(), remote.into(), b"original", Some(1)).await.unwrap());
+        let local = draft.local.clone();
         tokio::fs::write(&local, "local changes").await.unwrap();
-        let base = Arc::new(Mutex::new(1));
-        assert!(matches!(core.sftp.sync_edit(&host.id, "/remote", &local, &base, false, true).await, Err(Error::VaultLocked)));
+        assert!(matches!(core.sftp.sync_edit(&host.id, remote, &draft, false, true).await, Err(Error::VaultLocked)));
         core.vault.lock().create("test master").unwrap();
         host.env_label = EnvLabel::Prod;
         core.db.save_host(host.clone()).unwrap();
-        let error = core.sftp.sync_edit(&host.id, "/remote", &local, &base, false, false).await.unwrap_err();
+        let error = core.sftp.sync_edit(&host.id, remote, &draft, false, false).await.unwrap_err();
         assert!(error.to_string().contains("production"));
+        let error = core.sftp.sync_edit(&host.id, remote, &draft, true, true).await.unwrap_err();
+        assert!(error.to_string().contains("different SSH server or login"));
         assert!(core.connections.all_info().is_empty());
-        core.sftp.edits.lock().insert(Sftp::edit_key(&host.id, "/remote"), EditWatch { task: tokio::spawn(std::future::pending()), base_mtime: base, local: local.clone() });
+        let watch = EditWatch { task: tokio::spawn(std::future::pending()), draft };
+        core.sftp.edits.lock().insert(Sftp::edit_key(&host.id, "/remote"), Arc::new(OnceCell::new_with(Some(watch))));
         core.lock(false).await;
         assert!(core.sftp.edits.lock().contains_key(&Sftp::edit_key(&host.id, "/remote")));
         assert_eq!(tokio::fs::read_to_string(local).await.unwrap(), "local changes");

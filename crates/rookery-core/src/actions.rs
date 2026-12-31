@@ -34,8 +34,8 @@ pub async fn docker_action(conns: &ConnectionManager, sudo: &crate::sudo::Sudo, 
     }
     let lease = conns.acquire(host_id).await?;
     let h = lease.handle().await?;
-    let out = sudo.exec_docker(&h, host_id, &format!("{verb} {container}"), Duration::from_secs(90)).await?;
-    if out.exit.unwrap_or(0) != 0 {
+    let out = crate::ssh::action_reply(sudo.exec_docker(&h, host_id, &format!("{verb} {container}"), Duration::from_secs(90)).await)?;
+    if out.exit != Some(0) {
         return Err(Error::Other(out.stdout.trim().to_string()));
     }
     // The Docker view refreshes itself from `docker events`.
@@ -65,8 +65,8 @@ pub async fn process_kill(conns: &ConnectionManager, host_id: &str, pid: u32, fo
     let lease = conns.acquire(host_id).await?;
     let h = lease.handle().await?;
     let sig = if force { "KILL" } else { "TERM" };
-    let out = exec(&h, &format!("kill -{sig} {pid} 2>&1"), Duration::from_secs(10)).await?;
-    if out.exit.unwrap_or(0) != 0 {
+    let out = crate::ssh::action_reply(exec(&h, &format!("kill -{sig} {pid} 2>&1"), Duration::from_secs(10)).await)?;
+    if out.exit != Some(0) {
         return Err(Error::Other(out.stdout.trim().to_string()));
     }
     Ok(())
@@ -97,7 +97,10 @@ echo "rook-ok $n""#;
 pub async fn install_shell_integration(conns: &ConnectionManager, host_id: &str) -> Result<u32> {
     let lease = conns.acquire(host_id).await?;
     let h = lease.handle().await?;
-    let out = exec(&h, SHELL_INTEGRATION, Duration::from_secs(15)).await?;
+    let out = crate::ssh::action_reply(exec(&h, SHELL_INTEGRATION, Duration::from_secs(15)).await)?;
+    if out.exit != Some(0) {
+        return Err(Error::Other("Could not update the remote shell configuration.".into()));
+    }
     let n = out
         .stdout
         .lines()

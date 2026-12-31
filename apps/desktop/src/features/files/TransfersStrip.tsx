@@ -1,9 +1,10 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import clsx from "clsx";
 import { AlertTriangle, Check, Download, Upload, X } from "lucide-react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { api, asCoreError } from "../../ipc/api";
 import { editKey, useFiles, type FileTransfer } from "../../stores/files";
+import { useVault } from "../../stores/vault";
 import { UploadMetrics, uploadPercent, useUploadPauseLabel } from "../../ui/UploadMetrics";
 import { bytes } from "../../ui/format";
 
@@ -13,6 +14,7 @@ export function TransfersStrip({ hostId, activeUploadsOnly = false }: { hostId: 
   const edits = useFiles((s) => s.edits);
   const dismissEdit = useFiles((s) => s.dismissEdit);
   const setEdit = useFiles((s) => s.setEdit);
+  const [openError, setOpenError] = useState<{ key: string; message: string } | null>(null);
 
   const mine = useMemo(() => Object.values(transfers).filter((t) => t.host_id === hostId &&
     (!activeUploadsOnly || (t.upload && (t.state === "running" || t.state === "paused" || t.state === "verifying")))), [transfers, hostId, activeUploadsOnly]);
@@ -30,8 +32,13 @@ export function TransfersStrip({ hostId, activeUploadsOnly = false }: { hostId: 
             <span className="min-w-0 flex-1 truncate">
               {e.state === "uploaded" && `Saved ${name} to the server`}
               {e.state === "pending" && `${name}: local changes await upload approval`}
-              {e.state === "conflict" && `${name} changed on the server since you opened it`}
+              {e.state === "conflict" && (
+                <span title="Use Download in Files and choose a separate location for the server copy.">
+                  {name} changed on the server. Use Download in Files to save a separate server copy.
+                </span>
+              )}
               {e.state === "error" && `${name}: ${e.message}`}
+              {openError?.key === k && <span role="status" className="block text-prod-fg">{openError.message}</span>}
             </span>
             {(e.state === "pending" || e.state === "error") && <button className="text-accent" onClick={() => void api.editUpload(e.hostId, e.remote, false).catch((x) => setEdit({ ...e, state: "error", message: asCoreError(x).message }))}>Review upload</button>}
             {e.state === "conflict" && (
@@ -47,12 +54,18 @@ export function TransfersStrip({ hostId, activeUploadsOnly = false }: { hostId: 
                 <button
                   className="text-accent"
                   onClick={async () => {
-                    const local = await api.editOpen(e.hostId, e.remote);
-                    setEdit({ ...e, local, state: "open", message: null });
-                    await openPath(local);
+                    setOpenError(null);
+                    try {
+                      const workspace = useVault.getState().status;
+                      if (!workspace?.unlocked) return;
+                      const path = e.local || await api.editOpen(e.hostId, e.remote);
+                      if (useVault.getState().status === workspace) await openPath(path);
+                    } catch (error) {
+                      setOpenError({ key: k, message: asCoreError(error).message });
+                    }
                   }}
                 >
-                  Reopen server copy
+                  Open local copy
                 </button>
               </>
             )}

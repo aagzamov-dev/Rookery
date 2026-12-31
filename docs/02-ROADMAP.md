@@ -2,7 +2,9 @@
 
 Version 1.4.1 adds verified recovery for regular file and Docker archive uploads, Docker daemon checks and passwordless SSH setup. Recursive folder uploads still use a separate transfer path.
 
-Current stabilization work: [Priority 1 implementation and validation](09-PRIORITY-1-STABILIZE-AND-OPTIMIZE.md#implementation-record--2026-10-25). Changes are local and unreleased; native sleep/wake and cross-platform release checks remain.
+Start with the [security and stability roadmap](13-SECURITY-AND-STABILITY.md) for current work, regression checks and remaining release gates.
+
+Earlier stabilization work includes [Priority 1 implementation and validation](09-PRIORITY-1-STABILIZE-AND-OPTIMIZE.md#implementation-record--2026-10-25). Changes are local and unreleased; native sleep/wake and cross-platform release checks remain.
 
 Priorities:
 - **P0** — must exist for the milestone to ship.

@@ -1,6 +1,6 @@
 import clsx from "clsx";
 import { createPortal } from "react-dom";
-import { forwardRef, useEffect, useRef, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes } from "react";
+import { createContext, forwardRef, useContext, useEffect, useRef, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes } from "react";
 import { X } from "lucide-react";
 
 type Variant = "primary" | "ghost" | "outline" | "danger";
@@ -68,6 +68,8 @@ export function Select({ className, ...rest }: SelectHTMLAttributes<HTMLSelectEl
   );
 }
 
+export const ModalsSuspended = createContext(false);
+
 export function Modal({
   title,
   onClose,
@@ -81,14 +83,17 @@ export function Modal({
   footer?: ReactNode;
   width?: number;
 }) {
+  const suspended = useContext(ModalsSuspended);
   const dialog = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
   useEffect(() => {
+    if (suspended) return;
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const el = dialog.current;
     if (!el) return;
-    const topmost = () => Array.from(document.querySelectorAll('[role="dialog"][aria-modal="true"]')).at(-1) === el;
+    const topmost = () => Array.from(document.querySelectorAll('[role="dialog"][aria-modal="true"]'))
+      .filter((node) => !node.closest("[hidden]")).at(-1) === el;
     const focusable = () => Array.from(el.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])')).filter((node) => node.getClientRects().length > 0);
     if (topmost() && !el.contains(document.activeElement)) (focusable()[0] ?? el).focus();
     const onKey = (event: KeyboardEvent) => {
@@ -116,11 +121,11 @@ export function Modal({
     return () => {
       window.removeEventListener("keydown", onKey);
       document.removeEventListener("focusin", onFocus);
-      if (previous?.isConnected) previous.focus();
+      if (previous?.isConnected && !previous.closest("[hidden]")) previous.focus();
     };
-  }, []);
+  }, [suspended]);
   return createPortal(
-    <div className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4" onMouseDown={onClose}>
+    <div hidden={suspended} className={clsx("fixed inset-0 z-50 place-items-center bg-black/60 p-4", !suspended && "grid")} onMouseDown={onClose}>
       <div
         ref={dialog}
         tabIndex={-1}

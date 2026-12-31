@@ -169,6 +169,10 @@ impl LocalTerminals {
         }
     }
 
+    pub fn active_ids(&self) -> Vec<String> {
+        self.map.lock().keys().cloned().collect()
+    }
+
     pub fn close_all(&self) {
         let ids: Vec<String> = self.map.lock().keys().cloned().collect();
         for id in ids {

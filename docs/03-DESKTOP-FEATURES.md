@@ -79,6 +79,14 @@ Drag the sidebar edge or focus it and use Left/Right to resize. Width is saved o
 - Scrollback 10 000 lines (configurable). Output flow control to keep the UI responsive under `cat bigfile`.
 - Terminal instances are created once and kept alive while the tab exists; on view/tab re-show `fit()` + resize is sent to the PTY.
 
+### SSH recovery and persistent terminals
+
+- Choose **New terminals** in the host editor. Existing hosts keep standard SSH. New hosts use Automatic, which prefers tmux and falls back to standard SSH when tmux is unavailable. Persistent requires tmux. Install tmux with the remote server’s package manager if needed. Rookery never installs it. Local and Docker shells keep their existing paths.
+- **+** uses the host preference. The arrow next to it opens a standard or persistent terminal explicitly. **tmux** lists the remote account’s default tmux server, including sessions started outside Rookery. Open or attach, rename, detach this tab, or confirm termination of a whole session. Other clients may be connected to that same session.
+- Closing a tmux tab detaches the client. Commands and shells keep using server resources until they exit or the session ends. Rookery hides the tmux status line only for sessions it creates. A reboot, server cleanup or a stopped tmux server can end them.
+- With **Auto-reconnect** on, an unexpected disconnect reopens the selected remote terminal when SSH is available. Hidden terminals wait until selected. A standard SSH terminal gets a new shell and cannot establish whether the old command finished. Check the outcome before running it again. Persistent terminals reattach by identity. A missing session is reported without creating a replacement. Intentional exits stay closed.
+- **Restore terminals with server tabs** saves the selected terminal and session references locally with normal tab restore. With automatic startup connections off, select the restored server or Terminal to connect. A detached session can always be found through **tmux** while it is still running.
+
 ### 3.2 Snippet bar + alias expansion
 - Bar above the terminal shows snippets whose scope matches this server (all / tag / group / server), grouped by pack. Click → run (or paste only, per snippet setting). Hover shows the full command.
 - Alias expansion: typing an alias followed by **Tab** (configurable: Tab or `;` prefix) replaces it with the command locally **before** sending to the server. Implementation: a local input buffer mirrors the current line (from keystrokes since last Enter); on Tab, if the buffer equals an alias, send backspaces + command. Never intercept anything else.
@@ -97,7 +105,7 @@ Drag the sidebar edge or focus it and use Left/Right to resize. Width is saved o
 - Local tab kind: PowerShell / cmd / WSL / zsh via portable-pty. Appears in tab bar with a terminal icon, no stats bar.
 
 ### 3.6 Broadcast
-- Toggle: input goes to all terminals in the current split group (or to selected server tabs in a picker). Clear visual banner while active.
+- Cycle between the current tab, all tabs and off. Local and remote terminals show the recipient count and a **Stop** control. Paused local workspaces and disconnected shells do not receive input. Opening, closing or reconnecting a shell in scope stops broadcast so a new shell cannot join without a new decision. Pasting a snippet into one terminal stops broadcast in that scope so the paste and the next Enter stay in the selected pane.
 
 ### 3.7 Command finished notification
 - With shell integration (OSC 133), a command that ran > N s (default 20) and finishes while the app/tab is not focused sends a desktop notification with exit status.
@@ -133,7 +141,7 @@ Drag the sidebar edge or focus it and use Left/Right to resize. Width is saved o
 - Panel (right of terminal, resizable) and full view share one component. Columns: name, size, modified, perms (view only). Virtualised. Breadcrumb path, hidden files toggle, sort.
 - Actions: upload (drag-drop, picker), download, new folder, rename, delete (confirm), chmod, copy path, open in terminal (cd), edit.
 - Selecting a regular file shows Download in the toolbar. Selecting a file or folder shows ZIP; a selected `.zip` shows Unzip instead. Name the new sibling archive or extraction folder; existing destinations are refused. These operations run over SSH with Python 3 on the server. Symbolic links, special files, and unsafe extraction paths are refused; failures can leave partial output for inspection.
-- Up to four file transfers can run at once. Regular file uploads verify the remote partial file before resuming after an SSH disconnect. Recursive folder uploads do not resume. If only part of a batch starts, the accepted transfers remain visible.
+- Up to four file transfers can run at once. Regular file uploads verify the remote partial file before resuming after an SSH disconnect. Recursive folder uploads appear during scanning and count toward the same limit. Cancel, lock and quit stop further work. A file already being published may finish. Folder uploads do not resume. If only part of a batch starts, the accepted transfers remain visible.
 
 ### 4.3 Follow terminal
 - Uses OSC 7 (cwd) reported by the prompt. The Files panel offers "Turn on", which (after showing the exact lines) appends a marked block to `~/.bashrc` / `~/.zshrc` once; it takes effect in new terminals. **Never** runs `pwd` or polls. Following only moves a browser that is already open — it never opens SFTP by itself.
@@ -142,12 +150,12 @@ Drag the sidebar edge or focus it and use Left/Right to resize. Width is saved o
 - One SFTP channel per server via `russh-sftp`, opened on first use, closed when the tab closes. Listings cached 60 s.
 - Uploads: toolbar button (file picker) or drag files from the OS onto the browser. Folders are skipped for now.
 - Downloads: save dialog, written to `<name>.rookerypart` and renamed when complete.
-- Edit locally: files ≤ 20 MB are copied to the app cache and opened with the OS default app; local saves remain pending until Review upload. If the server copy changed since opening, nothing is overwritten — the strip offers "Overwrite server copy" or "Reopen server copy".
+- **Edit locally** opens a private working copy for files up to 20 MiB. Reopening the same host and remote path while the editing session is active preserves pending changes. If there is a conflict, **Open local copy** keeps the draft. Use **Download** to compare a separate server copy before deciding whether to overwrite. After restart, **Edit locally** can reopen one matching pending draft or conflict. The path, server address, port, login and host key must match. Multiple candidates stay on disk for manual review. Older copies without recovery metadata stay untouched.
 - Delete asks first; folders are deleted with `rm -rf` on the server after a red confirmation.
 
 ### 4.4 Edit locally
 - The built-in way is now the **Editor** view (double-click a file in Files): see [08-EDITOR.md](08-EDITOR.md). Edit locally stays for big files and your own programs.
-- Double-click text file → download to a temp dir → open in built-in CodeMirror tab or external editor (setting). A local watcher reports pending saves without contacting the server. Review upload sends changes explicitly; production requires confirmation and conflict checks use the original remote mtime. Locking preserves local drafts and prevents uploading.
+- Double-click text file → download to a temp dir → open in built-in CodeMirror tab or external editor (setting). A local watcher reports pending saves without contacting the server. Review upload sends changes explicitly; production requires confirmation and conflict checks compare both file contents and modification time. If the destination changes again after a conflict, review it again before overwriting. Locking preserves local drafts and prevents uploading. If a download finishes after lock, reopen the file explicitly after unlocking.
 
 ---
 
@@ -170,7 +178,7 @@ Settings → Live server metrics persists Off or a 3/5/10/30/60-second interval.
 - Changes default to a compact folder tree with collapsible **Staged**, **Conflicts** (when present) and **Changes** sections. Folder rows expand/collapse, file rows show basenames and full-path tooltips. The tree/list toggle beside Commit restores the previous flat-path view and remembers the choice. Actions remain scoped to their staged/working-tree section, including files present in both.
 - The green working-tree side is editable before staging. **Save** writes through the existing version-aware editor backend; **Save & stage** saves successfully before staging. BOM and line-ending metadata are preserved. Staged diffs are strictly read-only. Drafts share the existing Editor buffers and survive file/repository/view switches; dirty drafts block reload and mutations that could use or replace their content. A stale-version save writes nothing and retains the draft for resolution in Editor. Every production save and staging action requires its own confirmation.
 - Switch local branches, create a branch from HEAD, fetch, pull with fast-forward only, push, or publish a new branch to a configured remote. Uses the server's configured Git authentication; interactive credential prompts are disabled. Git 2.23+ is required for switch/restore.
-- List/create/apply/pop/drop stashes (creation includes untracked files). Conflicts show ours/theirs; open in the existing editor, save, return and Reload, then Resolve to stage the file. Existing unsaved editor buffers are preserved and must be saved or closed before mutations that use/change repository files. Finish a merge by committing; continue or abort a rebase, or abort a merge.
+- Create stashes including untracked files, list them and use **Apply** to restore changes while keeping the stash. If another Git client changes the selected position, refresh and select the stash again. Apply uses the selected object ID. Manage deletion directly in Git. Rookery disables Pop and Drop because another writer can move a stash between checking its position and deleting it. Conflicts show ours/theirs; open in the existing editor, save, return and Reload, then Resolve to stage the file. Existing unsaved editor buffers are preserved and must be saved or closed before mutations that use/change repository files. Finish a merge by committing; continue or abort a rebase, or abort a merge.
 - Every production Git mutation, including stage, fetch and stash actions, asks for confirmation and Rust validates the saved host environment before execution. Production editor saves enforce the existing review server-side. No force push, hard reset or implicit conflict overwrite.
 
 ### 5.1 Docker view — loads on first open

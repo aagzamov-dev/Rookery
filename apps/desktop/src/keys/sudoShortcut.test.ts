@@ -19,7 +19,9 @@ import { installKeyDispatcher } from "./dispatcher";
 let removeListener: () => void;
 beforeEach(() => {
   vi.clearAllMocks();
-  useVault.setState({ status: { initialised: true, unlocked: true, pin_set: false, pin_disabled: false, pin_length: null, pin_attempts_left: null } });
+  useVault.setState({
+    status: { initialised: true, unlocked: true, pin_set: true, pin_disabled: false, pin_length: 6, pin_attempts_left: null },
+  });
   removeListener = installKeyDispatcher();
 });
 

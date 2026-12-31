@@ -2,14 +2,17 @@
 use super::*;
 use crate::model::Identity;
 use russh::keys::{
-    agent::{client::AgentClient, AgentIdentity},
+    agent::{client::{AgentClient, AgentStream}, AgentIdentity},
     ssh_key::LineEnding,
-    Algorithm, PrivateKey, PublicKeyBase64,
+    Algorithm, PrivateKey, PublicKey, PublicKeyBase64,
 };
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
+
+const AGENT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+const AGENT_SIGNATURE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) enum FileKey {
     Local(Arc<PrivateKey>),
@@ -36,7 +39,9 @@ impl FileKey {
         }
     }
 
-    pub(super) async fn authenticate(&self, handle: &mut SshHandle, user: &str) -> Result<bool> {
+    pub(super) async fn authenticate(
+        &self, handle: &mut SshHandle, user: &str, deadline: tokio::time::Instant,
+    ) -> Result<bool> {
         let hash = handle.best_supported_rsa_hash().await?.flatten();
         let result = match self {
             Self::Local(key) => {
@@ -44,24 +49,56 @@ impl FileKey {
             }
             Self::Agent(key) => {
                 #[cfg(unix)]
-                let mut agent = AgentClient::connect_env().await.map_err(|_| agent_required())?;
+                let connect = AgentClient::connect_env();
                 #[cfg(windows)]
-                let mut agent = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent")
-                    .await
-                    .map_err(|_| agent_required())?;
-                let keys = agent.request_identities().await.map_err(|_| agent_required())?;
-                if !keys.iter().any(|identity| {
-                    matches!(identity, AgentIdentity::PublicKey { key: candidate, .. } if candidate.key_data() == key.key_data())
-                }) {
+                let connect = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent");
+                // A busy Windows pipe or an unresponsive agent must not consume the SSH deadline.
+                let (agent, keys) = tokio::time::timeout_at(agent_deadline(deadline, AGENT_DISCOVERY_TIMEOUT), async {
+                    let mut agent = connect.await?;
+                    let keys = agent.request_identities().await?;
+                    Ok::<_, russh::keys::Error>((agent, keys))
+                })
+                .await
+                .map_err(|_| agent_required())?
+                .map_err(|_| agent_required())?;
+                if !keys.iter().any(|k| k.public_key().key_data() == key.key_data()) {
                     return Err(agent_required());
                 }
                 handle
-                    .authenticate_publickey_with(user, key.clone(), hash, &mut agent)
+                    .authenticate_publickey_with(user, key.clone(), hash, &mut TimedAgentSigner { agent, deadline })
                     .await
                     .map_err(agent_auth_error)?
             }
         };
         auth_succeeded(handle, result).await
+    }
+}
+
+// Reserve time to report a local credential failure before the outer transport timeout.
+fn agent_deadline(login: tokio::time::Instant, limit: Duration) -> tokio::time::Instant {
+    (tokio::time::Instant::now() + limit).min(login - Duration::from_millis(100))
+}
+
+struct TimedAgentSigner<R: AgentStream> {
+    agent: AgentClient<R>,
+    deadline: tokio::time::Instant,
+}
+
+impl<R: AgentStream + Unpin + Send> russh::Signer for TimedAgentSigner<R> {
+    type Error = russh::AgentAuthError;
+
+    async fn auth_sign(
+        &mut self,
+        key: &AgentIdentity,
+        hash: Option<HashAlg>,
+        data: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, Self::Error> {
+        // Time only the local signature request so a remote SSH delay remains a transport error.
+        let deadline = agent_deadline(self.deadline, AGENT_SIGNATURE_TIMEOUT);
+        tokio::time::timeout_at(deadline, self.agent.sign_request(key, hash, data))
+            .await
+            .unwrap_or(Err(russh::keys::Error::AgentFailure))
+            .map_err(Into::into)
     }
 }
 
@@ -116,7 +153,7 @@ fn generate_key(path: &Path, pass: Option<&str>) -> Result<()> {
     if public.symlink_metadata().is_ok() || path.symlink_metadata().is_ok() {
         return Err(Error::Other("Key already exists. Select it from the list.".into()));
     }
-    let mut rng = rand_ssh::rng();
+    let mut rng = ssh_rand::rng();
     let key = PrivateKey::random(&mut rng, Algorithm::Ed25519).map_err(|_| Error::Crypto)?;
     let line = key.public_key().to_openssh().map_err(|_| Error::Crypto)?;
     let key = match pass {
@@ -239,18 +276,23 @@ impl ConnectionManager {
         })
         .await
         .map_err(|e| Error::Other(e.to_string()))??;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(75);
         let verify = || async {
             check()?;
             if !c.vault.lock().is_unlocked() {
                 return Err(Error::VaultLocked);
             }
             let (mut handle, _) = c.open(&host, Some(known.clone())).await?;
-            key.authenticate(&mut handle, username).await
+            key.authenticate(&mut handle, username, deadline).await
         };
-        tokio::time::timeout(Duration::from_secs(75), async {
+        tokio::time::timeout_at(deadline, async {
             if !verify().await? {
-                check()?;
-                let saved = c.vault.lock().get(&old.secret_id("password"))?;
+                let saved = {
+                    let vault = c.vault.lock();
+                    let _profile = vault.lock_current_file()?;
+                    check()?;
+                    vault.get(&old.secret_id("password"))?
+                };
                 let pw = if password.is_empty() {
                     saved
                         .as_deref()
@@ -286,29 +328,24 @@ impl ConnectionManager {
         })
         .await
         .map_err(|_| Error::Ssh("Key setup timed out. Check the server and retry.".into()))??;
-        let mut vault = c.vault.lock();
-        vault.restore_on_error(|vault| {
-            c.db.atomic(|| {
-                vault.atomic(|vault| {
-                    let mut current = check()?;
-                    let login = c.db.save_identity(Identity {
-                        id: crate::new_id(),
-                        name: format!("{username}@{} (SSH key)", host.name),
-                        auth: AuthKind::KeyFile,
-                        key_path: Some(path),
-                        ..old.clone()
-                    })?;
-                    if !pass.is_empty() {
-                        vault.set(&login.secret_id("passphrase"), &pass)?;
-                    }
-                    if let Some(sudo) = vault.get(&old.secret_id("sudo"))?.or(vault.get(&old.secret_id("password"))?) {
-                        vault.set(&login.secret_id("sudo"), &sudo)?;
-                    }
-                    current.identity_id = Some(login.id.clone());
-                    c.db.save_host(current)?;
-                    Ok(login.id)
-                })
-            })
+        crate::update_credentials(&c.db, &c.vault, |vault| {
+            let mut current = check()?;
+            let login = c.db.save_identity(Identity {
+                id: crate::new_id(),
+                name: format!("{username}@{} (SSH key)", host.name),
+                auth: AuthKind::KeyFile,
+                key_path: Some(path),
+                ..old.clone()
+            })?;
+            if !pass.is_empty() {
+                vault.set(&login.secret_id("passphrase"), &pass)?;
+            }
+            if let Some(sudo) = vault.get(&old.secret_id("sudo"))?.or(vault.get(&old.secret_id("password"))?) {
+                vault.set(&login.secret_id("sudo"), &sudo)?;
+            }
+            current.identity_id = Some(login.id.clone());
+            c.db.save_host(current)?;
+            Ok(login.id)
         })
     }
 }

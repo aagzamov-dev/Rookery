@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -107,24 +107,13 @@ impl LogExports {
                 failed: Vec::new(),
             };
             this.emit(&job);
-            let part = part_path(Path::new(&req.path));
-            let result = this.run(&req, &part, &cancel, &mut job).await;
-            match result {
-                Ok(()) if cancel.load(Ordering::SeqCst) => job.state = "cancelled".into(),
-                Ok(()) => match std::fs::rename(&part, &req.path) {
-                    Ok(()) => job.state = "done".into(),
-                    Err(e) => {
-                        job.state = "failed".into();
-                        job.error = Some(format!("could not save {}: {e}", req.path));
-                    }
-                },
+            match this.export(&req, &cancel, &mut job).await {
+                Ok(true) => job.state = "done".into(),
+                Ok(false) => job.state = "cancelled".into(),
                 Err(e) => {
                     job.state = "failed".into();
                     job.error = Some(e.to_string());
                 }
-            }
-            if job.state != "done" {
-                let _ = std::fs::remove_file(&part);
             }
             job.current = None;
             this.running.lock().remove(&job_id);
@@ -149,7 +138,26 @@ impl LogExports {
         let _ = self.events.send(CoreEvent::LogExport { job: job.clone() });
     }
 
-    async fn run(&self, req: &LogExportRequest, part: &Path, cancel: &AtomicBool, job: &mut LogExportJob) -> Result<()> {
+    /// Each export owns one staging file. Never clean up a path we failed to create.
+    async fn export(&self, req: &LogExportRequest, cancel: &AtomicBool, job: &mut LogExportJob) -> Result<bool> {
+        let part = Path::new(&req.path).with_file_name(format!(".rookery-{}.part", job.id));
+        let file = std::fs::File::create_new(&part)
+            .map_err(|e| Error::Other(format!("cannot write {}: {e}", part.display())))?;
+        let result = self.run(req, file, cancel, job).await.and_then(|()| {
+            if cancel.load(Ordering::SeqCst) {
+                return Ok(false);
+            }
+            std::fs::rename(&part, &req.path)
+                .map_err(|e| Error::Other(format!("could not save {}: {e}", req.path)))?;
+            Ok(true)
+        });
+        if !matches!(result, Ok(true)) {
+            let _ = std::fs::remove_file(&part);
+        }
+        result
+    }
+
+    async fn run(&self, req: &LogExportRequest, file: std::fs::File, cancel: &AtomicBool, job: &mut LogExportJob) -> Result<()> {
         let local = req.host_id == crate::computer::ID;
         let server = if local {
             "This computer".to_string()
@@ -159,7 +167,6 @@ impl LogExports {
         };
         // Hold the session for the whole export (one connection, reused per container).
         let lease = if local { None } else { Some(self.conns.acquire(&req.host_id).await?) };
-        let file = std::fs::File::create(part).map_err(|e| Error::Other(format!("cannot write {}: {e}", part.display())))?;
         let mut zip = ZipWriter::new(std::io::BufWriter::with_capacity(256 * 1024, file));
         let mut rows: Vec<String> = Vec::new();
         let mut names = std::collections::HashSet::new();
@@ -389,12 +396,6 @@ fn logs_args(req: &LogExportRequest, id: &str) -> String {
     a.push(' ');
     a.push_str(id);
     a
-}
-
-fn part_path(path: &Path) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(".part");
-    PathBuf::from(s)
 }
 
 /// `<name>.log`, unique within the zip; the name is kept to safe characters.
@@ -684,6 +685,32 @@ mod tests {
         assert!(files[1].1.is_empty());
         assert_eq!(files[2].1, "héllo\n".as_bytes());
         assert!(bytes.len() < big.len() / 4, "log text compresses");
+    }
+
+    #[tokio::test]
+    async fn failed_export_never_removes_an_unrelated_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        let mut events = core.subscribe_events();
+        let sentinel = dir.path().join("logs.zip.part");
+        std::fs::write(&sentinel, b"keep me").unwrap();
+        let id = core.log_exports.start(LogExportRequest {
+            host_id: "missing-host".into(),
+            containers: vec![ExportContainer { id: "abc123".into(), name: "web".into() }],
+            since: None, until: None, timestamps: true,
+            path: dir.path().join("logs.zip").to_string_lossy().into_owned(),
+        }).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let CoreEvent::LogExport { job } = events.recv().await.unwrap() {
+                    if job.id == id && job.state != "running" {
+                        assert_eq!(job.state, "failed");
+                        break;
+                    }
+                }
+            }
+        }).await.unwrap();
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"keep me");
     }
 
     #[test]

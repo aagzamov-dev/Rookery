@@ -182,29 +182,7 @@ impl Subscriptions {
                     .unwrap_or_else(|| "Docker event stream ended".into());
                 stop_docker(&events, crate::computer::ID, &reason);
             }),
-            "docker.stats" => tokio::spawn(async move {
-                let mut latest = HashMap::new();
-                let result = crate::computer::docker_stream(
-                    crate::computer::args(&["stats", "--format", "{{json .}}"]),
-                    |lines| {
-                        for stat in lines
-                            .iter()
-                            .filter_map(|line| parse_docker_stats_line(line))
-                        {
-                            latest.insert(stat.id.clone(), stat);
-                        }
-                        let _ = events.send(CoreEvent::DockerStats {
-                            host_id: crate::computer::ID.into(),
-                            stats: latest.values().cloned().collect(),
-                        });
-                        std::future::ready(Ok(()))
-                    },
-                )
-                .await;
-                if let Err(e) = result {
-                    stop_docker(&events, crate::computer::ID, &e.to_string());
-                }
-            }),
+            "docker.stats" => tokio::spawn(computer_docker_stats(events)),
             "docker.logs" => {
                 let container = param.to_string();
                 let since = params.since.clone();
@@ -514,51 +492,116 @@ async fn relist(
     ok
 }
 
-/// One streaming `docker stats` process; snapshots every 2 s.
+#[derive(Default)]
+struct StatsBatch {
+    latest: HashMap<String, (ContainerStats, tokio::time::Instant)>,
+    updated: bool,
+    published_count: Option<usize>,
+}
+
+impl StatsBatch {
+    fn record(&mut self, sample: ContainerStats, now: tokio::time::Instant) {
+        self.latest.insert(sample.id.clone(), (sample, now));
+        self.updated = true;
+    }
+
+    fn flush(&mut self, now: tokio::time::Instant, host_id: &str, events: &broadcast::Sender<CoreEvent>) {
+        self.latest.retain(|_, (_, at)| now.duration_since(*at) < STATS_STALE);
+        if self.updated || self.published_count != Some(self.latest.len()) {
+            let stats = self.latest.values().map(|(sample, _)| sample.clone()).collect();
+            let _ = events.send(CoreEvent::DockerStats { host_id: host_id.into(), stats });
+            self.published_count = Some(self.latest.len());
+            self.updated = false;
+        }
+    }
+
+    fn clear(&mut self, host_id: &str, events: &broadcast::Sender<CoreEvent>) {
+        self.latest.clear();
+        self.updated = false;
+        self.flush(tokio::time::Instant::now(), host_id, events);
+    }
+}
+
+fn stats_tick() -> tokio::time::Interval {
+    let every = Duration::from_millis(STATS_EMIT_MS);
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick
+}
+
+async fn computer_docker_stats(events: broadcast::Sender<CoreEvent>) {
+    let batch = Mutex::new(StatsBatch::default());
+    let host_id = crate::computer::ID;
+    let result = {
+        let mut tick = stats_tick();
+        let stream = crate::computer::docker_stream(
+            crate::computer::args(&["stats", "--format", "{{json .}}"]),
+            |lines| {
+                let mut batch = batch.lock();
+                let now = tokio::time::Instant::now();
+                for sample in lines.iter().filter_map(|line| parse_docker_stats_line(line)) {
+                    batch.record(sample, now);
+                }
+                std::future::ready(Ok(()))
+            },
+        );
+        tokio::pin!(stream);
+        loop {
+            tokio::select! {
+                result = &mut stream => break result,
+                _ = tick.tick() => batch.lock().flush(tokio::time::Instant::now(), host_id, &events),
+            }
+        }
+    };
+    batch.into_inner().clear(host_id, &events);
+    if let Err(error) = result {
+        stop_docker(&events, host_id, &error.to_string());
+    }
+}
+
+/// One streaming `docker stats` process; publish changes at most every 2 s.
 async fn docker_stats_loop(lease: Lease, sudo: Arc<Sudo>, events: broadcast::Sender<CoreEvent>) {
     let host_id = lease.host_id().to_string();
     let mut failures = 0;
+    let mut batch = StatsBatch::default();
     loop {
         let started = tokio::time::Instant::now();
         let Ok(h) = lease.handle().await else {
             if !retry_stream(&mut failures, started).await { break; }
             continue;
         };
-        if let Ok(mut rx) = sudo.stream_docker(&h, &host_id, DOCKER_STATS_ARGS, true).await {
+        let stop_reason = if let Ok(mut rx) = sudo.stream_docker(&h, &host_id, DOCKER_STATS_ARGS, true).await {
             let mut lines = LineSplitter::default();
-            // Last sample per container and when it came: `docker stats` stops reporting
-            // a container that stopped or was removed, so old entries are dropped.
-            let mut latest: HashMap<String, (ContainerStats, tokio::time::Instant)> = HashMap::new();
-            let mut tick = tokio::time::interval(Duration::from_millis(STATS_EMIT_MS));
-            loop {
+            let mut tick = stats_tick();
+            'stream: loop {
                 tokio::select! {
                     chunk = rx.recv() => match chunk {
                         Some(StreamChunk::Data(b)) => {
+                            let now = tokio::time::Instant::now();
                             for line in lines.push(&b) {
                                 if let Some(s) = parse_docker_stats_line(&line) {
-                                    latest.insert(s.id.clone(), (s, tokio::time::Instant::now()));
+                                    batch.record(s, now);
                                 } else if let Some(reason) = docker_stop_reason(&sudo, &host_id, &line) {
-                                    stop_docker(&events, &host_id, &reason);
-                                    return;
+                                    break 'stream Some(reason);
                                 }
                             }
                         }
-                        _ => break,
+                        _ => break None,
                     },
-                    _ = tick.tick() => {
-                        let before = latest.len();
-                        latest.retain(|_, (_, at)| at.elapsed() < STATS_STALE);
-                        // Also send an emptied list, so the last numbers of a stopped container do not linger.
-                        if !latest.is_empty() || latest.len() != before {
-                            let stats = latest.values().map(|(s, _)| s.clone()).collect();
-                            let _ = events.send(CoreEvent::DockerStats { host_id: host_id.clone(), stats });
-                        }
-                    }
+                    _ = tick.tick() => batch.flush(tokio::time::Instant::now(), &host_id, &events),
                 }
             }
+        } else {
+            None
+        };
+        batch.clear(&host_id, &events);
+        if let Some(reason) = stop_reason {
+            stop_docker(&events, &host_id, &reason);
+            return;
         }
         if !retry_stream(&mut failures, started).await { break; }
     }
+    batch.clear(&host_id, &events);
     let _ = events.send(CoreEvent::DockerList { host_id, containers: Vec::new(), error: Some("Docker stats stopped after 3 attempts. Use Reload Docker.".into()) });
 }
 
@@ -748,5 +791,71 @@ mod relist_tests {
         assert!(changes_list(r#"{"Type":"container","Action":"health_status: unhealthy"}"#));
         assert!(changes_list(r#"{"Type":"container","Action":"die"}"#));
         assert!(changes_list("{not json"));
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+    use tokio::time::Instant;
+
+    fn sample(id: &str, cpu_pct: f32) -> ContainerStats {
+        ContainerStats { id: id.into(), name: id.into(), cpu_pct, mem_pct: 0.0, mem_usage: String::new() }
+    }
+
+    fn snapshot(events: &mut broadcast::Receiver<CoreEvent>) -> Vec<(String, f32)> {
+        let CoreEvent::DockerStats { host_id, stats } = events.try_recv().unwrap() else {
+            panic!("expected Docker stats");
+        };
+        assert_eq!(host_id, "host");
+        let mut samples: Vec<_> = stats.into_iter().map(|sample| (sample.id, sample.cpu_pct)).collect();
+        samples.sort_by(|a, b| a.0.cmp(&b.0));
+        samples
+    }
+
+    #[test]
+    fn batches_partial_updates_and_expires_each_container_independently() {
+        let (tx, mut events) = broadcast::channel(8);
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut batch = StatsBatch::default();
+        batch.record(sample("a", 1.0), at(0));
+        batch.record(sample("b", 2.0), at(1));
+        batch.record(sample("a", 3.0), at(1));
+        assert!(events.is_empty());
+        batch.flush(at(2), "host", &tx);
+        assert_eq!(snapshot(&mut events), [("a".into(), 3.0), ("b".into(), 2.0)]);
+
+        batch.record(sample("b", 4.0), at(3));
+        batch.flush(at(4), "host", &tx);
+        assert_eq!(snapshot(&mut events), [("a".into(), 3.0), ("b".into(), 4.0)]);
+        batch.flush(at(6), "host", &tx);
+        assert!(events.is_empty());
+
+        batch.flush(at(8), "host", &tx);
+        assert_eq!(snapshot(&mut events), [("b".into(), 4.0)]);
+        batch.flush(at(10), "host", &tx);
+        assert!(snapshot(&mut events).is_empty());
+        batch.flush(at(12), "host", &tx);
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn an_ended_stream_clears_stats_before_retrying_and_drops_pending_samples() {
+        let (tx, mut events) = broadcast::channel(8);
+        let now = Instant::now();
+        let mut batch = StatsBatch::default();
+        batch.record(sample("old", 1.0), now);
+        batch.flush(now, "host", &tx);
+        assert_eq!(snapshot(&mut events), [("old".into(), 1.0)]);
+        batch.record(sample("old", 2.0), now);
+
+        batch.clear("host", &tx);
+        assert!(snapshot(&mut events).is_empty());
+        batch.clear("host", &tx);
+        assert!(events.is_empty());
+        batch.record(sample("new", 3.0), now);
+        batch.flush(now, "host", &tx);
+        assert_eq!(snapshot(&mut events), [("new".into(), 3.0)]);
     }
 }

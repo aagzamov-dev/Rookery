@@ -101,7 +101,7 @@ Rule: **all logic lives in `rookery-core`**. The React app only renders and send
 
 - `open(server_id) -> SessionId`: connects (via jump host if set), authenticates with the identity from the vault, starts keep-alive. Idempotent: a second `open` for the same server returns the existing session.
 - Reference-counted **leases**: each consumer (terminal, files view, metrics subscription, sync job) holds a lease. When the last lease is dropped the session enters **grace** (default 30 s) and then closes. Reopening inside grace is instant.
-- **Reconnect**: on drop, exponential backoff (1 s → 30 s), re-attaches channels that can be re-attached (metrics, docker events). PTYs are re-created and the UI shows a "reconnected" line.
+- **Reconnect**: on drop, exponential backoff (1 s → 30 s), re-attaches channels that can be re-attached (metrics, docker events). The active terminal opens a fresh standard shell or reattaches its saved tmux session. Background terminals wait for selection. A terminal-ready acknowledgement holds the first screen until the registry knows the channel ID.
 - **Hard caps**: max 32 open sessions; background sync uses a separate pool of max 3–4 (section 4.4).
 
 ### 4.2 Collectors (Rust) — "one exec per tick"
@@ -239,7 +239,7 @@ All payloads are `serde` types from `rookery-core/model`, exported to TS with `t
 
 `computer::ID` / `COMPUTER_ID` is a reserved resource identifier, not a saved host. The `computer` tab reuses server-view state and UI while omitting SSH-only views and attachment. Native adapters in `computer.rs`, `git.rs`, `editor.rs`, `local.rs` and subscriptions handle local operations; commands retain the existing typed IPC/event channel. The visibility engine selects local metrics only for visible Overview and Docker sources only for visible Docker, with lock/window/Settings/deferred-restore gates. No background shell, repository, Docker or database discovery is introduced.
 
-Local Git/Docker processes use argv, bounded capture and timeouts or cancellable streams with kill-on-drop. Docker always pins a default/Desktop local socket and removes remote context overrides, including PTY container shells. sysinfo 0.37.2 (Rust 1.88 minimum, workspace 1.90) enables only system/disk/network features and refreshes no process list. Local file/editor IO runs on blocking workers and reuses file-version, decoding and backup types. Filesystem paths are native in Rust and normalized for drive/UNC navigation in the UI without rewriting POSIX backslash filenames.
+Local Git/Docker processes use argv, bounded capture and timeouts or cancellable streams with kill-on-drop. Docker always pins a default/Desktop local socket and removes remote context overrides, including PTY container shells. sysinfo 0.37.2 (Rust 1.88 minimum, workspace 1.94) enables only system/disk/network features and refreshes no process list. Local file/editor IO runs on blocking workers and reuses file-version, decoding and backup types. Filesystem paths are native in Rust and normalized for drive/UNC navigation in the UI without rewriting POSIX backslash filenames.
 
 ## 8. Testing strategy (minimum)
 

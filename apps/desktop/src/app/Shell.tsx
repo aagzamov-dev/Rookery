@@ -33,6 +33,8 @@ import { duplicateHost } from "../features/hosts/HostsTable";
 import { useHosts } from "../stores/hosts";
 import { pageTabId, serverTabId, useTabs, type PageKind } from "../stores/tabs";
 import { useSessions } from "../stores/sessions";
+import { useVault } from "../stores/vault";
+import { api, asCoreError } from "../ipc/api";
 import { useUi } from "../stores/ui";
 import { HOST_LIST_MAX, HOST_LIST_MIN } from "../ui/panelSize";
 import { useKeys } from "../stores/keys";
@@ -48,12 +50,13 @@ import { useSubscriptionEngine } from "../subscriptions/useEngine";
 import { installKeyDispatcher, shellHooks } from "../keys/dispatcher";
 import { uploadToCurrentFolder } from "./uploadToCurrentFolder";
 import { useAutoLock } from "./useAutoLock";
-import { closeTab, lockApp, settleEditor } from "./tabActions";
+import { useDisplayTime } from "./useDisplayTime";
+import { closeTab, lockApp, requestWindowClose } from "./tabActions";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { dirtyDocs } from "../stores/editor";
 import { ServerTab } from "../features/server-tab/ServerTab";
 import { CommandPalette } from "../features/palette/CommandPalette";
 import { NotificationCenter } from "../ui/NotificationCenter";
+import { notify } from "../stores/notifications";
 import { DialogHost } from "../ui/DialogHost";
 import { LocalTab, useLocalShells } from "../features/local/LocalTab";
 import { restoreSession, useSessionPersistence } from "./session";
@@ -85,22 +88,21 @@ export function Shell() {
     return installKeyDispatcher();
   }, []);
 
-  // Closing the window with unsaved files in the Editor asks first (docs/08 §4).
+  // Window close and updates use the same review of unfinished work.
   useEffect(() => {
+    const window = getCurrentWindow();
     let unlisten: (() => void) | undefined;
-    let closing = false;
-    void getCurrentWindow()
+    let disposed = false;
+    void window
       .onCloseRequested(async (e) => {
-        if (closing || dirtyDocs().length === 0) return;
         e.preventDefault();
-        if (await settleEditor(null, "closing Rookery")) {
-          closing = true;
-          await getCurrentWindow().destroy();
-        }
+        if (!disposed) await requestWindowClose(() => window.destroy()).catch((error: unknown) => {
+          notify("Rookery could not close", error instanceof Error ? error.message : asCoreError(error).message);
+        });
       })
-      .then((u) => (unlisten = u))
+      .then((u) => { if (disposed) u(); else unlisten = u; })
       .catch(() => {});
-    return () => unlisten?.();
+    return () => { disposed = true; unlisten?.(); };
   }, []);
 
   useSessionPersistence();
@@ -179,9 +181,16 @@ function NetworkBanner() {
       // The network signal never substitutes for the SSH session's own state.
       void useSessions.getState().refreshAttached().catch(() => {});
     };
+    const onFocus = () => {
+      if (!useVault.getState().status?.unlocked) return;
+      const hosts = Object.keys(useSessions.getState().attachIds);
+      if (hosts.length) void api.sessionNetworkRestored(hosts).catch(() => {});
+    };
+    window.addEventListener("focus", onFocus);
     window.addEventListener("offline", onOffline);
     window.addEventListener("online", onOnline);
     return () => {
+      window.removeEventListener("focus", onFocus);
       window.removeEventListener("offline", onOffline);
       window.removeEventListener("online", onOnline);
     };
@@ -241,11 +250,10 @@ function TitleBar({ onQuickConnect }: { onQuickConnect: (d: HostDraft) => void }
 function BackupChip() {
   const status = useBackup((s) => s.status);
   const notice = useBackup((s) => s.notice);
-  const [, tick] = useState(0);
-  useEffect(() => {
-    const t = setInterval(() => tick((n) => n + 1), 30_000);
-    return () => clearInterval(t);
-  }, []);
+  const lastSyncAt = !notice && status?.config.folder && !status.syncing && !status.last_error && status.has_password
+    ? status.last_sync_at
+    : null;
+  const now = useDisplayTime(!!lastSyncAt, 30_000);
   // "3 added from Laptop" fades after a few seconds.
   useEffect(() => {
     if (!notice) return;
@@ -267,7 +275,7 @@ function BackupChip() {
     } else if (!status.has_password) {
       text = "Sync: set a password";
       tone = "bg-[#44391A] text-[#F7CB6A]";
-    } else if (status.last_sync_at) text = `Synced ${ago(status.last_sync_at)}`;
+    } else if (lastSyncAt) text = `Synced ${ago(lastSyncAt, now)}`;
     else text = "Sync on";
   }
   return (

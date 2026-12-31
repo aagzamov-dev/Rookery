@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import clsx from "clsx";
 import { ArrowDown, ArrowUp, Download, Package, Plus, Search, Trash2, Upload, X } from "lucide-react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -212,11 +212,18 @@ function SnippetEditor({ initial, onSaved, onDeleted }: { initial: Snippet; onSa
   const groups = useHosts((s) => s.groups);
   const bindings = useKeys((s) => s.bindings);
   const tabs = useTabs((s) => s.tabs);
-  const openServers = useMemo(() => tabs.flatMap((t) => (t.kind === "server" ? [t.hostId] : [])), [tabs]);
+  const openServers = useMemo(() => tabs.flatMap((tab) => {
+    const host = tab.kind === "server" ? hosts.find((host) => host.id === tab.hostId) : undefined;
+    return host ? [host] : [];
+  }), [hosts, tabs]);
   const [d, setD] = useState<Snippet>(initial);
   const [err, setErr] = useState<string | null>(null);
   const [savedMsg, setSavedMsg] = useState(false);
-  const [testHost, setTestHost] = useState(openServers[0] ?? "");
+  const [testHost, setTestHost] = useState(openServers[0]?.id ?? "");
+  const selectedHost = openServers.some((host) => host.id === testHost) ? testHost : "";
+  useEffect(() => {
+    if (!selectedHost) setTestHost("");
+  }, [selectedHost]);
   const [wf, setWf] = useState(initial.steps.length > 0);
   const isSql = d.kind === "sql";
 
@@ -486,14 +493,11 @@ function SnippetEditor({ initial, onSaved, onDeleted }: { initial: Snippet; onSa
         {savedMsg && <span className="text-xs text-ok">Saved</span>}
         {openServers.length > 0 && !isSql && (
           <span className="ml-2 flex items-center gap-2">
-            <Select className="h-9" value={testHost} onChange={(e) => setTestHost(e.target.value)} aria-label="Server to test on">
-              {openServers.map((id) => (
-                <option key={id} value={id}>
-                  {hosts.find((h) => h.id === id)?.name ?? id}
-                </option>
-              ))}
+            <Select className="h-9" value={selectedHost} onChange={(e) => setTestHost(e.target.value)} aria-label="Server to test on">
+              <option value="" disabled>Select server</option>
+              {openServers.map((host) => <option key={host.id} value={host.id}>{host.name}</option>)}
             </Select>
-            <Button type="button" className="h-9" disabled={(!d.command.trim() && !d.steps.some((s) => s.trim())) || !testHost || d.scope === "container"} onClick={() => void runSnippet({ ...d, steps: d.steps.filter((s) => s.trim()), vars: syncVars(varSource(d), d.vars) }, testHost)}>
+            <Button type="button" className="h-9" disabled={(!d.command.trim() && !d.steps.some((s) => s.trim())) || !selectedHost || d.scope === "container"} onClick={() => void runSnippet({ ...d, steps: d.steps.filter((s) => s.trim()), vars: syncVars(varSource(d), d.vars) }, selectedHost)}>
               Run on server
             </Button>
           </span>

@@ -103,8 +103,8 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
     >
       {done != null ? (
         <p className="m-0 leading-relaxed">
-          Imported <b>{done}</b> server{done === 1 ? "" : "s"}. Logins without a key file need their password once: open the server, or edit the login in
-          Hosts &amp; identities.
+          Imported <b>{done}</b> server{done === 1 ? "" : "s"}. Imported usernames use new logins. Open a server to enter its password, or choose an
+          existing login in Hosts &amp; identities.
         </p>
       ) : !list || list.length === 0 ? (
         <div className="grid gap-2">

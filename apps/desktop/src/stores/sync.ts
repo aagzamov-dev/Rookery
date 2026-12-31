@@ -61,6 +61,8 @@ interface SyncStore {
 
 const DEFAULT_SETTINGS: SyncSettings = { paused: false, concurrency: 3, run_when_hidden: false, ungrouped_auto: false };
 const DEFAULT_GLOBAL: RefreshSetting = { mode: "auto", interval_s: 300, collect: "basic_docker", desktop: true, mobile: true, wifi_only: true };
+let hostsUpdatedDuringLoad: Set<string> | undefined;
+let tabRevision = 0;
 
 export const useSync = create<SyncStore>((set, get) => ({
   loaded: false,
@@ -74,23 +76,45 @@ export const useSync = create<SyncStore>((set, get) => ({
   thresholds: DEFAULT_THRESHOLDS,
 
   load: async () => {
-    const [snaps, status, tab, thresholds] = await Promise.all([
-      api.snapshotsList(),
-      api.syncStatus(),
-      api.settingGet<string>("ui.dashboard.tab").catch(() => null),
-      api.settingGet<AttentionThresholds>("ui.dashboard.attention").catch(() => null),
-    ]);
-    const live: Record<string, SyncState> = {};
-    for (const id of status.running) live[id] = "running";
-    set({
-      loaded: true,
-      snapshots: Object.fromEntries(snaps.map((s) => [s.host_id, s])),
-      live,
-      settings: status.settings,
-      global: status.global,
-      tab: tab ?? "all",
-      thresholds: { ...DEFAULT_THRESHOLDS, ...(thresholds ?? {}) },
-    });
+    const before = get();
+    const beforeTabRevision = tabRevision;
+    const updatedHosts = new Set<string>();
+    hostsUpdatedDuringLoad = updatedHosts;
+    try {
+      const [snapshotsRead, statusRead, tabRead, thresholdsRead] = await Promise.allSettled([
+        api.snapshotsList(),
+        api.syncStatus(),
+        api.settingGet<string>("ui.dashboard.tab"),
+        api.settingGet<AttentionThresholds>("ui.dashboard.attention"),
+      ]);
+      if (snapshotsRead.status === "rejected") throw snapshotsRead.reason;
+      if (statusRead.status === "rejected") throw statusRead.reason;
+      if (hostsUpdatedDuringLoad !== updatedHosts) return;
+      const status = statusRead.value;
+      const tab = tabRead.status === "fulfilled" ? tabRead.value : null;
+      const thresholds = thresholdsRead.status === "fulfilled" ? thresholdsRead.value : null;
+      const live: Record<string, SyncState> = {};
+      for (const id of status.running) live[id] = "running";
+      const snapshots = Object.fromEntries(snapshotsRead.value.map((s) => [s.host_id, s]));
+      set((current) => {
+        for (const id of updatedHosts) {
+          if (current.live[id]) live[id] = current.live[id];
+          else delete live[id];
+          if (current.snapshots[id] !== before.snapshots[id]) snapshots[id] = current.snapshots[id];
+        }
+        return {
+          loaded: true,
+          snapshots,
+          live,
+          settings: current.settings === before.settings ? status.settings : current.settings,
+          global: current.global === before.global ? status.global : current.global,
+          tab: tabRevision === beforeTabRevision ? tab ?? "all" : current.tab,
+          thresholds: current.thresholds === before.thresholds ? { ...DEFAULT_THRESHOLDS, ...(thresholds ?? {}) } : current.thresholds,
+        };
+      });
+    } finally {
+      if (hostsUpdatedDuringLoad === updatedHosts) hostsUpdatedDuringLoad = undefined;
+    }
   },
 
   run: async (scope) => {
@@ -118,6 +142,7 @@ export const useSync = create<SyncStore>((set, get) => ({
   },
 
   setTab: (tab) => {
+    tabRevision++;
     set({ tab });
     void api.settingSet("ui.dashboard.tab", tab).catch(() => {});
   },
@@ -127,7 +152,8 @@ export const useSync = create<SyncStore>((set, get) => ({
     await api.settingSet("ui.dashboard.attention", t);
   },
 
-  onProgress: (jobId, hostId, state, snapshot) =>
+  onProgress: (jobId, hostId, state, snapshot) => {
+    hostsUpdatedDuringLoad?.add(hostId);
     set((s) => {
       const live = { ...s.live };
       if (state === "queued" || state === "running") live[hostId] = state;
@@ -135,7 +161,8 @@ export const useSync = create<SyncStore>((set, get) => ({
       const snapshots = snapshot ? { ...s.snapshots, [hostId]: snapshot } : s.snapshots;
       const jobs = s.jobs.includes(jobId) ? s.jobs : [...s.jobs, jobId];
       return { live, snapshots, jobs };
-    }),
+    });
+  },
 
   onDone: (jobId, auto, summary) =>
     set((s) => ({ jobs: s.jobs.filter((j) => j !== jobId), lastDone: { summary, at: Date.now(), auto } })),

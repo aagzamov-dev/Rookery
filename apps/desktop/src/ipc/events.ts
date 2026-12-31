@@ -1,6 +1,6 @@
 // Single event channel from the core (`core`), dispatched into stores / terminals.
 import { api } from "./api";
-import { fileRecovery, imageRecovery } from "./uploadRecovery";
+import { coalesceStatusReads, fileRecovery, imageRecovery } from "./uploadRecovery";
 import { listen } from "@tauri-apps/api/event";
 import type { CoreEvent } from "./bindings/CoreEvent";
 import type { Transfer } from "./bindings/Transfer";
@@ -156,23 +156,64 @@ async function recoverImports() {
   }
 }
 
-async function recoverEventLoss(count: number) {
-  terminalRegistry.markEventGap();
+const refreshDatabaseFiles = coalesceStatusReads();
+const refreshQueries = coalesceStatusReads();
+const refreshSqlSessions = coalesceStatusReads();
+const refreshSync = coalesceStatusReads();
+const refreshBackup = coalesceStatusReads();
+
+async function recoverQueries(confirming?: ReadonlySet<string>) {
+  const before = useSql.getState().runs;
+  const active = new Set(await api.sqlActiveQueries());
+  const { runs } = useSql.getState();
+  const finished: typeof runs = {};
+  const interrupted = new Set<string>();
+  for (const [id, run] of Object.entries(runs)) {
+    if (run.finished || !before[id] || active.has(id)) continue;
+    // Query IDs are unique. A second absence confirms completion even if
+    // queued rows arrived during both reads. Keep the latest rows and notices.
+    if (run === before[id] || confirming?.has(id)) finished[id] = { ...run, finished: true };
+    else interrupted.add(id);
+  }
+  if (Object.keys(finished).length) useSql.setState({ runs: { ...runs, ...finished } });
+  if (!confirming && interrupted.size) {
+    void refreshQueries(() => recoverQueries(interrupted));
+  }
+}
+
+async function recoverSqlSessions() {
+  const before = useSql.getState().sessions;
+  const events = await api.sqlSessionStates().catch(() => null);
+  const { sessions, onSession } = useSql.getState();
+  if (!events) {
+    const lost: typeof sessions = {};
+    for (const [id, session] of Object.entries(sessions)) {
+      if (session === before[id] && session.state === "connected") {
+        lost[id] = { ...session, state: "lost", message: "Status could not be refreshed. Reconnect before continuing." };
+      }
+    }
+    if (Object.keys(lost).length) useSql.setState({ sessions: { ...sessions, ...lost } });
+    return;
+  }
+  for (const event of events) {
+    if (event.type !== "sql_session" || !before[event.session_id]) continue;
+    const current = useSql.getState().sessions[event.session_id];
+    if (current && (current === before[event.session_id] || event.revision > (current.revision ?? 0))) onSession(event);
+  }
+}
+
+function recoverEventLoss(count: number) {
+  void terminalRegistry.markEventGap();
+  void useSessions.getState().refreshAfterGap().catch(() => {});
   // A failed refresh in one service must not prevent the others from recovering.
   void fileRecovery.refresh(recoverTransfers);
   void imageRecovery.refresh(recoverImports);
   const warning = `${count} application events were missed. Results may be incomplete; no operation was replayed.`;
   useLogs.setState((state) => ({ streams: Object.fromEntries(Object.entries(state.streams).map(([key, stream]) => [key, { ...stream, dropped: (stream.dropped ?? 0) + 1 }])) }));
   useSql.setState((state) => ({ runs: Object.fromEntries(Object.entries(state.runs).map(([id, run]) => [id, run.finished ? run : { ...run, notices: [...run.notices.slice(-199), warning] }])) }));
-  const pending = Object.keys(useSql.getState().runs);
-  try {
-    for (const job of await api.databaseFileStatus()) useDatabaseFiles.getState().received(job);
-    const active = new Set(await api.sqlActiveQueries());
-    useSql.setState((state) => ({ runs: Object.fromEntries(Object.entries(state.runs).map(([id, run]) => [id, pending.includes(id) && !active.has(id) ? { ...run, finished: true } : run])) }));
-    for (const state of await api.sqlSessionStates()) if (state.type === "sql_session") useSql.getState().onSession(state);
-    await Promise.all([useSync.getState().load(), useBackup.getState().load()]);
-    for (const info of await api.sessionsAll()) useSessions.getState().setInfo(info);
-  } catch {
-    useSql.setState((state) => ({ sessions: Object.fromEntries(Object.entries(state.sessions).map(([id, session]) => [id, { ...session, state: "lost", message: "Status could not be refreshed. Reconnect before continuing." }])) }));
-  }
+  void refreshDatabaseFiles(useDatabaseFiles.getState().refresh);
+  void refreshQueries(recoverQueries);
+  void refreshSqlSessions(recoverSqlSessions);
+  void refreshSync(useSync.getState().load);
+  void refreshBackup(useBackup.getState().load);
 }

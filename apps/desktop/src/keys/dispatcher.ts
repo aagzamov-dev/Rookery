@@ -1,6 +1,7 @@
 // One keydown listener (capture phase) for every shortcut in the app.
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { activeServerHostId, closeTab, lockApp, cycleTab } from "../app/tabActions";
+import { useFinalShutdown } from "../app/finalShutdown";
 import { COMPUTER_ID } from "../features/local/target";
 import { useLocalShells } from "../features/local/LocalTab";
 import { terminalRegistry } from "../features/server-tab/terminal/registry";
@@ -16,7 +17,7 @@ import { appliesTo, useSnippets } from "../stores/snippets";
 import { useTabs, type View } from "../stores/tabs";
 import { useTermUi } from "../stores/termui";
 import { useUi } from "../stores/ui";
-import { useVault } from "../stores/vault";
+import { needsLockScreen, useVault } from "../stores/vault";
 import { useSync } from "../stores/sync";
 import { ACTION_BY_ID, ACTIONS, type ActionId } from "./actions";
 import { eventToChord, isMac, normalizeChord } from "./chord";
@@ -61,7 +62,13 @@ export function activeTerminalKey(termKey: string | null): string | null {
   return null;
 }
 
+function workspaceUnavailable() {
+  const { status, pinSkipped } = useVault.getState();
+  return useFinalShutdown.getState().active || needsLockScreen(status, pinSkipped);
+}
+
 export function runAction(id: ActionId, termKey: string | null) {
+  if (workspaceUnavailable()) return;
   if (id === "sql.editCell") {
     document.activeElement?.closest("[data-sql-grid]")?.dispatchEvent(new Event("sql-edit-cell"));
     return;
@@ -327,9 +334,19 @@ export function installKeyDispatcher(): () => void {
 
   const onKey = (e: KeyboardEvent) => {
     const keys = useKeys.getState();
-    if (keys.recording || !useVault.getState().status?.unlocked) return;
+    if (e.defaultPrevented || keys.recording || workspaceUnavailable()) return;
     const chord = eventToChord(e);
     if (!chord) return;
+    // Overlays own their shortcuts, including when a portal is taking focus.
+    if (useUi.getState().paletteOpen ||
+        (e.target instanceof Element && e.target.closest('[role="dialog"], [role="menu"]')) ||
+        Array.from(document.querySelectorAll('[role="dialog"][aria-modal="true"]')).some((node) => !node.closest("[hidden]"))) {
+      if (actionForChord(chord, keys.bindings) === "app.lock") {
+        stop(e);
+        void lockApp();
+      }
+      return;
+    }
     const termKey = terminalRegistry.keyForElement(document.activeElement);
     const prefs = keys.terminal;
 

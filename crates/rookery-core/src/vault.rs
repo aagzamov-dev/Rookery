@@ -7,6 +7,8 @@
 //! - VK lives only in memory and is zeroized on lock.
 
 use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -16,8 +18,10 @@ use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::db::{Db, CREDENTIAL_COMMIT_KEY};
 use crate::model::VaultStatus;
 use crate::{now_ms, Error, Result};
 
@@ -37,20 +41,20 @@ pub const PIN_COOLDOWN_MS: i64 = 30_000;
 const MASTER_KDF: KdfParams = KdfParams { m_kib: 64 * 1024, t: 3, p: 1 };
 const PIN_KDF: KdfParams = KdfParams { m_kib: 19 * 1024, t: 2, p: 1 };
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct KdfParams {
     m_kib: u32,
     t: u32,
     p: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Sealed {
     nonce: String,
     ct: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct VaultFile {
     version: u32,
     vault_id: String,
@@ -58,6 +62,15 @@ struct VaultFile {
     kdf: KdfParams,
     wrapped_vk: Sealed,
     secrets: BTreeMap<String, Sealed>,
+}
+
+/// The old vault contains only sealed secrets. SQLite records which side committed.
+#[derive(Serialize, Deserialize)]
+struct CredentialJournal {
+    previous_commit: Option<String>,
+    commit: String,
+    before: VaultFile,
+    after_hash: [u8; 32],
 }
 
 /// Stored in the OS keychain, never on disk.
@@ -119,10 +132,15 @@ impl PinStore for KeyringPinStore {
             .map_err(|e| Error::Keychain(e.to_string()))
     }
     fn delete(&self, vault_id: &str) -> Result<()> {
-        match Self::entry(vault_id)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(Error::Keychain(e.to_string())),
+        // A failed migration cleanup may have left a second, older PIN.
+        // Remove the fallback first so a failed clear cannot reactivate it.
+        for service in [LEGACY_KEYCHAIN_SERVICE, KEYCHAIN_SERVICE] {
+            match Self::entry_in(service, vault_id)?.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => {}
+                Err(e) => return Err(Error::Keychain(e.to_string())),
+            }
         }
+        Ok(())
     }
 }
 
@@ -132,6 +150,7 @@ pub struct Vault {
     vk: Option<Zeroizing<[u8; 32]>>,
     pins: Box<dyn PinStore>,
     defer_save: bool,
+    recovery_required: bool,
 }
 
 impl Vault {
@@ -141,12 +160,16 @@ impl Vault {
 
     pub fn with_pin_store(path: impl AsRef<Path>, pins: Box<dyn PinStore>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let file = if path.exists() {
-            Some(serde_json::from_slice(&std::fs::read(&path)?)?)
-        } else {
-            None
-        };
-        Ok(Self { path, file, vk: None, pins, defer_save: false })
+        let _writer = lock_writer(&path)?;
+        require_no_journal(&path)?;
+        let file = read_optional(&path)?.map(|bytes| serde_json::from_slice(&bytes)).transpose()?;
+        Ok(Self { path, file, vk: None, pins, defer_save: false, recovery_required: false })
+    }
+
+    pub(crate) fn load_profile(path: PathBuf, db: &Db) -> Result<Self> {
+        let _writer = lock_writer(&path)?;
+        let file = recover_file(&path, db)?;
+        Ok(Self { path, file, vk: None, pins: Box::new(KeyringPinStore), defer_save: false, recovery_required: false })
     }
 
     pub fn is_initialised(&self) -> bool {
@@ -190,12 +213,14 @@ impl Vault {
             wrapped_vk: seal(&kek, vk.as_ref(), b"vk")?,
             secrets: BTreeMap::new(),
         };
+        self.publish(None, &file)?;
         self.file = Some(file);
         self.vk = Some(vk);
-        self.save()
+        Ok(())
     }
 
     pub fn unlock_master(&mut self, master: &str) -> Result<()> {
+        self.check_recovery()?;
         let file = self.file.as_ref().ok_or(Error::VaultNotInitialised)?;
         let salt = B64.decode(&file.salt).map_err(|_| Error::Crypto)?;
         let kek = derive(master.as_bytes(), &salt, file.kdf)?;
@@ -214,6 +239,7 @@ impl Vault {
         let salt = B64.decode(&file.salt).map_err(|_| Error::Crypto)?;
         let kek = derive(master.as_bytes(), &salt, file.kdf)?;
         open(&kek, &file.wrapped_vk, b"vk").map_err(|_| Error::WrongPassword)?;
+        let _profile = self.lock_current_file()?;
         Ok(())
     }
 
@@ -267,6 +293,7 @@ impl Vault {
     }
 
     pub fn unlock_pin(&mut self, pin: &str) -> Result<()> {
+        self.check_recovery()?;
         let vault_id = self.vault_id()?.to_string();
         let mut entry = self.pin_entry()?.ok_or(Error::PinNotSet)?;
         if entry.failures >= PIN_DISABLE_AFTER {
@@ -281,12 +308,13 @@ impl Vault {
         let pk = derive(pin.as_bytes(), &salt, entry.kdf)?;
         match open(&pk, &entry.wrapped_vk, vault_id.as_bytes()) {
             Ok(vk) => {
-                self.vk = Some(to_key(&vk)?);
+                let key = to_key(&vk)?;
                 if entry.failures != 0 {
                     entry.failures = 0;
                     entry.last_fail_ms = 0;
                     self.pins.set(&vault_id, &serde_json::to_string(&entry)?)?;
                 }
+                self.vk = Some(key);
                 Ok(())
             }
             Err(_) => {
@@ -320,20 +348,22 @@ impl Vault {
     pub fn set(&mut self, id: &str, value: &str) -> Result<()> {
         let vk = self.vk.as_ref().ok_or(Error::VaultLocked)?;
         let sealed = seal(vk, value.as_bytes(), id.as_bytes())?;
-        let file = self.file.as_mut().ok_or(Error::VaultNotInitialised)?;
-        file.secrets.insert(id.to_string(), sealed);
-        self.save()
+        self.update_secrets(|secrets| {
+            secrets.insert(id.to_string(), sealed);
+        })
     }
 
     pub fn delete(&mut self, id: &str) -> Result<()> {
         if self.vk.is_none() {
             return Err(Error::VaultLocked);
         }
-        let file = self.file.as_mut().ok_or(Error::VaultNotInitialised)?;
-        if file.secrets.remove(id).is_some() {
-            self.save()?;
+        let file = self.file.as_ref().ok_or(Error::VaultNotInitialised)?;
+        if !file.secrets.contains_key(id) {
+            return Ok(());
         }
-        Ok(())
+        self.update_secrets(|secrets| {
+            secrets.remove(id);
+        })
     }
 
     /// Remove every secret whose id starts with `prefix` (e.g. `identity:<id>:`).
@@ -341,13 +371,25 @@ impl Vault {
         if self.vk.is_none() {
             return Err(Error::VaultLocked);
         }
-        let file = self.file.as_mut().ok_or(Error::VaultNotInitialised)?;
-        let before = file.secrets.len();
-        file.secrets.retain(|k, _| !k.starts_with(prefix));
-        if file.secrets.len() != before {
-            self.save()?;
+        let file = self.file.as_ref().ok_or(Error::VaultNotInitialised)?;
+        if !file.secrets.keys().any(|id| id.starts_with(prefix)) {
+            return Ok(());
         }
-        Ok(())
+        self.update_secrets(|secrets| secrets.retain(|id, _| !id.starts_with(prefix)))
+    }
+
+    fn update_secrets(&mut self, update: impl FnOnce(&mut BTreeMap<String, Sealed>)) -> Result<()> {
+        let work = |vault: &mut Self| {
+            let file = vault.file.as_mut().ok_or(Error::VaultNotInitialised)?;
+            update(&mut file.secrets);
+            Ok(())
+        };
+        if self.defer_save {
+            // The surrounding batch owns rollback and persistence.
+            work(self)
+        } else {
+            self.atomic(work)
+        }
     }
 
     /// Every secret whose id starts with `prefix`, decrypted (backup export).
@@ -372,22 +414,76 @@ impl Vault {
                 sealed.push((id.clone(), seal(vk, value.as_bytes(), id.as_bytes())?));
             }
         }
-        let file = self.file.as_mut().ok_or(Error::VaultNotInitialised)?;
-        file.secrets.retain(|k, _| !k.starts_with(prefix));
-        file.secrets.extend(sealed);
-        self.save()
+        self.update_secrets(|secrets| {
+            secrets.retain(|k, _| !k.starts_with(prefix));
+            secrets.extend(sealed);
+        })
     }
 
-    pub(crate) fn restore_on_error<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        let before = self.file.clone();
-        let result = work(self);
-        if let Err(error) = &result {
-            self.file = before;
-            if let Err(restore) = self.save() {
-                return Err(Error::Other(format!("Import failed: {error}. Vault rollback could not be persisted: {restore}. Keep the original backup and retry after fixing storage access")));
+    pub(crate) fn update_credentials<T>(&mut self, db: &Db, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.check_recovery()?;
+        if !self.is_unlocked() { return Err(Error::VaultLocked); }
+        let _writer = lock_writer(&self.path)?;
+        let current = recover_file(&self.path, db)?;
+        check_current(self.file.as_ref(), current.as_ref())?;
+        let before = self.file.clone().ok_or(Error::VaultNotInitialised)?;
+        let previous_commit = db.credential_commit()?;
+        let mut journal_started = false;
+        self.defer_save = true;
+        let result = db.atomic(|| {
+            let value = work(self)?;
+            let after = self.file.as_ref().ok_or(Error::VaultNotInitialised)?;
+            if after != &before {
+                let bytes = serde_json::to_vec_pretty(after)?;
+                let commit = crate::new_id();
+                let journal = CredentialJournal {
+                    previous_commit,
+                    commit: commit.clone(),
+                    before: before.clone(),
+                    after_hash: Sha256::digest(&bytes).into(),
+                };
+                journal_started = true;
+                write_durable(&journal_path(&self.path), &serde_json::to_vec(&journal)?)?;
+                #[cfg(test)]
+                if INTERRUPT_CREDENTIAL_TEST.get() == Some(CredentialTestPhase::FailVaultWrite) {
+                    INTERRUPT_CREDENTIAL_TEST.set(None);
+                    return Err(std::io::Error::other("interrupted vault write").into());
+                }
+                write_durable(&self.path, &bytes)?;
+                db.set_setting(CREDENTIAL_COMMIT_KEY, &commit)?;
+                #[cfg(test)]
+                interrupt_credential_test(CredentialTestPhase::BeforeCommit);
+            }
+            Ok(value)
+        });
+        self.defer_save = false;
+
+        match result {
+            Ok(value) => {
+                if journal_started {
+                    #[cfg(test)]
+                    interrupt_credential_test(CredentialTestPhase::AfterCommit);
+                    if let Err(error) = remove_journal(&self.path) {
+                        tracing::warn!("could not remove committed credential recovery journal: {error}");
+                    }
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                self.file = Some(before);
+                if journal_started {
+                    match recover_file(&self.path, db) {
+                        Ok(file) => self.file = file,
+                        Err(recovery) => {
+                            self.recovery_required = true;
+                            self.lock();
+                            return Err(Error::Other(format!("{error}. Credential recovery must finish on restart: {recovery}")));
+                        }
+                    }
+                }
+                Err(error)
             }
         }
-        result
     }
 
     pub(crate) fn atomic<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -397,12 +493,17 @@ impl Vault {
         let result = work(self);
         self.defer_save = false;
         match result {
-            Ok(value) => match self.save() {
+            Ok(value) if self.file == before => Ok(value),
+            Ok(value) => match self.publish(before.as_ref(), self.file.as_ref().ok_or(Error::VaultNotInitialised)?) {
                 Ok(()) => Ok(value),
                 Err(error) => { self.file = before; Err(error) }
             },
             Err(error) => { self.file = before; Err(error) }
         }
+    }
+
+    pub(crate) fn lock_current_file(&self) -> Result<VaultWriter> {
+        lock_current(&self.path, self.file.as_ref())
     }
 
     // ---------------------------------------------------------- internal
@@ -419,15 +520,139 @@ impl Vault {
         }
     }
 
-    /// Atomic write: temp file + rename.
-    fn save(&self) -> Result<()> {
-        if self.defer_save { return Ok(()); }
-        let file = self.file.as_ref().ok_or(Error::VaultNotInitialised)?;
-        let tmp = self.path.with_extension("bin.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(file)?)?;
-        std::fs::rename(&tmp, &self.path)?;
+    fn check_recovery(&self) -> Result<()> {
+        if self.recovery_required {
+            return Err(Error::Other("Restart Rookery to finish credential recovery.".into()));
+        }
         Ok(())
     }
+
+    fn publish(&self, before: Option<&VaultFile>, file: &VaultFile) -> Result<()> {
+        let _writer = lock_current(&self.path, before)?;
+        write_durable(&self.path, &serde_json::to_vec_pretty(file)?)
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum CredentialTestPhase {
+    FailVaultWrite,
+    BeforeCommit,
+    AfterCommit,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INTERRUPT_CREDENTIAL_TEST: std::cell::Cell<Option<CredentialTestPhase>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn interrupt_credential_test(phase: CredentialTestPhase) {
+    if INTERRUPT_CREDENTIAL_TEST.get() == Some(phase) {
+        // Exit without rolling back SQLite or dropping the vault lock in Rust.
+        std::process::exit(83);
+    }
+}
+
+pub(crate) fn journal_path(path: &Path) -> PathBuf {
+    path.with_extension("bin.credentials")
+}
+
+pub(crate) struct VaultWriter(File);
+
+impl Drop for VaultWriter {
+    fn drop(&mut self) {
+        // A concurrently launched child may still hold a duplicate until exec.
+        // Closing our descriptor alone would leave the profile locked meanwhile.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_writer(path: &Path) -> Result<VaultWriter> {
+    let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(path.with_extension("bin.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(VaultWriter(lock)),
+        Err(TryLockError::WouldBlock) => Err(Error::Other("Another Rookery instance is updating the vault. Try again shortly.".into())),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+fn require_no_journal(path: &Path) -> Result<()> {
+    if journal_path(path).try_exists()? {
+        return Err(Error::Other("Reopen Rookery to finish credential recovery.".into()));
+    }
+    Ok(())
+}
+
+fn lock_current(path: &Path, expected: Option<&VaultFile>) -> Result<VaultWriter> {
+    let writer = lock_writer(path)?;
+    require_no_journal(path)?;
+    let current: Option<VaultFile> = read_optional(path)?.map(|bytes| serde_json::from_slice(&bytes)).transpose()?;
+    check_current(expected, current.as_ref())?;
+    Ok(writer)
+}
+
+fn check_current(expected: Option<&VaultFile>, current: Option<&VaultFile>) -> Result<()> {
+    if expected != current {
+        return Err(Error::Other("The vault changed in another Rookery instance. Reopen Rookery before saving changes.".into()));
+    }
+    Ok(())
+}
+
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Called while holding the vault writer lock, after SQLite resolved its transaction.
+fn recover_file(path: &Path, db: &Db) -> Result<Option<VaultFile>> {
+    let bytes = read_optional(path)?;
+    let current: Option<VaultFile> = bytes.as_deref().map(serde_json::from_slice).transpose()?;
+    let Some(journal) = read_optional(&journal_path(path))? else { return Ok(current) };
+    let journal: CredentialJournal = serde_json::from_slice(&journal)?;
+    let mismatched = || Error::Other("The credential recovery journal does not match this database and vault. Keep all three files together for recovery.".into());
+    let current = current.ok_or_else(mismatched)?;
+    if current.vault_id != journal.before.vault_id {
+        return Err(mismatched());
+    }
+    let commit = db.credential_commit()?;
+    let is_after = bytes.is_some_and(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) == journal.after_hash);
+    let recovered = if commit.as_deref() == Some(journal.commit.as_str()) && is_after {
+        current
+    } else if commit == journal.previous_commit && (current == journal.before || is_after) {
+        if current != journal.before {
+            write_durable(path, &serde_json::to_vec_pretty(&journal.before)?)?;
+        }
+        journal.before
+    } else {
+        return Err(mismatched());
+    };
+    remove_journal(path)?;
+    Ok(Some(recovered))
+}
+
+fn remove_journal(path: &Path) -> Result<()> {
+    fs::remove_file(journal_path(path))?;
+    sync_parent(path)
+}
+
+fn write_durable(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|e| e.error)?;
+    sync_parent(path)
+}
+
+fn sync_parent(_path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?.sync_all()?;
+    Ok(())
 }
 
 fn validate_pin(pin: &str) -> Result<()> {
@@ -520,6 +745,192 @@ mod tests {
     }
 
     #[test]
+    fn freshness_rejects_stale_reads_and_writes_with_same_size_and_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = MemPins::default();
+        let mut writer = new_vault(&dir, pins.clone());
+        let id = "identity:a:password";
+        writer.create("test master password").unwrap();
+        writer.set(id, "original").unwrap();
+        let original = fs::metadata(&writer.path).unwrap();
+        let modified = original.modified().unwrap();
+        let mut stale = new_vault(&dir, pins.clone());
+        stale.unlock_master("test master password").unwrap();
+
+        writer.set(id, "replaced").unwrap();
+        File::options()
+            .write(true)
+            .open(&writer.path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let replacement = fs::metadata(&writer.path).unwrap();
+        assert_eq!(replacement.len(), original.len());
+        assert_eq!(replacement.modified().unwrap(), modified);
+        let published = fs::read(&writer.path).unwrap();
+
+        assert!(
+            matches!(stale.lock_current_file(), Err(Error::Other(message)) if message.contains("vault changed"))
+        );
+        assert!(
+            matches!(stale.set(id, "stale"), Err(Error::Other(message)) if message.contains("vault changed"))
+        );
+        assert_eq!(stale.get(id).unwrap().unwrap().as_str(), "original");
+        assert_eq!(fs::read(&writer.path).unwrap(), published);
+        let mut reopened = new_vault(&dir, pins);
+        reopened.unlock_master("test master password").unwrap();
+        assert_eq!(reopened.get(id).unwrap().unwrap().as_str(), "replaced");
+    }
+
+    #[test]
+    fn freshness_blocks_reads_and_writes_while_credential_journal_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = MemPins::default();
+        let mut vault = new_vault(&dir, pins.clone());
+        vault.create("test master password").unwrap();
+        vault.set("identity:a:password", "saved password").unwrap();
+        let published = fs::read(&vault.path).unwrap();
+        let journal = journal_path(&vault.path);
+        let before = vault.file.clone().unwrap();
+        let mut after = before.clone();
+        after.secrets.remove("identity:a:password");
+        let pending = serde_json::to_vec(&CredentialJournal {
+            previous_commit: None,
+            commit: crate::new_id(),
+            before,
+            after_hash: Sha256::digest(serde_json::to_vec_pretty(&after).unwrap()).into(),
+        })
+        .unwrap();
+        fs::write(&journal, &pending).unwrap();
+
+        assert!(
+            matches!(vault.lock_current_file(), Err(Error::Other(message)) if message.contains("credential recovery"))
+        );
+        assert!(
+            matches!(vault.set("identity:b:password", "unsaved"), Err(Error::Other(message)) if message.contains("credential recovery"))
+        );
+        assert!(
+            matches!(Vault::with_pin_store(&vault.path, Box::new(pins)), Err(Error::Other(message)) if message.contains("credential recovery"))
+        );
+        assert!(!vault.has("identity:b:password"));
+        assert_eq!(fs::read(&vault.path).unwrap(), published);
+        assert_eq!(fs::read(&journal).unwrap(), pending);
+
+        fs::remove_file(journal).unwrap();
+        let _profile = vault.lock_current_file().unwrap();
+    }
+
+    // Run this test alone with --ignored --nocapture to measure warm-file latency.
+    #[test]
+    #[ignore = "reports timing for synthetic profiles; run explicitly"]
+    fn benchmark_ssh_vault_freshness() {
+        use std::hint::black_box;
+
+        let key_text = "synthetic key-sized payload\n".repeat(90);
+        let identity_id = |index| format!("00000000-0000-4000-8000-{index:012x}");
+        for identity_count in [10, 100, 1_000] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut vault = new_vault(&dir, MemPins::default());
+            vault.create("test master password").unwrap();
+            vault
+                .atomic(|vault| {
+                    for index in 0..identity_count {
+                        let id = identity_id(index);
+                        if index % 4 == 0 {
+                            vault.set(&format!("identity:{id}:key"), &key_text)?;
+                            vault.set(&format!("identity:{id}:passphrase"), "test passphrase")?;
+                        } else {
+                            vault.set(&format!("identity:{id}:password"), "test password")?;
+                        }
+                        if index % 3 == 0 {
+                            vault.set(&format!("identity:{id}:sudo"), "test sudo password")?;
+                        }
+                        if index % 5 == 0 {
+                            vault
+                                .set(&crate::model::db_secret_id(&id), "test database password")?;
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            println!(
+                "{identity_count} identities, {} secrets, {} bytes",
+                vault.file.as_ref().unwrap().secrets.len(),
+                fs::metadata(&vault.path).unwrap().len(),
+            );
+
+            let password_identity = identity_id(1);
+            let read_credentials = || {
+                for kind in ["password", "key", "passphrase"] {
+                    let id = format!("identity:{password_identity}:{kind}");
+                    black_box(vault.get(&id).unwrap());
+                }
+            };
+            report_latency("freshness guard", || {
+                drop(vault.lock_current_file().unwrap())
+            });
+            report_latency("password credential lookup baseline", read_credentials);
+            report_latency("guard and password credential lookup", || {
+                let _profile = vault.lock_current_file().unwrap();
+                read_credentials();
+            });
+        }
+    }
+
+    fn report_latency(label: &str, operation: impl Fn()) {
+        for _ in 0..10 {
+            operation();
+        }
+        let mut samples: Vec<_> = (0..100)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                operation();
+                start.elapsed()
+            })
+            .collect();
+        samples.sort_unstable();
+        let micros = |percentile: usize| samples[percentile - 1].as_secs_f64() * 1_000_000.0;
+        println!(
+            "  {label}: p50 {:.1} µs, p95 {:.1} µs",
+            micros(50),
+            micros(95)
+        );
+    }
+
+    #[test]
+    fn failed_set_keeps_existing_secrets() {
+        failed_secret_write(|vault| vault.set("identity:a:password", "replacement"));
+    }
+
+    #[test]
+    fn failed_delete_keeps_existing_secrets() {
+        failed_secret_write(|vault| vault.delete("identity:a:password"));
+    }
+
+    #[test]
+    fn failed_delete_prefix_keeps_existing_secrets() {
+        failed_secret_write(|vault| vault.delete_prefix("identity:a:"));
+    }
+
+    fn failed_secret_write(change: impl FnOnce(&mut Vault) -> Result<()>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = new_vault(&dir, MemPins::default());
+        vault.create("test master password").unwrap();
+        vault.set("identity:a:password", "test password").unwrap();
+        vault.set("identity:a:sudo", "test sudo").unwrap();
+        vault.set("identity:b:password", "other test password").unwrap();
+        let original = std::fs::read(&vault.path).unwrap();
+        let original_path = vault.path.clone();
+        vault.path = dir.path().join("missing").join("vault.bin");
+
+        assert!(change(&mut vault).is_err());
+        assert_eq!(vault.get("identity:a:password").unwrap().as_deref().map(String::as_str), Some("test password"));
+        assert_eq!(vault.get("identity:a:sudo").unwrap().as_deref().map(String::as_str), Some("test sudo"));
+        assert_eq!(vault.get("identity:b:password").unwrap().as_deref().map(String::as_str), Some("other test password"));
+        assert_eq!(std::fs::read(&original_path).unwrap(), original);
+    }
+
+    #[test]
     fn failed_batch_save_restores_in_memory_secrets() {
         let dir = tempfile::tempdir().unwrap();
         let mut vault = new_vault(&dir, MemPins::default());
@@ -563,6 +974,31 @@ mod tests {
         v.set("x", "PLAINTEXT-MARKER").unwrap();
         let raw = std::fs::read_to_string(dir.path().join("vault.bin")).unwrap();
         assert!(!raw.contains("PLAINTEXT-MARKER"));
+    }
+
+    #[test]
+    fn durable_writes_leave_foreign_temporary_files_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault.bin");
+        for path in [vault.clone(), journal_path(&vault)] {
+            let sentinel = dir.path().join(format!("{}.tmp", path.file_name().unwrap().to_string_lossy()));
+            fs::write(&sentinel, b"unrelated").unwrap();
+            write_durable(&path, b"first").unwrap();
+            write_durable(&path, b"second").unwrap();
+            assert_eq!(fs::read(&sentinel).unwrap(), b"unrelated");
+            assert_eq!(fs::read(&path).unwrap(), b"second");
+        }
+    }
+
+    #[test]
+    fn writer_unlocks_even_when_a_child_still_holds_a_duplicate_descriptor() {
+        let profile = tempfile::tempdir().unwrap();
+        let path = profile.path().join("vault.bin");
+        let writer = lock_writer(&path).unwrap();
+        let _inherited = writer.0.try_clone().unwrap();
+        assert!(lock_writer(&path).is_err());
+        drop(writer);
+        let _next = lock_writer(&path).unwrap();
     }
 
     #[test]
@@ -687,6 +1123,34 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a disposable native keychain"]
+    fn native_keychain_pin_survives_restart_and_clears_legacy_copy() {
+        assert_eq!(std::env::var("ROOKERY_TEST_NATIVE_KEYCHAIN").as_deref(), Ok("1"),
+            "run with the isolated native keychain fixture");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let mut v = Vault::load_or_new(&path).unwrap();
+        v.create("fixture master password").unwrap();
+        v.set("fixture", "saved").unwrap();
+        v.set_pin("1234").unwrap();
+        let id = v.vault_id().unwrap().to_owned();
+        let legacy = KeyringPinStore::entry_in(LEGACY_KEYCHAIN_SERVICE, &id).unwrap();
+        // Simulate a completed migration whose old keychain entry could not be deleted.
+        legacy.set_password(&KeyringPinStore.get(&id).unwrap().unwrap()).unwrap();
+        v.change_pin("5678", &PinCredential::Pin("1234".into())).unwrap();
+        drop(v);
+
+        let mut reopened = Vault::load_or_new(&path).unwrap();
+        assert!(matches!(reopened.unlock_pin("1234"), Err(Error::WrongPin { .. })));
+        reopened.unlock_pin("5678").unwrap();
+        assert_eq!(reopened.get("fixture").unwrap().unwrap().as_str(), "saved");
+        reopened.clear_pin().unwrap();
+        reopened.lock();
+        assert!(matches!(reopened.unlock_pin("1234"), Err(Error::PinNotSet)));
+        assert!(!reopened.is_unlocked());
+    }
+
+    #[test]
     fn pin_write_failure_keeps_existing_pin_and_lock_state() {
         struct FailingPins { pins: MemPins, fail: Arc<std::sync::atomic::AtomicBool> }
         impl PinStore for FailingPins {
@@ -703,9 +1167,13 @@ mod tests {
         v.create("correct horse battery").unwrap();
         v.set_pin("1234").unwrap();
         v.lock();
+        assert!(matches!(v.unlock_pin("9999"), Err(Error::WrongPin { .. })));
         fail.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(matches!(v.change_pin("4321", &PinCredential::Master("correct horse battery".into())), Err(Error::Keychain(_))));
         assert!(!v.is_unlocked());
+        assert!(matches!(v.unlock_pin("1234"), Err(Error::Keychain(_))));
+        assert!(!v.is_unlocked(), "failed keychain reset must leave the vault locked");
+        assert!(matches!(v.get("fixture"), Err(Error::VaultLocked)));
         fail.store(false, std::sync::atomic::Ordering::Relaxed);
         v.unlock_pin("1234").unwrap();
     }

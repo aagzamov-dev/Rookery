@@ -58,7 +58,7 @@ Migrations with `rusqlite_migration`; schema version stored in `settings`.
 - Settings → Security → Change PIN requires the current PIN or master password. Forgot PIN on the lock screen resets it with the master password in one verified operation. Existing PINs cannot be replaced through the first-run setup command. Failed verification or keychain writes preserve the previous lock state and PIN; current-PIN attempts use the same cooldown/disable policy as unlocking.
 - 4–6 digits (user choice). Auto-submit on last digit; no Enter; autofocus on show.
 - Attempts: 5 wrong → 30 s cooldown; 10 wrong → PIN entry disabled, master password required and PIN must be set again. Counter stored in keychain item metadata (not editable by deleting a file).
-- Auto-lock: idle (default 10 min), OS lock/sleep, app start. Optional "close SSH sessions on lock".
+- The idle timer defaults to 10 minutes. The workspace and its modal dialogs hide immediately when locking starts. The user can retry a failed lock while the workspace stays covered. Unlock becomes available after cleanup. When a suspended window resumes, focus, page visibility and input events check the idle deadline before accepting activity. The first input after expiry is blocked. A successful unlock starts a fresh interval. OS screen locking is separate from this timer.
 
 ### 2.4 Threat notes
 - Memory: secrets wrapped in `zeroize`/`secrecy` types; terminal buffers are not secret.
@@ -145,10 +145,10 @@ plaintext = { format:"rookery-data", version:1, groups, hosts, identities (+ the
 
 ### 5.3 Sync folder
 - The user picks a folder that Google Drive for desktop / OneDrive / Dropbox syncs: the same folder on each computer.
-- Each device writes **its own** file `rookery-<device-name>-<id8>.rookerybackup`, so two devices never write the same file and the cloud never makes "conflicted copies". Writes are atomic (temp file + rename).
-- **Sync** = read every other device's file whose (mtime, size) changed → merge → write our file if our data revision changed. Revision = a few MAX / COUNT queries.
-- **Auto sync:** on by default once a folder and password are set. Checks every 10 s; the checks are local file stats only. No network of its own: the cloud app moves the files.
-- The page lists the other devices in the folder with "wrote X ago" and any error. Renaming this device removes its old file.
+- Each device writes its own `rookery-<device-name>-<id8>.rookerybackup`. A new file is written to an exclusively created sibling and renamed after a successful write. Backup publication and reading share a 64 MiB limit.
+- Sync scans candidate files, checks their headers and merges changed peer backups. The device publishes when its revision changes or its own file is missing. Login and database connection edits advance the individual record version even if it came from a peer with a faster clock. The sync revision includes every credential record ID and version. A newer unrelated record cannot hide password changes.
+- **Auto sync** checks every 10 seconds when enabled and configured. It compares a digest of the peer file bytes it already reads. This detects a replacement even if its size and timestamp stay the same, at the cost of hashing each candidate. The cloud app handles network transport.
+- Renaming a device leaves its old file intact. Sync ignores other copies bearing its own device ID and preserves manual archives and cloud conflict copies.
 - After a merge the UI reloads hosts, snippets, shortcuts and dashboard settings. The title bar briefly shows "Synced · 3 added".
 
 ### 5.4 Backup file
@@ -169,6 +169,9 @@ plaintext = { format:"rookery-data", version:1, groups, hosts, identities (+ the
 ---
 
 ## 7. Importers (P1, v0.5)
+
+A username and key path may share a fresh login within one import. Imports never match existing credentials by username. Choose an existing login explicitly afterward. Entries without a username still respect configured group defaults.
+
 - `~/.ssh/config`: Host, HostName, User, Port, IdentityFile, ProxyJump → hosts + identities (key by path).
 - MobaXterm `.mxtsessions` (INI): sessions/folders → hosts/groups; passwords are not importable (MobaXterm encrypts them) → mark "needs password".
 - PuTTY: registry `HKCU\Software\SimonTatham\PuTTY\Sessions` → hosts.
@@ -184,3 +187,15 @@ This computer is not saved/synced as an SSH host. `ui.computer.enabled`, `ui.com
 
 ## 8. Privacy / telemetry
 - No telemetry. No network except SSH to the user's servers, Google Drive when the user clicks, and the updater check (opt-out).
+
+## Legacy database recovery
+
+Rookery copies a legacy `rook.db` through SQLite’s backup API so committed write-ahead log records are included. It publishes the staged database only if `rookery.db` is absent and retains the legacy files for recovery. After migration, `.rook.db-migrated` prevents an older copy from silently replacing a missing current database. If startup reports missing database files or orphan logs, keep the database and its matching logs together and restore a known current backup.
+
+## Credential recovery after interruption
+
+Credential changes that span SQLite and the encrypted vault take a per-profile write lock. Rookery saves the previous encrypted vault and a digest of the proposed vault in `vault.bin.credentials`, replaces the vault, then commits a matching identifier in SQLite. On restart, the identifier and vault contents determine whether to restore the previous file or retain the committed update.
+
+If recovery reports a mismatch, keep the database, its logs, the vault and the recovery file together. Reopen a stale instance before making another change. The lock file can remain after a successful exit. Its presence alone does not mean another instance is writing.
+
+Saved SSH, SQL and sudo credentials are checked against the current vault when resolving a login. A stale instance must reopen the profile. When testing an edited SQL endpoint, route, user or TLS configuration, supply the password again. The test connection does not automatically reuse a saved password for changed settings.

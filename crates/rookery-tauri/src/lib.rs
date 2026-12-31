@@ -20,6 +20,77 @@ pub struct AppState {
     pub attachments: Mutex<HashMap<String, Lease>>,
 }
 
+/// Check work directly after the webview stops admitting new commands, since its event state can lag.
+#[tauri::command]
+fn shutdown_has_work(s: tauri::State<'_, AppState>, update: bool) -> bool {
+    let core = &s.core;
+    !core.sql.active_queries().is_empty()
+        || core.sql.session_states().iter().any(|event| {
+            matches!(event, rookery_core::CoreEvent::SqlSession { tx_open: true, .. })
+        })
+        || core.database_files.status().iter().any(|job| job.state == "running")
+        || (update && (core.sftp.has_uploads() || core.image_imports.has_running()))
+}
+
+#[derive(Default)]
+struct NativeExit {
+    pending: Option<(i32, Arc<AtomicBool>)>,
+}
+
+enum ExitAction {
+    Allow,
+    Prevent,
+    Drain { code: i32, ready: Arc<AtomicBool> },
+}
+
+impl NativeExit {
+    fn request(&mut self, code: Option<i32>, stop_and_check_work: impl FnOnce() -> bool) -> ExitAction {
+        // Tauri cannot defer restart. The updater checks for active work before installing.
+        if code == Some(tauri::RESTART_EXIT_CODE) {
+            return ExitAction::Allow;
+        }
+        if let Some((pending, ready)) = &self.pending {
+            return if code == Some(*pending) && ready.load(Ordering::SeqCst) {
+                ExitAction::Allow
+            } else {
+                ExitAction::Prevent
+            };
+        }
+        if !stop_and_check_work() {
+            return ExitAction::Allow;
+        }
+        let code = code.unwrap_or(0);
+        let ready = Arc::new(AtomicBool::new(false));
+        self.pending = Some((code, ready.clone()));
+        ExitAction::Drain { code, ready }
+    }
+
+    fn handle(&mut self, app: &tauri::AppHandle, code: Option<i32>, api: tauri::ExitRequestApi) {
+        let state = app.state::<AppState>();
+        let core = &state.core;
+        match self.request(code, || {
+            core.image_imports.begin_exit();
+            core.sftp.begin_upload_exit();
+            core.image_imports.has_running() || core.sftp.has_uploads()
+        }) {
+            ExitAction::Allow => {}
+            ExitAction::Prevent => api.prevent_exit(),
+            ExitAction::Drain { code, ready } => {
+                api.prevent_exit();
+                let handle = app.clone();
+                let imports = core.image_imports.clone();
+                let sftp = core.sftp.clone();
+                tauri::async_runtime::spawn(async move {
+                    let deadline = std::time::Duration::from_secs(30);
+                    tokio::join!(imports.wait_idle(deadline), sftp.wait_uploads(deadline));
+                    ready.store(true, Ordering::SeqCst);
+                    handle.exit(code);
+                });
+            }
+        }
+    }
+}
+
 pub fn run() {
     let context = tauri::generate_context!();
     // GTK uses the program name as the Wayland app ID. Tauri names the Linux
@@ -27,7 +98,7 @@ pub fn run() {
     #[cfg(target_os = "linux")]
     glib::set_prgname(Some(context.package_info().name.as_str()));
 
-    let quitting = Arc::new(AtomicBool::new(false));
+    let mut native_exit = NativeExit::default();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,russh=warn".into()),
@@ -78,6 +149,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            shutdown_has_work,
             notifications::desktop_notification_permission,
             notifications::desktop_notification_request_permission,
             notifications::desktop_notification_send,
@@ -136,7 +208,10 @@ pub fn run() {
             commands::sessions_all,
             commands::session_network_restored,
             commands::host_trust_key,
+            commands::tmux_sessions,
             commands::term_open,
+            commands::term_status,
+            commands::term_ready,
             commands::term_write,
             commands::term_resize,
             commands::term_close,
@@ -244,26 +319,85 @@ pub fn run() {
         .build(context)
         .expect("error while building Rookery")
         .run(move |app, event| {
-            // Give active uploads a bounded opportunity to remove their staging files before exit.
+            // Keep sessions available for outstanding publication replies and import cleanup.
             if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
-                // Our own `exit(0)` below carries a code; once waiting has begun it is never repeated.
-                if code.is_some() || quitting.load(Ordering::SeqCst) {
-                    return;
-                }
-                let imports = app.state::<AppState>().core.image_imports.clone();
-                let sftp = app.state::<AppState>().core.sftp.clone();
-                if imports.has_running() || sftp.has_uploads() {
-                    quitting.store(true, Ordering::SeqCst);
-                    api.prevent_exit();
-                    imports.begin_shutdown();
-                    sftp.stop_uploads();
-                    let handle = app.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let deadline = std::time::Duration::from_secs(30);
-                        tokio::join!(imports.wait_idle(deadline), sftp.wait_uploads(deadline));
-                        handle.exit(0);
-                    });
-                }
+                native_exit.handle(app, code, api);
             }
         });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires the isolated Linux desktop fixture"]
+    fn last_window_close_drains_a_pending_folder_upload() {
+        use rookery_core::model::TransferState;
+        use tauri::RunEvent;
+
+        let root = std::path::PathBuf::from(std::env::var_os("ROOKERY_NATIVE_TEST_DIR").unwrap());
+        let core = Core::init(root.join("profile")).unwrap();
+        core.vault.lock().create("test password").unwrap();
+        let folder = root.join("upload");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("data"), b"fixture").unwrap();
+        // Hold the upload at admission until the real last-window event cancels it.
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let sftp = core.sftp.clone();
+        let id = runtime.block_on(sftp.upload_dir("fixture", folder, "/remote")).unwrap();
+        let mut context = tauri::generate_context!();
+        let window = &mut context.config_mut().app.windows[0];
+        window.visible = false;
+        window.url = tauri::WebviewUrl::External("about:blank".parse().unwrap());
+        let app = tauri::Builder::default().any_thread()
+            .manage(AppState { core, attachments: Mutex::default() })
+            .build(context).unwrap();
+        let mut exit = NativeExit::default();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let observed = requests.clone();
+        let upload = sftp.clone();
+        let code = app.run_return(move |handle, event| match event {
+            RunEvent::Ready => handle.get_webview_window("main").unwrap().close().unwrap(),
+            RunEvent::ExitRequested { api, code, .. } => {
+                observed.lock().push(code);
+                exit.handle(handle, code, api);
+                if code.is_none() {
+                    runtime.block_on(upload.wait_uploads(std::time::Duration::from_secs(5)));
+                }
+            }
+            _ => {}
+        });
+        assert_eq!(code, 0);
+        assert_eq!(*requests.lock(), [None, Some(0)]);
+        assert!(!sftp.has_uploads());
+        let transfer = sftp.transfer_status().into_iter().find(|item| item.id == id).unwrap();
+        assert_eq!(transfer.state, TransferState::Cancelled);
+    }
+
+    #[test]
+    fn native_exit_waits_for_drain_and_preserves_the_requested_code() {
+        for (initial, expected) in [(None, 0), (Some(42), 42)] {
+            let mut exit = NativeExit::default();
+            let ExitAction::Drain { code, ready } = exit.request(initial, || true) else {
+                panic!("an initial exit must wait for active work");
+            };
+            assert_eq!(code, expected);
+            assert!(matches!(exit.request(initial, || panic!("already draining")), ExitAction::Prevent));
+            assert!(matches!(exit.request(Some(expected), || panic!("already draining")), ExitAction::Prevent));
+            ready.store(true, Ordering::SeqCst);
+            assert!(matches!(exit.request(Some(expected), || panic!("already drained")), ExitAction::Allow));
+        }
+    }
+
+    #[test]
+    fn native_exit_allows_idle_close_and_updater_restart() {
+        let mut exit = NativeExit::default();
+        assert!(matches!(exit.request(None, || false), ExitAction::Allow));
+        assert!(matches!(exit.request(Some(tauri::RESTART_EXIT_CODE), || panic!("restart cannot wait")), ExitAction::Allow));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod desktop_checks;

@@ -2,7 +2,8 @@
 // Tauri converts snake_case Rust argument names to camelCase on the JS side.
 import { askConfirm } from "../stores/dialogs";
 import { COMPUTER_ID } from "../features/local/target";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { useFinalShutdown } from "../app/finalShutdown";
 import { fileRecovery, imageRecovery } from "./uploadRecovery";
 import type { CoreEvent } from "./bindings/CoreEvent";
 import type { Transfer } from "./bindings/Transfer";
@@ -41,6 +42,7 @@ import type { Service } from "./bindings/Service";
 import type { SessionInfo } from "./bindings/SessionInfo";
 import type { SubParams } from "./bindings/SubParams";
 import type { Snippet } from "./bindings/Snippet";
+import type { TmuxSession } from "./bindings/TmuxSession";
 import type { TermOpen } from "./bindings/TermOpen";
 import type { VaultStatus } from "./bindings/VaultStatus";
 import type { DbConnection } from "./bindings/DbConnection";
@@ -108,17 +110,52 @@ export interface IdentitySecrets {
 
 export type ArchiveMode = "zip" | "unzip" | "targz" | "untargz";
 
+// Commands that can create work or change the state reviewed for shutdown.
+const workCommands = new Set([
+  "vault_create", "vault_set_pin", "vault_change_pin", "setup_passwordless", "sudo_set",
+  "group_save", "group_delete", "host_save", "host_delete", "host_trust_key", "known_host_forget",
+  "identity_save", "identity_delete", "sql_conn_save", "sql_conn_delete", "import_apply",
+  "backup_set_config", "backup_set_password", "file_write_text", "snippet_save", "snippet_delete",
+  "database_file_start", "sql_run", "sql_table_rows", "sql_table_update_cell", "sql_tx", "sql_use",
+  "sql_open", "sql_reconnect", "editor_open", "editor_open_sudo", "editor_save",
+  "sftp_download", "edit_open", "docker_images_import", "docker_images_export", "docker_logs_export",
+  "session_attach", "local_term_open", "local_term_write", "term_open", "term_write", "tmux_sessions",
+  "git_action", "term_sudo_fill", "term_sudo_auto", "docker_images_remove", "docker_images_prune",
+  "backup_export", "backup_import", "backup_sync_now", "sync_run", "search_run",
+]);
+
+let nativeWorkPending = 0;
+
+export const hasPendingNativeWork = () => nativeWorkPending > 0;
+
+async function invokeWork<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  if (useFinalShutdown.getState().active) throw new Error("Rookery is shutting down.");
+  nativeWorkPending += 1;
+  try {
+    return await tauriInvoke<T>(command, args);
+  } finally {
+    nativeWorkPending -= 1;
+  }
+}
+
+function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  if (workCommands.has(command)) return invokeWork<T>(command, args);
+  return args ? tauriInvoke<T>(command, args) : tauriInvoke<T>(command);
+}
+
 async function remoteChange<T>(command: string, args: Record<string, unknown>, preview: string, confirmed = false, alwaysConfirm = false): Promise<T> {
+  if (useFinalShutdown.getState().active) throw new Error("Rookery is shutting down.");
   const hosts = args.hostId === COMPUTER_ID ? [] : await invoke<Host[]>("hosts_list");
   const host = hosts.find((h) => h.id === args.hostId);
   if ((host?.env_label === "prod" || alwaysConfirm) && !confirmed) {
     confirmed = await askConfirm({ title: host?.env_label === "prod" ? `Change PRODUCTION server ${host.name}?` : "Overwrite server copy?", body: "Review this change before applying it to the server.", preview, confirmLabel: "Apply change", danger: true });
     if (!confirmed) throw new Error("Change cancelled.");
   }
-  return invoke<T>(command, { ...args, confirmed });
+  return invokeWork<T>(command, { ...args, confirmed });
 }
 
 export const api = {
+  shutdownHasWork: (update: boolean) => invoke<boolean>("shutdown_has_work", { update }),
   gitStatus: (hostId: string, folder: string) => invoke<GitStatus>("git_status", { hostId, folder }),
   gitDiscover: (hostId: string, folder: string) => invoke<string[]>("git_discover", { hostId, folder }),
   gitDiff: (hostId: string, folder: string, file: GitFile, staged: boolean) => invoke<GitDiff>("git_diff", { hostId, folder, file, staged }),
@@ -231,7 +268,15 @@ export const api = {
   sessionNetworkRestored: (hostIds: string[]) => invoke<void>("session_network_restored", { hostIds }),
 
   // terminals
+  tmuxSessions: (hostId: string, req:
+    | { action: "list" }
+    | { action: "create"; cwd: string | null; cols: number; rows: number }
+    | { action: "rename"; id: string; name: string }
+    | { action: "terminate"; id: string; confirmed: true }
+  ) => invoke<TmuxSession[] | null>("tmux_sessions", { hostId, req }),
   termOpen: (req: TermOpen) => invoke<string>("term_open", { req }),
+  termStatus: () => invoke<{ active: string[]; retryable: string[] }>("term_status"),
+  termReady: (termId: string) => invoke<void>("term_ready", { termId }),
   termWrite: (termId: string, data: string) => invoke<void>("term_write", { termId, data }),
   termResize: (termId: string, cols: number, rows: number) => invoke<void>("term_resize", { termId, cols, rows }),
   termClose: (termId: string) => invoke<void>("term_close", { termId }),

@@ -5,14 +5,34 @@ export function isPartialUploadError(error: unknown): error is { started_ids: st
     && error.started_ids.every((id: unknown) => typeof id === "string");
 }
 
+// Each service runs one status read at a time. Gaps during that read queue one follow-up.
+export function coalesceStatusReads() {
+  let reading = false;
+  let next: (() => Promise<void>) | undefined;
+  return async (read: () => Promise<void>) => {
+    next = read;
+    if (reading) return;
+    reading = true;
+    while (next) {
+      const refresh = next;
+      next = undefined;
+      try {
+        await refresh();
+      } catch {
+        // Preserve known state when the service cannot provide a fresh snapshot.
+      }
+    }
+    reading = false;
+  };
+}
+
 // A start reply can arrive before or after the first progress event. Remember
 // only IDs for which this page has not received any event yet.
 function uploadRecovery() {
   const unseen = new Set<string>();
   type Start = { seen: Set<string>; missed?: () => Promise<void> };
   const starting = new Set<Start>();
-  let refreshing = false;
-  let queued = false;
+  const readStatus = coalesceStatusReads();
 
   async function track<T extends string | string[]>(reply: Promise<T>, batchSize?: number): Promise<T> {
     const start: Start = { seen: new Set() };
@@ -42,22 +62,9 @@ function uploadRecovery() {
     for (const start of starting) start.seen.add(id);
   }
 
-  async function refresh(read: () => Promise<void>) {
+  function refresh(read: () => Promise<void>) {
     for (const start of starting) start.missed = read;
-    if (refreshing) {
-      queued = true;
-      return;
-    }
-    refreshing = true;
-    do {
-      queued = false;
-      try {
-        await read();
-      } catch {
-        // A locked vault or unavailable service can recover on the next refresh.
-      }
-    } while (queued);
-    refreshing = false;
+    return readStatus(read);
   }
 
   return { track, received, unseen, refresh };

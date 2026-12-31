@@ -6,13 +6,13 @@
 //! - While leased, a watcher reconnects with exponential backoff if the link drops.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use russh::client::{self, Handle};
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{kex, mac, ChannelMsg, Disconnect};
 use tokio::sync::{broadcast, Notify};
 use tokio::task::JoinHandle;
@@ -25,6 +25,20 @@ use crate::vault::Vault;
 use crate::{CoreEvent, Error, Result, SESSION_GRACE};
 
 pub type SshHandle = Handle<ClientHandler>;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SshTarget {
+    pub(crate) address: String,
+    pub(crate) port: u16,
+    pub(crate) username: String,
+    pub(crate) fingerprint: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct ConnectedSsh {
+    pub(crate) handle: Arc<SshHandle>,
+    pub(crate) target: SshTarget,
+}
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const WATCH_EVERY: Duration = Duration::from_secs(2);
@@ -43,6 +57,7 @@ impl client::Handler for ClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> std::result::Result<bool, Self::Error> {
+        // This store pins plain host keys. It has no certificate authority policy.
         let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
             return Ok(false);
         };
@@ -108,8 +123,9 @@ struct Connector {
 }
 
 impl Connector {
-    async fn connect(&self, host_id: &str) -> Result<(Arc<SshHandle>, u32)> {
-        tokio::time::timeout(Duration::from_secs(25), self.connect_inner(host_id)).await
+    async fn connect(&self, host_id: &str) -> Result<(ConnectedSsh, u32)> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        tokio::time::timeout_at(deadline, self.connect_inner(host_id, deadline)).await
             .map_err(|_| Error::Ssh("Connection or authentication timed out; check the network and retry".into()))?
     }
 
@@ -181,30 +197,30 @@ impl Connector {
         Ok((handle, latency))
     }
 
-    async fn connect_inner(&self, host_id: &str) -> Result<(Arc<SshHandle>, u32)> {
-        let host = self.db.get_host(host_id)?;
-        self.check_route(&host)?;
-        let identity_id = self
-            .db
-            .resolve_identity_id(&host)?
-            .ok_or_else(|| Error::SecretRequired("no login identity set for this host or its group".into()))?;
-        let ident = self.db.get_identity(&identity_id)?;
-        if ident.auth == AuthKind::Agent { return Err(Error::Other("SSH-agent authentication is not supported yet; choose a password or private key".into())); }
-
-        // Copy secrets out of the vault before any `.await` (never hold the lock across awaits).
-        let (password, key_text, passphrase) = {
+    async fn connect_inner(&self, host_id: &str, deadline: tokio::time::Instant) -> Result<(ConnectedSsh, u32)> {
+        // Resolve one coherent profile snapshot and release both locks before network I/O.
+        let (host, ident, known, password, key_text, passphrase) = {
             let v = self.vault.lock();
-            if !v.is_unlocked() {
-                return Err(Error::VaultLocked);
-            }
-            (
-                v.get(&ident.secret_id("password"))?,
-                v.get(&ident.secret_id("key"))?,
-                v.get(&ident.secret_id("passphrase"))?,
-            )
-        };
+            if !v.is_unlocked() { return Err(Error::VaultLocked); }
+            let _profile = v.lock_current_file()?;
+            let host = self.db.get_host(host_id)?;
+            self.check_route(&host)?;
+            let identity_id = self
+                .db
+                .resolve_identity_id(&host)?
+                .ok_or_else(|| Error::SecretRequired("no login identity set for this host or its group".into()))?;
+            let ident = self.db.get_identity(&identity_id)?;
+            if ident.auth == AuthKind::Agent { return Err(Error::Other("SSH-agent authentication is not supported yet; choose a password or private key".into())); }
 
-        let (mut handle, latency) = self.open(&host, self.db.get_known_host(&host.id)?).await?;
+            let known = self.db.get_known_host(&host.id)?;
+            let password = v.get(&ident.secret_id("password"))?;
+            let key = v.get(&ident.secret_id("key"))?;
+            let passphrase = v.get(&ident.secret_id("passphrase"))?;
+            (host, ident, known, password, key, passphrase)
+        };
+        let fingerprint = known.as_ref().map(|key| key.fingerprint.clone());
+        let (mut handle, latency) = self.open(&host, known).await?;
+        let fingerprint = fingerprint.ok_or_else(|| Error::Ssh("The connected host key was not verified".into()))?;
         let user = ident.username.as_str();
         let ok = match ident.auth {
             AuthKind::Password => {
@@ -220,7 +236,7 @@ impl Connector {
                         Error::Ssh(reason) => Error::SecretRequired(format!("Could not load the private key. Check the key file and passphrase ({reason})")),
                         other => other,
                     })?;
-                key.authenticate(&mut handle, user).await?
+                key.authenticate(&mut handle, user, deadline).await?
             }
             AuthKind::KeyInVault => {
                 let text = key_text.ok_or_else(|| Error::SecretRequired(format!("private key for {}", ident.name)))?;
@@ -229,7 +245,7 @@ impl Connector {
                         russh::keys::Error::KeyIsEncrypted => Error::SecretRequired(format!("key passphrase for {}", ident.name)),
                         other => Error::SecretRequired(format!("Could not decode the saved private key ({other})")),
                     })?;
-                passwordless::FileKey::Local(Arc::new(key)).authenticate(&mut handle, user).await?
+                passwordless::FileKey::Local(Arc::new(key)).authenticate(&mut handle, user, deadline).await?
             }
             AuthKind::Agent => {
                 return Err(Error::Other("SSH agent login arrives in a later version; use a key file or password".into()))
@@ -241,7 +257,8 @@ impl Connector {
         }
         let _ = self.db.touch_known_host(&host.id);
         // `handle` is only borrowed mutably during auth; from here on it is shared.
-        Ok((Arc::new(handle), latency))
+        let target = SshTarget { address: host.address, port: host.port, username: ident.username, fingerprint };
+        Ok((ConnectedSsh { handle: Arc::new(handle), target }, latency))
     }
 }
 
@@ -262,9 +279,10 @@ struct Entry {
     host_id: String,
     connector: Connector,
     events: broadcast::Sender<CoreEvent>,
-    handle: tokio::sync::Mutex<Option<Arc<SshHandle>>>,
+    handle: tokio::sync::Mutex<Option<ConnectedSsh>>,
     leases: AtomicU32,
-    generation: AtomicU64,
+    search_open: Arc<tokio::sync::Mutex<()>>,
+    grace: Mutex<Option<GraceTimer>>,
     info: Mutex<SessionInfo>,
     watcher: Mutex<Option<JoinHandle<()>>>,
     network_restored: Notify,
@@ -291,21 +309,19 @@ impl Entry {
         let _ = self.events.send(CoreEvent::Session { info });
     }
 
-    async fn ensure_connected(self: &Arc<Self>) -> Result<Arc<SshHandle>> {
+    async fn ensure_connected(self: &Arc<Self>) -> Result<()> {
         let mut guard = self.handle.lock().await;
-        if let Some(h) = guard.as_ref() {
-            if !h.is_closed() {
-                return Ok(h.clone());
-            }
+        if guard.as_ref().is_some_and(|connection| !connection.handle.is_closed()) {
+            return Ok(());
         }
         self.set_state(SessionState::Connecting, None, None);
         match self.connector.connect(&self.host_id).await {
             Ok((h, latency)) => {
-                *guard = Some(h.clone());
+                *guard = Some(h);
                 drop(guard);
                 self.set_state(SessionState::Connected, Some(latency), None);
                 self.start_watcher();
-                Ok(h)
+                Ok(())
             }
             Err(e) => {
                 drop(guard);
@@ -327,39 +343,46 @@ impl Entry {
             let mut backoff = Duration::from_secs(1);
             let mut attempt = 0u32;
             loop {
-                tokio::select! {
-                    _ = tokio::time::sleep(WATCH_EVERY) => {}
-                    _ = entry.network_restored.notified() => {}
-                }
+                let woke = tokio::select! {
+                    _ = tokio::time::sleep(WATCH_EVERY) => false,
+                    _ = entry.network_restored.notified() => true,
+                };
                 if entry.leases.load(Ordering::SeqCst) == 0 {
                     // A new lease can reuse this transport until the grace period closes it.
                     backoff = Duration::from_secs(1);
                     attempt = 0;
                     continue;
                 }
-                let closed = entry.handle.lock().await.as_ref().map(|h| h.is_closed()).unwrap_or(true);
-                if !closed {
+                let mut guard = entry.handle.lock().await;
+                if let Some(handle) = guard.as_ref().map(|c| &c.handle).filter(|h| !h.is_closed()).cloned() {
+                    drop(guard);
+                    if woke {
+                        let _ = tokio::time::timeout(WATCH_EVERY, handle.send_keepalive(true)).await;
+                    }
                     backoff = Duration::from_secs(1);
                     attempt = 0;
                     continue;
                 }
                 let auto = entry.connector.db.get_host(&entry.host_id).map(|h| h.auto_reconnect).unwrap_or(false);
                 if !auto {
-                    *entry.handle.lock().await = None;
+                    *guard = None;
                     entry.reconnect_requires_action.store(false, Ordering::SeqCst);
                     entry.set_state(SessionState::Error, None, Some("connection lost".into()));
                     return;
                 }
                 attempt = attempt.saturating_add(1);
                 entry.report_state(SessionState::Reconnecting, None, Some("connection lost".into()), Some(attempt));
-                tokio::select! {
-                    _ = tokio::time::sleep(backoff) => {}
-                    _ = entry.network_restored.notified() => {}
+                drop(guard);
+                if !woke {
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => {}
+                        _ = entry.network_restored.notified() => {}
+                    }
                 }
                 backoff = (backoff * 2).min(BACKOFF_MAX);
                 let mut guard = entry.handle.lock().await;
                 if entry.leases.load(Ordering::SeqCst) == 0
-                    || guard.as_ref().is_some_and(|handle| !handle.is_closed())
+                    || guard.as_ref().is_some_and(|connection| !connection.handle.is_closed())
                 {
                     attempt = 0;
                     backoff = Duration::from_secs(1);
@@ -389,15 +412,80 @@ impl Entry {
         }));
     }
 
-    async fn close(&self) {
+    fn schedule_close(self: &Arc<Self>, rt: &tokio::runtime::Handle) {
+        let deadline = tokio::time::Instant::now() + SESSION_GRACE;
+        let mut slot = self.grace.lock();
+        if let Some(timer) = slot.as_mut().filter(|t| !t.task.is_finished()) {
+            timer.deadline = deadline;
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let task = rt.spawn(async move {
+            let mut next = deadline;
+            loop {
+                tokio::time::sleep_until(next).await;
+                let Some(entry) = weak.upgrade() else { return };
+                if let Some(extended) = entry.close_if_idle(Some(tokio::task::id())).await {
+                    next = extended;
+                } else {
+                    return;
+                }
+            }
+        });
+        *slot = Some(GraceTimer { deadline, task });
+    }
+
+    // Serialize the last idle check with ensure_connected so a reopened tab
+    // can never receive a transport that an old timer is about to close.
+    async fn close_if_idle(&self, timer_id: Option<tokio::task::Id>) -> Option<tokio::time::Instant> {
+        let mut handle = self.handle.lock().await;
+        {
+            let mut slot = self.grace.lock();
+            if let Some(id) = timer_id {
+                let timer = slot.as_ref().filter(|timer| timer.task.id() == id)?;
+                if timer.deadline > tokio::time::Instant::now() {
+                    return Some(timer.deadline);
+                }
+                slot.take();
+            }
+            if self.leases.load(Ordering::SeqCst) != 0 {
+                return None;
+            }
+            if let Some(timer) = slot.take() {
+                timer.task.abort();
+            }
+        }
+        self.stop_watcher();
+        self.disconnect(handle.take()).await;
+        None
+    }
+
+    fn stop_watcher(&self) {
         if let Some(w) = self.watcher.lock().take() {
             w.abort();
         }
-        if let Some(h) = self.handle.lock().await.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), h.disconnect(Disconnect::ByApplication, "", "en")).await;
+    }
+
+    async fn close(&self) {
+        self.stop_watcher();
+        let mut handle = self.handle.lock().await;
+        if let Some(timer) = self.grace.lock().take() {
+            timer.task.abort();
+        }
+        self.disconnect(handle.take()).await;
+    }
+
+    async fn disconnect(&self, connection: Option<ConnectedSsh>) {
+        if let Some(connection) = connection {
+            let _ = tokio::time::timeout(Duration::from_secs(2), connection.handle.disconnect(Disconnect::ByApplication, "", "en")).await;
         }
         self.set_state(SessionState::Idle, None, None);
     }
+}
+
+struct GraceTimer {
+    deadline: tokio::time::Instant,
+    task: JoinHandle<()>,
 }
 
 // ---------------------------------------------------------------------------
@@ -407,6 +495,8 @@ impl Entry {
 /// Keeps a host's session alive. Dropping the last lease starts the grace timer.
 pub struct Lease {
     entry: Arc<Entry>,
+    // Tab detachment can drop a lease on the synchronous desktop thread.
+    runtime: tokio::runtime::Handle,
 }
 
 impl Lease {
@@ -420,8 +510,51 @@ impl Lease {
             .handle
             .lock()
             .await
+            .as_ref()
+            .map(|connection| &connection.handle)
+            .filter(|handle| !handle.is_closed())
+            .cloned()
+            .ok_or_else(|| Error::Ssh("not connected".into()))
+    }
+
+    /// russh queues a channel open before awaiting its confirmation. Keep an
+    /// owner until the server replies, even if the caller cancels in the meantime.
+    pub(crate) async fn search_stream(&self, cmd: String) -> Result<StreamReceiver> {
+        // Bound abandoned opening requests to one per host. Running searches
+        // release the permit immediately after setup and can stream concurrently.
+        let opening = self.entry.search_open.clone().lock_owned().await;
+        let handle = self.handle().await?;
+        let (mut reply, result) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _opening = opening;
+            if reply.is_closed() {
+                return;
+            }
+            let ch = match handle.channel_open_session().await {
+                Ok(ch) => ch,
+                Err(e) => {
+                    let _ = reply.send(Err(Error::from(e)));
+                    return;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = reply.closed() => { let _ = ch.close().await; }
+                started = request_command(&ch, &cmd, true) => {
+                    let _ = reply.send(started.map(|()| stream_output(ch, None)));
+                }
+            }
+        });
+        result.await.map_err(|_| Error::Ssh("Search setup stopped.".into()))?
+    }
+
+    pub(crate) async fn connected(&self) -> Result<ConnectedSsh> {
+        self.entry
+            .handle
+            .lock()
+            .await
             .clone()
-            .filter(|h| !h.is_closed())
+            .filter(|connection| !connection.handle.is_closed())
             .ok_or_else(|| Error::Ssh("not connected".into()))
     }
 }
@@ -432,16 +565,17 @@ impl Drop for Lease {
         if prev != 1 {
             return;
         }
-        let gen = self.entry.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let entry = self.entry.clone();
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                tokio::time::sleep(SESSION_GRACE).await;
-                if entry.leases.load(Ordering::SeqCst) == 0 && entry.generation.load(Ordering::SeqCst) == gen {
-                    entry.close().await;
-                }
-            });
+        // Cancelling acquire() drops its lease without a connection result.
+        // Keep Connecting if a different caller is still waiting for this host.
+        {
+            let mut info = self.entry.info.lock();
+            if info.state == SessionState::Connecting && self.entry.leases.load(Ordering::SeqCst) == 0 {
+                info.state = SessionState::Idle;
+                info.leases = 0;
+                let _ = self.entry.events.send(CoreEvent::Session { info: info.clone() });
+            }
         }
+        self.entry.schedule_close(&self.runtime);
     }
 }
 
@@ -475,7 +609,8 @@ impl ConnectionManager {
                     events: self.events.clone(),
                     handle: tokio::sync::Mutex::new(None),
                     leases: AtomicU32::new(0),
-                    generation: AtomicU64::new(0),
+                    search_open: Default::default(),
+                    grace: Mutex::new(None),
                     info: Mutex::new(SessionInfo {
                         host_id: host_id.to_string(),
                         state: SessionState::Idle,
@@ -497,8 +632,7 @@ impl ConnectionManager {
         if host_id == crate::computer::ID { return Err(Error::Other("This computer uses native tools, without SSH.".into())); }
         let entry = self.entry(host_id);
         entry.leases.fetch_add(1, Ordering::SeqCst);
-        entry.generation.fetch_add(1, Ordering::SeqCst); // cancels a pending grace close
-        let lease = Lease { entry: entry.clone() };
+        let lease = Lease { entry: entry.clone(), runtime: tokio::runtime::Handle::current() };
         entry.ensure_connected().await?; // on error `lease` drops and the count is restored
         // Always report the state: reusing an already-open session emits no transition,
         // and a UI that (re)loaded meanwhile would otherwise never learn it is connected.
@@ -524,7 +658,7 @@ impl ConnectionManager {
 
     /// Read the current transport without opening a new connection.
     pub(crate) fn has_live_transport(&self, host_id: &str) -> bool {
-        self.entry(host_id).handle.try_lock().is_ok_and(|handle| handle.as_ref().is_some_and(|handle| !handle.is_closed()))
+        self.entry(host_id).handle.try_lock().is_ok_and(|handle| handle.as_ref().is_some_and(|c| !c.handle.is_closed()))
     }
 
     pub fn info(&self, host_id: &str) -> SessionInfo {
@@ -563,7 +697,7 @@ impl ConnectionManager {
         let e = self.entries.lock().get(host_id).cloned();
         if let Some(e) = e {
             if e.leases.load(Ordering::SeqCst) == 0 {
-                e.close().await;
+                e.close_if_idle(None).await;
             }
         }
     }
@@ -615,13 +749,9 @@ pub async fn exec_stream(handle: &SshHandle, cmd: &str, pty: bool) -> Result<tok
 
 /// [`exec_stream`] with input: a password on stdin, or the reply to one prompt.
 pub async fn exec_stream_with(handle: &SshHandle, cmd: &str, pty: bool, input: Option<StreamInput>) -> Result<tokio::sync::mpsc::Receiver<StreamChunk>> {
-    let mut ch = handle.channel_open_session().await?;
-    if pty {
-        // Wide, colourless terminal so lines don't wrap and tools don't add colours.
-        ch.request_pty(false, "dumb", 1000, 50, 0, 0, &[]).await?;
-    }
-    ch.exec(true, cmd).await?;
-    let mut answer = match input {
+    let ch = handle.channel_open_session().await?;
+    request_command(&ch, cmd, pty).await?;
+    let answer = match input {
         Some(StreamInput::Stdin(bytes)) => {
             ch.data(&bytes[..]).await?;
             ch.eof().await?;
@@ -630,6 +760,21 @@ pub async fn exec_stream_with(handle: &SshHandle, cmd: &str, pty: bool, input: O
         Some(StreamInput::Prompt { prompt, reply }) => Some(PromptAnswer::new(prompt, reply)),
         None => None,
     };
+    Ok(stream_output(ch, answer))
+}
+
+type StreamReceiver = tokio::sync::mpsc::Receiver<StreamChunk>;
+
+async fn request_command(ch: &russh::Channel<client::Msg>, cmd: &str, pty: bool) -> Result<()> {
+    if pty {
+        // Wide, colourless terminal so lines don't wrap and tools don't add colours.
+        ch.request_pty(false, "dumb", 1000, 50, 0, 0, &[]).await?;
+    }
+    ch.exec(true, cmd).await?;
+    Ok(())
+}
+
+fn stream_output(mut ch: russh::Channel<client::Msg>, mut answer: Option<PromptAnswer>) -> StreamReceiver {
     let (tx, rx) = tokio::sync::mpsc::channel(256);
     tokio::spawn(async move {
         loop {
@@ -674,7 +819,7 @@ pub async fn exec_stream_with(handle: &SshHandle, cmd: &str, pty: bool, input: O
             }
         }
     });
-    Ok(rx)
+    rx
 }
 
 /// Output of [`exec_stream_binary`]: stdout and stderr kept apart.
@@ -818,11 +963,19 @@ impl LineSplitter {
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
-        self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.buf.drain(..=pos).collect();
-            out.push(clean_line(&line[..line.len() - 1]));
+        for part in bytes.split_inclusive(|&byte| byte == b'\n') {
+            if let Some(line) = part.strip_suffix(b"\n") {
+                if self.buf.is_empty() {
+                    out.push(clean_line(line));
+                } else {
+                    self.buf.extend_from_slice(line);
+                    out.push(clean_line(&self.buf));
+                    self.buf.clear();
+                }
+            } else {
+                self.buf.extend_from_slice(part);
+            }
         }
         // Guard against a producer that never sends a newline.
         if self.buf.len() > 256 * 1024 {
@@ -884,6 +1037,19 @@ pub struct ExecOutput {
     pub exit: Option<u32>,
 }
 
+pub(crate) const UNKNOWN_OUTCOME: &str =
+    "Remote outcome is unknown. Check the server before retrying.";
+
+/// For commands that change server state, partial stdout is never proof of success.
+/// Keep explicit failures (including sudo refusals) distinct from a missing reply.
+pub(crate) fn action_reply(result: Result<ExecOutput>) -> Result<ExecOutput> {
+    match result {
+        Ok(out) if out.exit.is_none() => Err(Error::Ssh(UNKNOWN_OUTCOME.into())),
+        Err(e) if e.is_ssh() => Err(Error::Ssh(format!("{UNKNOWN_OUTCOME} {e}"))),
+        other => other,
+    }
+}
+
 pub const EXEC_OUTPUT_MAX: usize = 8 * 1024 * 1024;
 
 fn append_output(target: &mut Vec<u8>, data: &[u8], other_len: usize) -> Result<()> {
@@ -931,6 +1097,7 @@ async fn exec_bounded(handle: &SshHandle, cmd: &str, input: Option<Vec<u8>>, tim
                             append_output(&mut err, data, out.len())?;
                             if let Some(sender) = &stderr { let _ = sender.send(data.to_vec()).await; }
                         },
+                        ChannelMsg::Failure => return Err(Error::Other("The SSH server refused the command.".into())),
                         ChannelMsg::ExitStatus { exit_status } => exit = Some(exit_status),
                         ChannelMsg::Close => break,
                         _ => {}
@@ -1001,6 +1168,56 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn rapid_reacquisition_keeps_only_one_grace_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let before = metrics.num_alive_tasks();
+        // The missing profile exercises release after a failed acquisition without network access.
+        for _ in 0..1000 {
+            assert!(core.connections.acquire("unconfigured").await.is_err());
+        }
+        tokio::task::yield_now().await;
+        let pending = metrics.num_alive_tasks().saturating_sub(before);
+        println!("tasks retained after 1000 lease releases: {pending}");
+        assert!(pending <= 1, "{pending} pending tasks");
+        core.connections.close("unconfigured").await;
+        tokio::task::yield_now().await;
+        assert!(metrics.num_alive_tasks() <= before);
+    }
+
+    #[tokio::test]
+    async fn synchronous_tab_detach_still_schedules_idle_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        let entry = core.connections.entry("tab");
+        entry.leases.store(1, Ordering::SeqCst);
+        let lease = Lease { entry: entry.clone(), runtime: tokio::runtime::Handle::current() };
+        std::thread::spawn(move || drop(lease)).join().unwrap();
+        assert!(entry.grace.lock().is_some());
+        entry.close().await;
+    }
+
+    #[tokio::test]
+    async fn idle_cleanup_rechecks_ownership_after_waiting_for_the_transport() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        let entry = core.connections.entry("tab");
+        entry.set_state(SessionState::Connected, None, None);
+        let transport = entry.handle.lock().await;
+        let connections = core.connections.clone();
+        let closing = tokio::spawn(async move { connections.close_if_unused("tab").await });
+        tokio::task::yield_now().await;
+        entry.leases.fetch_add(1, Ordering::SeqCst);
+        drop(transport);
+        closing.await.unwrap();
+        assert_eq!(entry.info.lock().state, SessionState::Connected);
+        entry.leases.fetch_sub(1, Ordering::SeqCst);
+        core.connections.close_if_unused("tab").await;
+        assert_eq!(entry.info.lock().state, SessionState::Idle);
+    }
+
     #[test]
     fn output_cap_counts_stdout_and_stderr_before_allocation() {
         let mut out = vec![0; EXEC_OUTPUT_MAX - 2];
@@ -1018,6 +1235,27 @@ mod tests {
         assert!(splitter.push(&text[8..]).is_empty());
         assert_eq!(splitter.finish().as_deref(), Some("hello 🌍"));
         assert!(splitter.finish().is_none());
+    }
+
+    #[test]
+    fn line_splitter_preserves_empty_lines_and_bounds_the_pending_tail() {
+        let limit = 256 * 1024;
+        let prefix = vec![b'x'; limit];
+        let mut splitter = LineSplitter::default();
+        assert!(splitter.push(&prefix).is_empty());
+        let lines = splitter.push(b"\n\nshort\ntail");
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].as_bytes(), prefix);
+        assert_eq!(lines[1..], ["", "short"]);
+        assert_eq!(splitter.finish().as_deref(), Some("tail"));
+
+        assert!(splitter.push(&prefix).is_empty());
+        let lines = splitter.push(b"y");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(&lines[0].as_bytes()[..limit], prefix);
+        assert_eq!(&lines[0][limit..], "y [line split at buffer limit]");
+        assert!(splitter.finish().is_none());
+        assert_eq!(splitter.push(b"next\n"), ["next"]);
     }
 
     fn answer() -> PromptAnswer {

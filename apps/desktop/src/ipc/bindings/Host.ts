@@ -2,5 +2,6 @@
 import type { EnvLabel } from "./EnvLabel";
 import type { RefreshSetting } from "./RefreshSetting";
 import type { StartView } from "./StartView";
+import type { TerminalMode } from "./TerminalMode";
 
-export type Host = { id: string, group_id: string | null, name: string, address: string, port: number, env_label: EnvLabel, tags: Array<string>, identity_id: string | null, jump_host_id: string | null, theme: string | null, start_view: StartView, start_folder: string | null, auto_reconnect: boolean, keepalive_s: number, log_session: boolean, refresh: RefreshSetting, sort: number, created_at: number, updated_at: number, };
+export type Host = { id: string, group_id: string | null, name: string, address: string, port: number, env_label: EnvLabel, tags: Array<string>, identity_id: string | null, jump_host_id: string | null, theme: string | null, start_view: StartView, start_folder: string | null, auto_reconnect: boolean, keepalive_s: number, terminal_mode: TerminalMode, restore_terminals: boolean, log_session: boolean, refresh: RefreshSetting, sort: number, created_at: number, updated_at: number, };

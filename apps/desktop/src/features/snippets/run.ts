@@ -8,6 +8,7 @@ import { useHosts } from "../../stores/hosts";
 import { appliesTo, isWorkflow, useSnippets, workflowCommand } from "../../stores/snippets";
 import { shellQuote } from "../files/quote";
 import { useTabs } from "../../stores/tabs";
+import { useVault } from "../../stores/vault";
 import { terminalRegistry } from "../server-tab/terminal/registry";
 import { fillCommand, syncVars } from "./vars";
 
@@ -51,11 +52,17 @@ export async function runInContainer(s: Snippet, hostId: string, container: stri
  */
 export async function runSnippet(s: Snippet, hostId: string, mode?: RunMode): Promise<void> {
   const host = useHosts.getState().hostById(hostId);
-  const command = await resolveCommand(s, host?.name);
-  if (command == null) return;
+  const tab = useTabs.getState().tabs.find((tab) => tab.kind === "server" && tab.hostId === hostId);
+  const vaultStatus = useVault.getState().status;
+  if (!host || !tab || !vaultStatus?.unlocked) return;
+  // A closed and reopened tab has the same ID but represents a different session.
+  const stillSelected = () => useTabs.getState().tabs.includes(tab) &&
+    useHosts.getState().hostById(hostId) === host && useVault.getState().status === vaultStatus;
+  const command = await resolveCommand(s, host.name);
+  if (command == null || !stillSelected()) return;
   const runMode = mode ?? s.run_mode;
 
-  if (host?.env_label === "prod" && runMode !== "paste") {
+  if (host.env_label === "prod" && runMode !== "paste") {
     const ok = await askConfirm({
       title: `Run on PROD — ${host.name}?`,
       body: "Review the command before running it on this production server.",
@@ -63,11 +70,11 @@ export async function runSnippet(s: Snippet, hostId: string, mode?: RunMode): Pr
       confirmLabel: "Run on production",
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || !stillSelected()) return;
   }
 
   const tabs = useTabs.getState();
-  tabs.openServer(hostId);
+  tabs.activate(tab.id);
   tabs.setView(hostId, "terminal");
   const views = useTabs.getState().views[hostId];
   let key = views?.activeTerminal ?? null;

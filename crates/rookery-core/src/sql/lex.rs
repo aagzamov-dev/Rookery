@@ -174,7 +174,7 @@ pub enum Kind {
     Read,
     /// INSERT / UPDATE / DELETE / CALL / anything unknown.
     Write,
-    /// CREATE / ALTER / DROP / TRUNCATE / GRANT … (MySQL commits these at once).
+    /// CREATE / ALTER / DROP / TRUNCATE / GRANT …
     Ddl,
     Begin,
     Commit,
@@ -190,11 +190,21 @@ pub struct Info {
     pub kind: Kind,
     /// Postgres refuses it inside a transaction (VACUUM, CREATE DATABASE, … CONCURRENTLY).
     pub no_tx: bool,
+    /// MySQL creation and removal of temporary tables do not commit, but cannot be rolled back.
+    mysql_temporary_table_ddl: bool,
 }
 
 impl Info {
     pub fn changes_data(&self) -> bool {
         matches!(self.kind, Kind::Write | Kind::Ddl)
+    }
+
+    pub fn commits_mysql_transaction(&self) -> bool {
+        self.kind == Kind::Ddl && !self.mysql_temporary_table_ddl
+    }
+
+    pub fn starts_protected_transaction(&self, engine: DbEngine) -> bool {
+        self.changes_data() && !self.no_tx && !(engine == DbEngine::Mysql && self.mysql_temporary_table_ddl)
     }
 }
 
@@ -241,7 +251,10 @@ pub fn classify(s: &Statement) -> Info {
         || s.has("CONCURRENTLY")
         || (matches!(first.as_str(), "CREATE" | "DROP") && (s.has_pair(first.as_str(), "DATABASE") || s.has("TABLESPACE")))
         || s.has_pair("ALTER", "SYSTEM");
-    Info { kind, no_tx }
+    let mysql_temporary_table_ddl = matches!(first.as_str(), "CREATE" | "DROP")
+        && s.words.get(1).is_some_and(|word| word.eq_ignore_ascii_case("TEMPORARY"))
+        && s.words.get(2).is_some_and(|word| word.eq_ignore_ascii_case("TABLE"));
+    Info { kind, no_tx, mysql_temporary_table_ddl }
 }
 
 /// Session variables that switch read-only mode.
@@ -331,6 +344,24 @@ mod tests {
         assert!(kind("create index concurrently i on t(a)").no_tx);
         assert!(kind("create database shop2").no_tx);
         assert!(!kind("create table t(a int)").no_tx);
+    }
+
+    #[test]
+    fn mysql_temporary_table_ddl_keeps_the_current_transaction() {
+        let info = |sql| classify(&split(sql, DbEngine::Mysql).unwrap()[0]);
+        for sql in [
+            "create temporary table if not exists t (a int)",
+            "drop /* comment */ temporary table if exists t",
+        ] {
+            let info = info(sql);
+            assert!(info.changes_data(), "{sql}");
+            assert!(!info.commits_mysql_transaction(), "{sql}");
+            assert!(!info.starts_protected_transaction(DbEngine::Mysql), "{sql}");
+        }
+        for sql in ["create table t (temporary int)", "drop table t", "alter table temporary add c int"] {
+            assert!(info(sql).commits_mysql_transaction(), "{sql}");
+        }
+        assert!(kind("create temporary table t (a int)").starts_protected_transaction(DbEngine::Postgres));
     }
 
     #[test]

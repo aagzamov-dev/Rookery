@@ -1,6 +1,6 @@
 // CodeMirror states of the open files (one per tab, so each keeps its own undo history), the shared
 // extensions and the Slate Blue theme. The text is never stored anywhere else.
-import { Compartment, EditorState, RangeSetBuilder, type Extension } from "@codemirror/state";
+import { Compartment, EditorState, RangeSetBuilder, StateField, type Extension } from "@codemirror/state";
 import {
   crosshairCursor,
   Decoration,
@@ -33,6 +33,12 @@ export const wrap = new Compartment();
 export const whitespace = new Compartment();
 export const hide = new Compartment();
 export const readOnly = new Compartment();
+
+/** Stable while a file tab is open, even as its editor state changes. */
+export const documentInstance = StateField.define<symbol>({
+  create: () => Symbol(),
+  update: (instance) => instance,
+});
 
 /** key → its CodeMirror state while the tab is not on screen. */
 export const states = new Map<string, EditorState>();
@@ -145,6 +151,7 @@ export function createState(o: StateOpts): EditorState {
   return EditorState.create({
     doc: o.text,
     extensions: [
+      documentInstance,
       lineNumbers(),
       foldGutter({ markerDOM: (open) => Object.assign(document.createElement("span"), { textContent: open ? "▾" : "▸", className: "text-muted" }) }),
       highlightActiveLineGutter(),

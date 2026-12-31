@@ -193,16 +193,7 @@ pub fn identity_save(
     passphrase: Option<String>,
     sudo: Option<String>,
 ) -> Result<Identity> {
-    let saved = s.core.db.save_identity(identity)?;
-    let mut v = s.core.vault.lock();
-    for (kind, value) in [("password", password), ("key", key), ("passphrase", passphrase), ("sudo", sudo)] {
-        match value {
-            None => {}
-            Some(x) if x.is_empty() => v.delete(&saved.secret_id(kind))?,
-            Some(x) => v.set(&saved.secret_id(kind), &x)?,
-        }
-    }
-    Ok(saved)
+    s.core.save_identity(identity, password.as_deref(), key.as_deref(), passphrase.as_deref(), sudo.as_deref())
 }
 
 /// "Copy credentials": the login's saved password, only after the master password was typed
@@ -225,8 +216,7 @@ pub async fn identity_reveal_password(s: State<'_, AppState>, identity_id: Optio
 
 #[tauri::command]
 pub fn identity_delete(s: State<'_, AppState>, id: String) -> Result<()> {
-    s.core.vault.lock().delete_prefix(&format!("identity:{id}:"))?;
-    s.core.db.delete_identity(&id)
+    s.core.delete_identity(&id)
 }
 
 // ---------------------------------------------------------------- sessions
@@ -277,8 +267,32 @@ pub fn session_network_restored(s: State<'_, AppState>, host_ids: Vec<String>) {
 // --------------------------------------------------------------- terminals
 
 #[tauri::command]
+pub async fn tmux_sessions(s: State<'_, AppState>, host_id: String, req: rookery_core::tmux::Request) -> Result<Option<Vec<TmuxSession>>> {
+    if !s.core.vault.lock().is_unlocked() { return Err(Error::VaultLocked); }
+    rookery_core::tmux::execute(&s.core.connections, &host_id, req).await
+}
+
+#[tauri::command]
 pub async fn term_open(s: State<'_, AppState>, req: TermOpen) -> Result<String> {
     s.core.terminals.open(req).await
+}
+
+#[derive(Serialize)]
+pub struct TerminalStatus {
+    active: Vec<String>,
+    retryable: Vec<String>,
+}
+
+#[tauri::command]
+pub fn term_status(s: State<'_, AppState>) -> TerminalStatus {
+    let (mut active, retryable) = s.core.terminals.status();
+    active.extend(s.core.local.active_ids());
+    TerminalStatus { active, retryable }
+}
+
+#[tauri::command]
+pub fn term_ready(s: State<'_, AppState>, term_id: String) -> Result<()> {
+    s.core.terminals.ready(&term_id)
 }
 
 #[tauri::command]
@@ -962,24 +976,12 @@ fn env_password(s: &AppState, password: Option<String>, password_ref: Option<Str
 #[tauri::command]
 pub fn sql_conn_save(s: State<'_, AppState>, conn: DbConnection, password: Option<String>, password_ref: Option<String>) -> Result<DbConnection> {
     let password = env_password(&s, password, password_ref)?;
-    if password.as_deref().is_some_and(|p| !p.is_empty()) && !s.core.vault.lock().is_unlocked() {
-        return Err(Error::VaultLocked);
-    }
-    let mut saved = s.core.db.save_db_connection(conn)?;
-    let mut v = s.core.vault.lock();
-    match password {
-        None => {}
-        Some(x) if x.is_empty() => v.delete(&saved.secret_id())?,
-        Some(x) => v.set(&saved.secret_id(), &x)?,
-    }
-    saved.has_password = v.has(&saved.secret_id());
-    Ok(saved)
+    s.core.save_db_connection(conn, password.as_deref())
 }
 
 #[tauri::command]
 pub fn sql_conn_delete(s: State<'_, AppState>, id: String) -> Result<()> {
-    s.core.vault.lock().delete(&db_secret_id(&id))?;
-    s.core.db.delete_db_connection(&id)
+    s.core.delete_db_connection(&id)
 }
 
 /// "Test connection": connect once and close. `password` None = the saved one.

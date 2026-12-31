@@ -57,7 +57,13 @@ export function Security() {
       <Row label="Device PIN" hint={pinChanged ? "Your PIN was updated." : status?.pin_disabled ? "PIN disabled. Reset it with your master password." : "Change your PIN using your current PIN or master password."}>
         <Button onClick={() => { setPinChanged(false); setChangingPin(true); }}>{status?.pin_set ? "Change PIN" : "Set PIN"}</Button>
       </Row>
-      {changingPin && status?.unlocked && <Modal title={status.pin_set ? "Change PIN" : "Set PIN"} onClose={() => setChangingPin(false)} width={440}><PinChangeForm onCancel={() => setChangingPin(false)} onDone={(updated) => { useVault.getState().setStatus(updated); setChangingPin(false); setPinChanged(true); }} /></Modal>}
+      {changingPin && status?.unlocked && <Modal title={status.pin_set ? "Change PIN" : "Set PIN"} onClose={() => setChangingPin(false)} width={440}><PinChangeForm onCancel={() => setChangingPin(false)} onDone={(updated) => {
+        const vault = useVault.getState();
+        if (vault.status !== status) return;
+        vault.setStatus(updated);
+        setChangingPin(false);
+        setPinChanged(true);
+      }} /></Modal>}
       <Row label="Lock after" hint="No mouse or keyboard input for this long locks Rookery. Unlock with your PIN.">
         <Select className="w-36" value={app.autoLockMin} onChange={(e) => void setApp({ autoLockMin: Number(e.target.value) })}>
           {[1, 5, 10, 15, 30, 60, 120].map((m) => (

@@ -26,6 +26,7 @@ pub struct GitFile {
 #[derive(Debug, Clone, Serialize, TS)]
 #[ts(export, export_to = "../../../apps/desktop/src/ipc/bindings/")]
 pub struct GitStash {
+    pub oid: String,
     pub reference: String,
     pub subject: String,
 }
@@ -71,9 +72,9 @@ pub enum GitAction {
     Pull,
     Push { remote: Option<String> },
     StashCreate { message: String },
-    StashApply { reference: String },
-    StashPop { reference: String },
-    StashDrop { reference: String },
+    StashApply { reference: String, oid: String },
+    StashPop { reference: String, oid: String },
+    StashDrop { reference: String, oid: String },
     AbortMerge,
     AbortRebase,
     ContinueRebase,
@@ -170,6 +171,7 @@ async fn run(handle: &SshHandle, command: &str, seconds: u64) -> Result<String> 
             match message {
                 ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
                 ChannelMsg::ExtendedData { data, .. } => stderr.extend_from_slice(&data),
+                ChannelMsg::Failure => return Err(Error::Other("The SSH server refused the command.".into())),
                 ChannelMsg::ExitStatus { exit_status } => exit = Some(exit_status),
                 ChannelMsg::Close => break,
                 _ => {}
@@ -180,6 +182,9 @@ async fn run(handle: &SshHandle, command: &str, seconds: u64) -> Result<String> 
                     "Git output exceeds 4 MB. Narrow the selection or use the terminal.".into(),
                 ));
             }
+        }
+        if exit.is_none() {
+            return Err(Error::Ssh(crate::ssh::UNKNOWN_OUTCOME.into()));
         }
         if exit != Some(0) {
             let message = format!(
@@ -208,7 +213,7 @@ const STATUS: &str = r#"printf '# rook.root %s\0' "$root";
 git status --porcelain=v2 -z --branch --untracked-files=all &&
 git for-each-ref --format='# rook.branch %(refname:short)%00' refs/heads &&
 git remote | while IFS= read -r remote; do printf '# rook.remote %s\0' "$remote"; done &&
-git stash list --format='# rook.stash %gd%x09%s%x00' &&
+git stash list --format='# rook.stash %gd%x09%H%x09%s%x00' &&
 if [ -f "$(git rev-parse --git-path MERGE_HEAD)" ]; then printf '# rook.operation merge\0';
 elif [ -d "$(git rev-parse --git-path rebase-merge)" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ]; then printf '# rook.operation rebase\0'; fi"#;
 
@@ -252,8 +257,10 @@ fn parse_status(output: &str) -> Result<GitStatus> {
         } else if let Some(remote) = record.strip_prefix("# rook.remote ") {
             result.remotes.push(remote.into());
         } else if let Some(stash) = record.strip_prefix("# rook.stash ") {
-            if let Some((reference, subject)) = stash.split_once('\t') {
+            let mut fields = stash.splitn(3, '\t');
+            if let (Some(reference), Some(oid), Some(subject)) = (fields.next(), fields.next(), fields.next()) {
                 result.stashes.push(GitStash {
+                    oid: oid.into(),
                     reference: reference.into(),
                     subject: subject.into(),
                 });
@@ -372,6 +379,22 @@ fn stash_arg(reference: &str) -> Result<String> {
     Ok(shell_quote(reference))
 }
 
+const STASH_CHANGED: &str = "The stash list changed. Refresh it and select the stash again.";
+const STASH_REMOVAL_UNAVAILABLE: &str =
+    "Pop and Drop are unavailable in Rookery. Use Apply to keep the stash, or manage it directly in Git.";
+
+fn stash_apply_command(reference: &str, oid: &str) -> Result<String> {
+    let slot = stash_arg(reference)?;
+    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Other("Invalid stash object ID.".into()));
+    }
+    // A Git process can change the stash list after the check. Apply the immutable object.
+    Ok(format!(
+        r#"[ "$(git rev-parse --verify {slot})" = "{oid}" ] || {{ echo {} >&2; exit 1; }}; git stash apply {oid}"#,
+        shell_quote(STASH_CHANGED)
+    ))
+}
+
 fn action_command(action: &GitAction) -> Result<String> {
     Ok(match action {
         GitAction::Stage { paths } => {
@@ -451,9 +474,11 @@ fn action_command(action: &GitAction) -> Result<String> {
                 })
             )
         }
-        GitAction::StashApply { reference } => format!("git stash apply {}", stash_arg(reference)?),
-        GitAction::StashPop { reference } => format!("git stash pop {}", stash_arg(reference)?),
-        GitAction::StashDrop { reference } => format!("git stash drop {}", stash_arg(reference)?),
+        GitAction::StashApply { reference, oid } => stash_apply_command(reference, oid)?,
+        // Older clients can still send these actions. Git only removes stashes by position.
+        GitAction::StashPop { .. } | GitAction::StashDrop { .. } => {
+            return Err(Error::Other(STASH_REMOVAL_UNAVAILABLE.into()));
+        }
         GitAction::AbortMerge => "git merge --abort".into(),
         GitAction::AbortRebase => "git rebase --abort".into(),
         GitAction::ContinueRebase => "GIT_EDITOR=true git rebase --continue".into(),
@@ -886,6 +911,110 @@ mod tests {
     }
 
     #[test]
+    fn stale_stash_selection_is_rejected_by_shell_and_native_git() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let repo = repository();
+        let folder = repo.path();
+        let stash = initial_stash(folder);
+        let action = GitAction::StashApply { reference: stash.reference, oid: stash.oid };
+        local(folder, "echo second > draft && git stash -q");
+        let command = action_command(&action).unwrap();
+        let out = Command::new("sh").args(["-c", &command]).current_dir(folder).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(STASH_CHANGED));
+        let err = runtime.block_on(native::mutate(folder.to_str().unwrap(), &action, true)).unwrap_err();
+        assert!(err.to_string().contains(STASH_CHANGED));
+        assert_eq!(local_status(folder).stashes.len(), 2);
+        assert_eq!(std::fs::read_to_string(folder.join("draft")).unwrap(), "base\n");
+    }
+
+    fn initial_stash(folder: &std::path::Path) -> GitStash {
+        local(folder, "echo base > draft && git add draft && git commit -qm initial && echo first > draft && git stash -q");
+        local_status(folder).stashes.remove(0)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stash_apply_uses_selected_oid_when_an_external_git_process_changes_the_position() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const REAL_GIT: &str = "ROOKERY_TEST_STASH_RACE_REAL_GIT";
+        if std::env::var_os(REAL_GIT).is_none() {
+            // Re-run this test alone so other tests never see the replacement executable.
+            let shim = tempfile::tempdir().unwrap();
+            let git = shim.path().join("git");
+            std::fs::write(&git, r#"#!/bin/sh
+if [ "$1" = stash ] && [ "$2" = apply ]; then
+    "$ROOKERY_TEST_STASH_RACE_REAL_GIT" stash store -m external "$(cat .git/next-stash)" || exit 1
+fi
+exec "$ROOKERY_TEST_STASH_RACE_REAL_GIT" "$@"
+"#).unwrap();
+            std::fs::set_permissions(git, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let path = std::env::var_os("PATH").unwrap();
+            let path = std::env::join_paths(std::iter::once(shim.path().to_path_buf())
+                .chain(std::env::split_paths(&path))).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "git::tests::stash_apply_uses_selected_oid_when_an_external_git_process_changes_the_position"])
+                .env("PATH", path)
+                .env(REAL_GIT, crate::computer::executable("git").canonicalize().unwrap())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for native in [false, true] {
+            let repo = repository();
+            let folder = repo.path();
+            let stash = initial_stash(folder);
+            let external = local(folder, "echo second > draft && git stash create && git restore -- draft");
+            std::fs::write(folder.join(".git/next-stash"), external.trim()).unwrap();
+            let action = GitAction::StashApply {
+                reference: stash.reference,
+                oid: stash.oid.clone(),
+            };
+
+            if native {
+                runtime.block_on(native::mutate(folder.to_str().unwrap(), &action, true)).unwrap();
+            } else {
+                local_action(folder, action);
+            }
+
+            let remaining: Vec<_> = local_status(folder).stashes.into_iter().map(|stash| stash.oid).collect();
+            assert_eq!(remaining, [external.trim(), stash.oid.as_str()]);
+            assert_eq!(std::fs::read_to_string(folder.join("draft")).unwrap(), "first\n");
+        }
+    }
+
+    #[test]
+    fn stash_removal_requests_are_rejected_without_changes() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for kind in ["stash_pop", "stash_drop"] {
+            for stale in [false, true] {
+                let repo = repository();
+                let folder = repo.path();
+                let stash = initial_stash(folder);
+                let action: GitAction = serde_json::from_value(serde_json::json!({
+                    "kind": kind, "reference": stash.reference, "oid": stash.oid
+                })).unwrap();
+                if stale {
+                    local(folder, "echo second > draft && git stash -q");
+                }
+                let before = local(folder, "git stash list --format=%H");
+                let shell = action_command(&action);
+                let native = runtime.block_on(native::mutate(folder.to_str().unwrap(), &action, true));
+
+                assert_eq!(local(folder, "git stash list --format=%H"), before, "{kind}, stale={stale}");
+                assert_eq!(std::fs::read_to_string(folder.join("draft")).unwrap(), "base\n");
+                for error in [shell.unwrap_err(), native.unwrap_err()] {
+                    assert!(error.to_string().contains(STASH_REMOVAL_UNAVAILABLE));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn git_status_and_stashes_preserve_renamed_worktree_changes() {
         let dir = repository();
         let folder = dir.path();
@@ -918,34 +1047,18 @@ mod tests {
             },
         );
         assert!(local_status(folder).files.is_empty());
-        assert_eq!(local_status(folder).stashes.len(), 1);
+        let stash = local_status(folder).stashes.remove(0);
         local_action(
             folder,
             GitAction::StashApply {
-                reference: "stash@{0}".into(),
+                reference: stash.reference,
+                oid: stash.oid.clone(),
             },
         );
-        assert!(!local_status(folder).files.is_empty());
-        local_action(
-            folder,
-            GitAction::StashDrop {
-                reference: "stash@{0}".into(),
-            },
-        );
-        assert!(local_status(folder).stashes.is_empty());
-        local_action(
-            folder,
-            GitAction::StashCreate {
-                message: "again".into(),
-            },
-        );
-        local_action(
-            folder,
-            GitAction::StashPop {
-                reference: "stash@{0}".into(),
-            },
-        );
-        assert!(local_status(folder).stashes.is_empty());
+        let status = local_status(folder);
+        assert!(!status.files.is_empty());
+        assert_eq!(status.stashes.len(), 1);
+        assert_eq!(status.stashes[0].oid, stash.oid);
     }
 
     #[test]
@@ -992,6 +1105,8 @@ mod tests {
                 start_folder: None,
                 auto_reconnect: false,
                 keepalive_s: 30,
+                terminal_mode: Default::default(),
+                restore_terminals: true,
                 log_session: false,
                 refresh: RefreshSetting::default(),
                 sort: 0,
@@ -1010,7 +1125,7 @@ mod tests {
 
     #[test]
     fn status_handles_branches_renames_conflicts_and_unusual_paths() {
-        let data = "# rook.root /repo\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -3\01 M. N... 100644 100644 100644 abc def file name\02 R. N... 100644 100644 100644 abc def R100 renamed\0old\nname\0u UU N... 100644 100644 100644 100644 a b c conflict\0? new\nfile\0# rook.branch main\0\n# rook.stash stash@{0}\tWIP\0\n# rook.operation merge\0";
+        let data = "# rook.root /repo\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -3\01 M. N... 100644 100644 100644 abc def file name\02 R. N... 100644 100644 100644 abc def R100 renamed\0old\nname\0u UU N... 100644 100644 100644 100644 a b c conflict\0? new\nfile\0# rook.branch main\0\n# rook.stash stash@{0}\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tWIP\0\n# rook.operation merge\0";
         let s = parse_status(data).unwrap();
         assert_eq!(s.branch, "main");
         assert_eq!((s.ahead, s.behind), (2, 3));
@@ -1205,7 +1320,7 @@ mod native {
                 "# rook.branch ",
             ),
             (vec!["remote"], "# rook.remote "),
-            (vec!["stash", "list", "--format=%gd%x09%s"], "# rook.stash "),
+            (vec!["stash", "list", "--format=%gd%x09%H%x09%s"], "# rook.stash "),
         ] {
             for line in git(&root, &command).await?.lines() {
                 raw.push_str(prefix);
@@ -1213,13 +1328,27 @@ mod native {
                 raw.push('\0');
             }
         }
-        for (file, operation) in [
+        let operation_files = [
             ("MERGE_HEAD", "merge"),
             ("rebase-merge", "rebase"),
             ("rebase-apply", "rebase"),
-        ] {
-            let p = git(&root, &["rev-parse", "--git-path", file]).await?;
-            if tokio::fs::try_exists(root.join(p.trim()))
+        ];
+        let mut command = vec!["rev-parse"];
+        for (file, _) in operation_files {
+            command.extend(["--git-path", file]);
+        }
+        let output = git(&root, &command).await?;
+        let paths: Vec<_> = output.lines().collect();
+        for (index, (file, operation)) in operation_files.into_iter().enumerate() {
+            // Git prints raw paths. A newline in a worktree path requires individual probes.
+            let individual_path;
+            let git_path = if paths.len() == operation_files.len() {
+                paths[index]
+            } else {
+                individual_path = git(&root, &["rev-parse", "--git-path", file]).await?;
+                &individual_path
+            };
+            if tokio::fs::try_exists(root.join(git_path.trim()))
                 .await
                 .unwrap_or(false)
             {
@@ -1299,7 +1428,6 @@ mod native {
             action,
             GitAction::Discard { .. }
                 | GitAction::DiscardPaths { .. }
-                | GitAction::StashDrop { .. }
                 | GitAction::AbortMerge
                 | GitAction::AbortRebase
         ) && !confirmed
@@ -1380,9 +1508,16 @@ mod native {
                     message
                 },
             ]),
-            GitAction::StashApply { reference } => args(&["stash", "apply", reference]),
-            GitAction::StashPop { reference } => args(&["stash", "pop", reference]),
-            GitAction::StashDrop { reference } => args(&["stash", "drop", reference]),
+            GitAction::StashApply { reference, oid } => {
+                let current = git(&root, &["rev-parse", "--verify", reference]).await?;
+                if current.trim() != oid {
+                    return Err(Error::Other(STASH_CHANGED.into()));
+                }
+                args(&["stash", "apply", oid])
+            }
+            GitAction::StashPop { .. } | GitAction::StashDrop { .. } => {
+                return Err(Error::Other(STASH_REMOVAL_UNAVAILABLE.into()));
+            }
             GitAction::AbortMerge => args(&["merge", "--abort"]),
             GitAction::AbortRebase => args(&["rebase", "--abort"]),
             GitAction::ContinueRebase => args(&["rebase", "--continue"]),
@@ -1456,6 +1591,78 @@ mod native {
 #[cfg(test)]
 mod local_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_status_reads_operation_state_from_the_current_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_names = if cfg!(windows) {
+            &["main repo"][..]
+        } else {
+            &["main repo", "main\nrepo"][..]
+        };
+        for (index, name) in repo_names.iter().enumerate() {
+            let repo = dir.path().join(name);
+            let worktree = dir.path().join(format!("linked {index}"));
+            std::fs::create_dir(&repo).unwrap();
+            let git = |values: &[&str]| {
+                let cwd = repo.clone();
+                let values = crate::computer::args(values);
+                async move {
+                    crate::computer::run("git", &values, Some(&cwd), 10)
+                        .await
+                        .unwrap()
+                }
+            };
+            git(&["init", "--initial-branch=main"]).await;
+            git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "initial",
+            ])
+            .await;
+            git(&[
+                "worktree",
+                "add",
+                "-b",
+                "linked",
+                worktree.to_str().unwrap(),
+            ])
+            .await;
+            let head = git(&["rev-parse", "HEAD"]).await;
+            let git_dir = crate::computer::run(
+                "git",
+                &crate::computer::args(&["rev-parse", "--absolute-git-dir"]),
+                Some(&worktree),
+                10,
+            )
+            .await
+            .unwrap();
+            let git_dir = std::path::Path::new(git_dir.trim_end_matches(['\r', '\n']));
+            let merge_head = git_dir.join("MERGE_HEAD");
+            let rebase_merge = git_dir.join("rebase-merge");
+            let rebase_apply = git_dir.join("rebase-apply");
+            let folder = crate::computer::display(&worktree);
+            let operation = || async { native::status(&folder).await.unwrap().operation };
+
+            std::fs::write(repo.join(".git/MERGE_HEAD"), &head).unwrap();
+            assert!(operation().await.is_none());
+            std::fs::create_dir(&rebase_apply).unwrap();
+            assert_eq!(operation().await.as_deref(), Some("rebase"));
+            std::fs::create_dir(&rebase_merge).unwrap();
+            std::fs::remove_dir(&rebase_apply).unwrap();
+            assert_eq!(operation().await.as_deref(), Some("rebase"));
+            std::fs::write(&merge_head, &head).unwrap();
+            assert_eq!(operation().await.as_deref(), Some("merge"));
+            std::fs::remove_file(&merge_head).unwrap();
+            std::fs::remove_dir(&rebase_merge).unwrap();
+            assert!(operation().await.is_none());
+        }
+    }
 
     #[tokio::test]
     async fn local_discard_paths_needs_confirmation_and_reverts_the_list() {

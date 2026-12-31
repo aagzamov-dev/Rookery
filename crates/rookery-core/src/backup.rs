@@ -14,10 +14,12 @@
 //! Merge: per item, newest version wins; deletions travel as tombstones.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -27,6 +29,7 @@ use parking_lot::Mutex;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 use zeroize::Zeroizing;
 
@@ -108,6 +111,8 @@ pub struct Payload {
 
 /// Everything that syncs, secrets included (they only ever leave the process encrypted).
 pub fn collect(db: &Db, vault: &Vault) -> Result<Payload> {
+    // Another instance must not change credential metadata while we read the vault.
+    let _vault_file = vault.lock_current_file()?;
     let mut secrets: HashMap<String, BTreeMap<String, String>> = HashMap::new();
     for (id, value) in vault.secrets_with_prefix("identity:")? {
         // identity:<uuid>:<kind>
@@ -440,19 +445,102 @@ fn open_file(header: &Header, header_bytes: &[u8], ct: &[u8], key: &[u8; 32]) ->
     Ok(serde_json::from_slice(&plain)?)
 }
 
-fn read_limited(path: &Path) -> Result<Vec<u8>> {
-    if std::fs::metadata(path)?.len() > MAX_FILE {
+fn check_file_size(len: u64) -> Result<()> {
+    if len > MAX_FILE {
         return Err(Error::Other("file is too large to be a Rookery backup".into()));
     }
-    Ok(std::fs::read(path)?)
+    Ok(())
+}
+
+fn open_limited(path: &Path) -> Result<(File, u64)> {
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    check_file_size(len)?;
+    Ok((file, len))
+}
+
+fn read_limited_file(file: File) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+    check_file_size(bytes.len() as u64)?;
+    Ok(bytes)
+}
+
+fn read_limited(path: &Path) -> Result<Vec<u8>> {
+    read_limited_file(open_limited(path)?.0)
+}
+
+fn digest_limited(file: &mut File) -> Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    let len = std::io::copy(&mut file.take(MAX_FILE + 1), &mut digest)?;
+    check_file_size(len)?;
+    Ok(digest.finalize().into())
 }
 
 /// Atomic write next to the target (cloud clients never upload a half-written file).
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("rookery-tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
+fn write_atomic(path: &Path, bytes: &[u8], sync_device: Option<&str>) -> Result<()> {
+    check_file_size(bytes.len() as u64)?;
+    let tmp = path.with_file_name(format!(".rookery-{}.tmp", new_id()));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let written = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    let published = written.map_err(Error::from).and_then(|_| match sync_device {
+        Some(device_id) => publish_sync_backup(&tmp, path, device_id),
+        None => std::fs::rename(&tmp, path).map_err(Error::from),
+    });
+    if let Err(error) = published {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
     Ok(())
+}
+
+fn publish_sync_backup(stage: &Path, path: &Path, device_id: &str) -> Result<()> {
+    let read_error = |error: Error| Error::Other(format!(
+        "Could not read the existing sync backup at {} ({error}). Nothing was replaced. Check access and retry.",
+        path.display(),
+    ));
+    let existing = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            return crate::computer::rename_exclusive(stage, path);
+            #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+            {
+                std::fs::hard_link(stage, path)?;
+                std::fs::remove_file(stage)?;
+                return Ok(());
+            }
+        }
+        Err(error) => return Err(read_error(error.into())),
+    };
+    // The name contains only a prefix of the device ID. Check the full ID in
+    // the file header, which remains readable after a sync password rotation.
+    if existing.is_file() {
+        let bytes = read_limited(path).map_err(read_error)?;
+        if split_file(&bytes).is_ok_and(|(header, _, encrypted)| header.device_id == device_id && encrypted.len() >= 16) {
+            return std::fs::rename(stage, path).map_err(Error::from);
+        }
+    }
+    Err(Error::Other(format!(
+        "The sync backup path already contains an unrecognized file at {} and nothing was replaced. Move the existing file to another name, then retry.",
+        path.display(),
+    )))
+}
+
+fn is_sync_backup_name(name: &str) -> bool {
+    if !name.starts_with("rookery-") {
+        return false;
+    }
+    let Some((stem, suffix)) = name.rsplit_once('.') else { return false };
+    if suffix == EXTENSION {
+        return true;
+    }
+    // rclone bisync appends its default numbered conflict suffix after the extension.
+    stem.rsplit_once('.').is_some_and(|(_, ext)| ext == EXTENSION)
+        && suffix.strip_prefix("conflict").is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit())
+        })
 }
 
 fn slug(s: &str) -> String {
@@ -476,12 +564,6 @@ fn default_device_name() -> String {
         .unwrap_or_else(|| "This device".into())
 }
 
-fn mtime(path: &Path) -> Option<(u64, u64)> {
-    let m = std::fs::metadata(path).ok()?;
-    let t = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
-    Some((t, m.len()))
-}
-
 // ------------------------------------------------------------------- engine
 
 #[derive(Default)]
@@ -490,10 +572,16 @@ struct State {
     last_error: Option<String>,
     last_summary: Option<MergeSummary>,
     peers: Vec<SyncPeer>,
-    /// Peer files already merged, by (mtime, size).
-    seen: HashMap<PathBuf, (u64, u64)>,
+    /// Validated peer details and content digests of files already merged.
+    seen: HashMap<PathBuf, SeenPeer>,
     /// Data revision written to our own file.
     pushed: Option<String>,
+}
+
+struct SeenPeer {
+    len: u64,
+    digest: [u8; 32],
+    peer: SyncPeer,
 }
 
 pub struct Backup {
@@ -640,6 +728,7 @@ impl Backup {
             collect(&self.db, &v)?
         };
         let plain = Zeroizing::new(serde_json::to_vec(&payload)?);
+        check_file_size(plain.len() as u64)?;
         let cfg = self.config()?;
         let salt = match password {
             Some(_) => B64.encode(random::<16>()),
@@ -657,12 +746,11 @@ impl Backup {
     }
 
     fn apply(&self, payload: &Payload) -> Result<MergeSummary> {
-        let mut vault = self.vault.lock();
-        let sum = vault.restore_on_error(|vault| self.db.atomic(|| vault.atomic(|vault| {
+        let sum = crate::update_credentials(&self.db, &self.vault, |vault| {
             let (sum, ops) = merge(&self.db, payload)?;
             apply_secret_ops(vault, ops)?;
             Ok(sum)
-        })))?;
+        })?;
         if sum.changed() || !sum.notes.is_empty() {
             let _ = self.events.send(CoreEvent::DataChanged { summary: sum.clone() });
         }
@@ -674,7 +762,7 @@ impl Backup {
     /// Write a full backup. `password` None = the saved sync password.
     pub fn export_file(&self, path: &Path, password: Option<&str>) -> Result<()> {
         let bytes = self.encrypt_payload(password)?;
-        write_atomic(path, &bytes)
+        write_atomic(path, &bytes, None)
     }
 
     /// Peek into a backup before importing. Fails with `WrongPassword` when the password does not fit.
@@ -696,19 +784,16 @@ impl Backup {
         if payload.format != FORMAT {
             return Err(Error::Other("not a Rookery data file".into()));
         }
-        let sum = {
-            let mut vault = self.vault.lock();
-            vault.restore_on_error(|vault| self.db.atomic(|| vault.atomic(|vault| {
-                if mode == ImportMode::Replace {
-                    self.db.wipe_synced()?;
-                    vault.delete_prefix("identity:")?;
-                    vault.delete_prefix("dbconn:")?;
-                }
-                let (sum, ops) = merge(&self.db, &payload)?;
-                apply_secret_ops(vault, ops)?;
-                Ok(sum)
-            })))?
-        };
+        let sum = crate::update_credentials(&self.db, &self.vault, |vault| {
+            if mode == ImportMode::Replace {
+                self.db.wipe_synced()?;
+                vault.delete_prefix("identity:")?;
+                vault.delete_prefix("dbconn:")?;
+            }
+            let (sum, ops) = merge(&self.db, &payload)?;
+            apply_secret_ops(vault, ops)?;
+            Ok(sum)
+        })?;
         let _ = self.events.send(CoreEvent::DataChanged { summary: sum.clone() });
         self.state.lock().pushed = None; // our sync file should reflect the import
         Ok(sum)
@@ -756,21 +841,41 @@ impl Backup {
         let mut total = MergeSummary::default();
         let mut merged_any = false;
         let mut peers = Vec::new();
-        let mut stale_own = Vec::new();
+        let mut seen_paths = HashSet::new();
         for entry in std::fs::read_dir(folder)? {
             let path = entry?.path();
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
-            if !(name.starts_with("rookery-") && name.ends_with(&format!(".{EXTENSION}"))) || path == own_path {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if !is_sync_backup_name(name) || path == own_path {
                 continue;
             }
-            let Ok(bytes) = read_limited(&path) else { continue };
+            let Ok((mut file, len)) = open_limited(&path) else { continue };
+            let seen_len = self.state.lock().seen.get(&path).map(|seen| seen.len);
+            // A cloud client can replace a file without changing its timestamp or size.
+            if seen_len == Some(len) {
+                let Ok(digest) = digest_limited(&mut file) else { continue };
+                let unchanged_peer = self.state.lock().seen.get(&path)
+                    .filter(|seen| seen.digest == digest).map(|seen| seen.peer.clone());
+                if let Some(peer) = unchanged_peer {
+                    if peer.device_id != cfg.device_id {
+                        seen_paths.insert(path);
+                        peers.push(peer);
+                    }
+                    continue;
+                }
+                // Keep the same handle across both reads, even if the path is
+                // replaced. Hash the bytes we actually decrypt after rewinding.
+                if file.rewind().is_err() {
+                    continue;
+                }
+            }
+            let Ok(bytes) = read_limited_file(file) else { continue };
             let Ok((header, _, _)) = split_file(&bytes) else { continue };
             if header.device_id == cfg.device_id {
-                stale_own.push(path); // written under an old device name
+                // Renamed exports and cloud conflict copies can carry our device ID.
                 continue;
             }
-            let stamp = mtime(&path);
-            let unchanged = stamp.is_some() && self.state.lock().seen.get(&path) == stamp.as_ref();
+            let digest = Sha256::digest(&bytes).into();
+            let unchanged = self.state.lock().seen.get(&path).is_some_and(|seen| seen.digest == digest);
             let mut peer = SyncPeer {
                 device_id: header.device_id.clone(),
                 device_name: header.device_name.clone(),
@@ -786,38 +891,41 @@ impl Backup {
                             total.updated += sum.updated;
                             total.deleted += sum.deleted;
                             total.notes.extend(sum.notes);
-                            if let Some(s) = stamp {
-                                self.state.lock().seen.insert(path.clone(), s);
-                            }
+                            self.state.lock().seen.insert(path.clone(), SeenPeer {
+                                len: bytes.len() as u64,
+                                digest,
+                                peer: peer.clone(),
+                            });
                         }
                         Err(e) => peer.error = Some(e.to_string()),
                     },
                     Err(Error::WrongPassword) => peer.error = Some("uses a different sync password".into()),
                     Err(e) => peer.error = Some(e.to_string()),
                 }
-            } else if let Some(prev) = self.state.lock().peers.iter().find(|p| p.device_id == header.device_id) {
-                peer.error = prev.error.clone();
+            }
+            if peer.error.is_none() {
+                seen_paths.insert(path);
             }
             peers.push(peer);
         }
         peers.sort_by(|a, b| a.device_name.cmp(&b.device_name));
-        self.state.lock().peers = peers;
-        for p in stale_own {
-            let _ = std::fs::remove_file(p);
+        {
+            let mut state = self.state.lock();
+            state.peers = peers;
+            state.seen.retain(|path, _| seen_paths.contains(path));
         }
-
         // Push: our file, when our data changed (or it is missing).
         let rev = self.db.data_revision()?;
         let need = force_push || !own_path.exists() || self.state.lock().pushed.as_deref() != Some(rev.as_str());
         if need {
             let bytes = self.encrypt_payload(None)?;
-            write_atomic(&own_path, &bytes)?;
+            write_atomic(&own_path, &bytes, Some(&cfg.device_id))?;
             self.state.lock().pushed = Some(rev);
         }
         Ok(merged_any.then_some(total))
     }
 
-    /// Auto-sync: every few seconds, cheap checks (file times, one revision query).
+    /// Auto-sync: compare peer file contents and check the local data revision every few seconds.
     pub async fn run_scheduler(self: Arc<Self>) {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -859,6 +967,8 @@ mod tests {
             start_folder: None,
             auto_reconnect: true,
             keepalive_s: 30,
+            terminal_mode: Default::default(),
+            restore_terminals: true,
             log_session: false,
             refresh: RefreshSetting::default(),
             sort: 0,
@@ -890,13 +1000,13 @@ mod tests {
         core.vault.lock().set("identity:existing:password", "original").unwrap();
         core.db.put_host(&host("existing", "original", 1)).unwrap();
         let mut vault = core.vault.lock();
-        let result: Result<()> = vault.restore_on_error(|vault| core.db.atomic(|| vault.atomic(|vault| {
+        let result: Result<()> = vault.update_credentials(&core.db, |vault| {
             core.db.wipe_synced()?;
             vault.delete_prefix("identity:")?;
             core.db.put_host(&host("incoming", "new", 2))?;
             vault.set("identity:new:password", "new")?;
             Err(Error::Other("injected late restore failure".into()))
-        })));
+        });
         assert!(result.is_err());
         assert_eq!(core.db.list_hosts().unwrap().len(), 1);
         assert_eq!(core.db.get_host("existing").unwrap().name, "original");
@@ -1004,6 +1114,86 @@ mod tests {
         assert!(open_file(&h, hb, ct, &key).is_err());
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sudo_secret_sync_rotates_and_clears_without_metadata_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let device = |name: &str| {
+            let core = crate::Core::init(tmp.path().join(name)).unwrap();
+            core.vault.lock().create("test master password").unwrap();
+            core.backup.set_password("test sync password").unwrap();
+            core.backup.set_config(Some(shared.to_string_lossy().into()), false, name.into()).unwrap();
+            core
+        };
+        let pc = device("PC");
+        let laptop = device("Laptop");
+
+        let mut login = pc
+            .save_identity(
+                Identity {
+                    id: String::new(),
+                    name: "Test login".into(),
+                    username: "tester".into(),
+                    auth: AuthKind::Password,
+                    key_path: None,
+                    has_password: false,
+                    has_key: false,
+                    has_passphrase: false,
+                    has_sudo: false,
+                    updated_at: 0,
+                },
+                Some("test SSH password"),
+                None,
+                None,
+                Some("original test sudo"),
+            )
+            .unwrap();
+        // Model versions received from a device with a faster clock. The other identity
+        // stays newer than the login across both changes.
+        login.updated_at += 3_600_000;
+        pc.db.put_identity(&login).unwrap();
+        pc.db
+            .put_identity(&Identity {
+                id: "unrelated".into(),
+                name: "Unrelated login".into(),
+                updated_at: login.updated_at + 3_600_000,
+                ..login.clone()
+            })
+            .unwrap();
+        let mut server = host("server", "Server", 0);
+        server.identity_id = Some(login.id.clone());
+        pc.db.save_host(server).unwrap();
+        let sudo_id = login.secret_id("sudo");
+        pc.backup.sync_now(false).await.unwrap();
+        laptop.backup.sync_now(false).await.unwrap();
+        assert_eq!(laptop.vault.lock().get(&sudo_id).unwrap().unwrap().as_str(), "original test sudo");
+
+        laptop.sudo.set("server", true, Some("rotated test sudo".into()), true).unwrap();
+        laptop.backup.sync_now(false).await.unwrap();
+        pc.backup.sync_now(false).await.unwrap();
+        assert_eq!(pc.vault.lock().get(&sudo_id).unwrap().unwrap().as_str(), "rotated test sudo");
+        assert_eq!(pc.db.get_identity(&login.id).unwrap().name, "Test login");
+        assert!(!pc.sudo.enabled("server"));
+
+        let login = pc.db.get_identity(&login.id).unwrap();
+        pc.save_identity(login.clone(), None, None, None, Some("")).unwrap();
+        pc.backup.sync_now(false).await.unwrap();
+        laptop.backup.sync_now(false).await.unwrap();
+        pc.backup.sync_now(false).await.unwrap();
+        for core in [&pc, &laptop] {
+            let vault = core.vault.lock();
+            assert!(!vault.has(&sudo_id));
+            assert_eq!(vault.get(&login.secret_id("password")).unwrap().unwrap().as_str(), "test SSH password");
+        }
+
+        pc.delete_identity(&login.id).unwrap();
+        pc.backup.sync_now(false).await.unwrap();
+        laptop.backup.sync_now(false).await.unwrap();
+        assert!(laptop.db.get_identity(&login.id).is_err());
+        assert!(!laptop.vault.lock().has(&login.secret_id("password")));
+    }
+
     /// Two app instances ("PC" and "Laptop") sharing one sync folder, like Google Drive would.
     #[tokio::test(flavor = "multi_thread")]
     async fn pc_and_laptop_sync_through_a_folder() {
@@ -1060,29 +1250,38 @@ mod tests {
         let names: Vec<String> = pc.db.list_hosts().unwrap().into_iter().map(|h| h.name).collect();
         assert!(!names.contains(&"db".to_string()), "{names:?}");
 
-        // a database connection and its password travel too…
-        let conn = pc.db.save_db_connection(crate::db::tests::db_conn("shop prod")).unwrap();
-        pc.vault.lock().set(&conn.secret_id(), "db-secret").unwrap();
+        // Model backups from a faster clock and an unrelated connection with an even newer version.
+        let mut conn = pc.save_db_connection(crate::db::tests::db_conn("shop prod"), Some("db-secret")).unwrap();
+        conn.updated_at += 3_600_000;
+        pc.db.put_db_connection(&conn).unwrap();
+        let mut unrelated = pc.save_db_connection(crate::db::tests::db_conn("other db"), Some("other-secret")).unwrap();
+        unrelated.updated_at = conn.updated_at + 3_600_000;
+        pc.db.put_db_connection(&unrelated).unwrap();
         pc.backup.sync_now(false).await.unwrap();
         laptop.backup.sync_now(false).await.unwrap();
         assert_eq!(laptop.db.get_db_connection(&conn.id).unwrap().name, "shop prod");
         assert_eq!(laptop.vault.lock().get(&conn.secret_id()).unwrap().unwrap().as_str(), "db-secret");
-        // …a new password on one device reaches the other…
-        laptop.vault.lock().set(&conn.secret_id(), "rotated").unwrap();
-        let mut renamed = laptop.db.get_db_connection(&conn.id).unwrap();
-        renamed.name = "shop production".into();
-        laptop.db.save_db_connection(renamed).unwrap();
+        // Rotate the saved password without changing any connection details.
+        let settings = laptop.db.get_db_connection(&conn.id).unwrap();
+        laptop.save_db_connection(settings, Some("rotated")).unwrap();
         laptop.backup.sync_now(false).await.unwrap();
         pc.backup.sync_now(false).await.unwrap();
-        assert_eq!(pc.db.get_db_connection(&conn.id).unwrap().name, "shop production");
         assert_eq!(pc.vault.lock().get(&conn.secret_id()).unwrap().unwrap().as_str(), "rotated");
-        // …and deleting it removes it (and its password) on the other device
-        pc.db.delete_db_connection(&conn.id).unwrap();
-        pc.vault.lock().delete(&conn.secret_id()).unwrap();
+        // Removing only the password also syncs.
+        let settings = pc.db.get_db_connection(&conn.id).unwrap();
+        pc.save_db_connection(settings, Some("")).unwrap();
         pc.backup.sync_now(false).await.unwrap();
         laptop.backup.sync_now(false).await.unwrap();
-        assert!(laptop.db.get_db_connection(&conn.id).is_err());
         assert!(laptop.vault.lock().get(&conn.secret_id()).unwrap().is_none());
+        assert_eq!(laptop.db.get_db_connection(&conn.id).unwrap().name, "shop prod");
+
+        // Deleting the other connection removes both its metadata and its password.
+        assert!(laptop.vault.lock().has(&unrelated.secret_id()));
+        pc.delete_db_connection(&unrelated.id).unwrap();
+        pc.backup.sync_now(false).await.unwrap();
+        laptop.backup.sync_now(false).await.unwrap();
+        assert!(laptop.db.get_db_connection(&unrelated.id).is_err());
+        assert!(!laptop.vault.lock().has(&unrelated.secret_id()));
 
         // one file per device, nothing else left behind
         let mut files: Vec<String> = std::fs::read_dir(&shared)
@@ -1127,6 +1326,462 @@ mod tests {
         let (sum, _) = merge(&laptop, &p).unwrap();
         assert_eq!(sum.updated, 0);
         assert_eq!(laptop.get_db_connection("c1").unwrap().name, "renamed here");
+    }
+
+    #[test]
+    fn oversized_backup_does_not_replace_existing_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("previous.rookerybackup");
+        std::fs::write(&path, b"keep this backup").unwrap();
+        let too_large = vec![0; MAX_FILE as usize + 1];
+        assert!(write_atomic(&path, &too_large, None).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep this backup");
+    }
+
+    #[test]
+    fn backup_size_limit_includes_its_boundary() {
+        assert!(check_file_size(MAX_FILE - 1).is_ok());
+        assert!(check_file_size(MAX_FILE).is_ok());
+        assert!(check_file_size(MAX_FILE + 1).is_err());
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("too-large.rookerybackup");
+        File::create(&path).unwrap().set_len(MAX_FILE + 1).unwrap();
+        assert!(read_limited(&path).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "measures process memory with one test running"]
+    fn unchanged_peer_scan_uses_bounded_memory() {
+        fn proc_value(path: &str, key: &str) -> u64 {
+            std::fs::read_to_string(path).unwrap().lines()
+                .find_map(|line| line.strip_prefix(key)).unwrap()
+                .split_whitespace().next().unwrap().parse().unwrap()
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("sync");
+        std::fs::create_dir(&folder).unwrap();
+        let core = crate::Core::init(tmp.path().join("profile")).unwrap();
+        core.vault.lock().create("test master password").unwrap();
+        core.backup.set_password("test sync password").unwrap();
+        core.backup.set_config(None, false, "Test".into()).unwrap();
+        let cfg = core.backup.config().unwrap();
+        let own_path = folder.join(format!("rookery-test-{}.{EXTENSION}", &cfg.device_id[..8]));
+        File::create(own_path).unwrap();
+
+        // Seed the cache as if the peer had already merged. A sparse body keeps
+        // fixture setup from allocating a file-sized buffer or running decryption.
+        let path = folder.join("rookery-peer.rookerybackup");
+        let mut file = File::create(&path).unwrap();
+        let bytes = seal_file(b"fixture", &[0; 32], "fixture", "peer-id", "Peer").unwrap();
+        file.write_all(&bytes).unwrap();
+        file.set_len(MAX_FILE).unwrap();
+        let (header, _, _) = split_file(&bytes).unwrap();
+        let mut digest = Sha256::new();
+        std::io::copy(&mut File::open(&path).unwrap(), &mut digest).unwrap();
+        {
+            let mut state = core.backup.state.lock();
+            state.seen.insert(path, SeenPeer {
+                len: MAX_FILE,
+                digest: digest.finalize().into(),
+                peer: SyncPeer {
+                    device_id: header.device_id,
+                    device_name: header.device_name,
+                    written_at: header.created_at,
+                    error: None,
+                },
+            });
+            state.pushed = Some(core.db.data_revision().unwrap());
+        }
+
+        let rss = || proc_value("/proc/self/status", "VmRSS:");
+        let before_rss = rss();
+        let before_read = proc_value("/proc/thread-self/io", "rchar:");
+        let start = std::time::Instant::now();
+        let (result, peak_rss) = std::thread::scope(|scope| {
+            let (done, stop) = std::sync::mpsc::channel();
+            let sampler = scope.spawn(move || {
+                let mut peak = rss();
+                while stop.recv_timeout(Duration::from_millis(2))
+                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    peak = peak.max(rss());
+                }
+                peak.max(rss())
+            });
+            let result = core.backup.sync_inner(&folder, &cfg, false);
+            done.send(()).unwrap();
+            (result, sampler.join().unwrap())
+        });
+        let elapsed = start.elapsed();
+        let bytes_read = proc_value("/proc/thread-self/io", "rchar:") - before_read;
+        let extra_kib = peak_rss.saturating_sub(before_rss);
+        eprintln!("unchanged 64 MiB peer: {elapsed:?}, {extra_kib} KiB extra peak RSS, {bytes_read} bytes read");
+        assert!(result.unwrap().is_none());
+        let peers = core.backup.status().unwrap().peers;
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].device_id, "peer-id");
+        assert!(peers[0].error.is_none());
+        assert!(extra_kib < 16 * 1024, "unchanged scan retained a file-sized buffer");
+    }
+
+    #[test]
+    fn backup_publication_leaves_unrelated_staging_file_intact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("export.rookerybackup");
+        let other = path.with_extension("rookery-tmp");
+        std::fs::write(&path, b"old backup").unwrap();
+        std::fs::write(&other, b"other work").unwrap();
+        write_atomic(&path, b"new backup", None).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new backup");
+        assert_eq!(std::fs::read(&other).unwrap(), b"other work");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn sync_preserves_the_reason_when_an_existing_backup_cannot_be_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("device.rookerybackup");
+        // Sparse length triggers the read limit before allocating a payload.
+        File::create(&path).unwrap().set_len(MAX_FILE + 1).unwrap();
+        let error = write_atomic(&path, b"new", Some("device")).unwrap_err().to_string();
+        assert!(error.contains("too large"), "{error}");
+        assert!(!error.contains("Move the existing file"), "{error}");
+        assert_eq!(path.metadata().unwrap().len(), MAX_FILE + 1);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_retries_after_windows_reader_releases_the_destination() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("sync");
+        std::fs::create_dir(&folder).unwrap();
+        let core = crate::Core::init(tmp.path().join("app")).unwrap();
+        core.vault.lock().create("master password").unwrap();
+        core.backup.set_password("sync password").unwrap();
+        let cfg = core.backup.config().unwrap();
+        core.backup.sync_inner(&folder, &cfg, false).unwrap();
+        let path = std::fs::read_dir(&folder).unwrap().next().unwrap().unwrap().path();
+        let previous = std::fs::read(&path).unwrap();
+        // A reader can hold its file without sharing any access with other processes.
+        let reader = File::options().read(true).share_mode(0).open(&path).unwrap();
+
+        let error = core.backup.sync_inner(&folder, &cfg, true).unwrap_err().to_string();
+        assert!(error.contains("retry"), "{error}");
+        assert!(!error.contains("Move the existing file"), "{error}");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+
+        drop(reader);
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+        core.backup.sync_inner(&folder, &cfg, true).unwrap();
+        assert_ne!(std::fs::read(&path).unwrap(), previous);
+        assert!(core.backup.inspect_file(&path, None).is_ok());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn sync_preserves_same_device_backups_when_publication_fails_and_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("sync");
+        std::fs::create_dir(&folder).unwrap();
+        let core = crate::Core::init(tmp.path().join("app")).unwrap();
+        core.vault.lock().create("master password").unwrap();
+        core.backup.set_password("sync password").unwrap();
+        core.backup.set_config(None, false, "Before".into()).unwrap();
+        let before = core.backup.config().unwrap();
+        core.backup.sync_inner(&folder, &before, false).unwrap();
+        let previous = std::fs::read_dir(&folder).unwrap().next().unwrap().unwrap().path();
+        let archive = folder.join("rookery-manual.rookerybackup");
+        std::fs::copy(&previous, &archive).unwrap();
+        let original = std::fs::read(&previous).unwrap();
+
+        core.backup.set_config(None, false, "After".into()).unwrap();
+        let after = core.backup.config().unwrap();
+        let destination = folder.join(format!("rookery-after-{}.rookerybackup", &after.device_id[..8]));
+        std::fs::create_dir(&destination).unwrap();
+        assert!(core.backup.sync_inner(&folder, &after, true).is_err());
+        assert_eq!(std::fs::read(&previous).unwrap(), original);
+        assert_eq!(std::fs::read(&archive).unwrap(), original);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 3);
+
+        std::fs::remove_dir(&destination).unwrap();
+        core.backup.sync_inner(&folder, &after, true).unwrap();
+        assert_eq!(core.backup.inspect_file(&destination, None).unwrap().device_name, "After");
+        assert_eq!(std::fs::read(&previous).unwrap(), original);
+        assert_eq!(std::fs::read(&archive).unwrap(), original);
+    }
+
+    #[test]
+    fn sync_keeps_unrecognized_files_at_the_device_backup_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("sync");
+        std::fs::create_dir(&folder).unwrap();
+        let core = crate::Core::init(tmp.path().join("app")).unwrap();
+        core.vault.lock().create("master password").unwrap();
+        core.backup.set_password("sync password").unwrap();
+        let cfg = core.backup.config().unwrap();
+        let path = folder.join(format!("rookery-{}-{}.rookerybackup", slug(&cfg.device_name), &cfg.device_id[..8]));
+        let foreign = crate::Core::init(tmp.path().join("other-app")).unwrap();
+        foreign.vault.lock().create("other master password").unwrap();
+        let foreign_file = tmp.path().join("foreign.rookerybackup");
+        foreign.backup.export_file(&foreign_file, Some("sync password")).unwrap();
+        let foreign_bytes = std::fs::read(&foreign_file).unwrap();
+
+        for bytes in [b"unrecognized file".as_slice(), foreign_bytes.as_slice()] {
+            std::fs::write(&path, bytes).unwrap();
+            let error = core.backup.sync_inner(&folder, &cfg, true).unwrap_err();
+            assert!(error.to_string().contains("nothing was replaced"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        }
+
+        std::fs::rename(&path, folder.join("rookery-preserved.rookerybackup")).unwrap();
+        core.backup.sync_inner(&folder, &cfg, false).unwrap();
+        core.backup.set_password("rotated sync password").unwrap();
+        core.backup.sync_inner(&folder, &cfg, false).unwrap();
+        assert!(core.backup.inspect_file(&path, Some("rotated sync password")).is_ok());
+        assert_eq!(std::fs::read(folder.join("rookery-preserved.rookerybackup")).unwrap(), foreign_bytes);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn independent_sync_folders_merge_replaced_peer_file_and_preserve_conflict_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let device = |name: &str| {
+            let folder = tmp.path().join(format!("{name}-cloud"));
+            std::fs::create_dir(&folder).unwrap();
+            let core = crate::Core::init(tmp.path().join(name)).unwrap();
+            core.vault.lock().create("test master password").unwrap();
+            core.backup.set_password("test sync password").unwrap();
+            core.backup.set_config(Some(folder.to_string_lossy().into()), false, name.into()).unwrap();
+            (core, folder)
+        };
+        let (pc, pc_cloud) = device("PC");
+        let (laptop, laptop_cloud) = device("Laptop");
+        let key = "sync.test.theme";
+        let set_theme = |value: &str, updated_at| {
+            pc.db.put_setting(&SettingRecord { key: key.into(), value: value.into(), updated_at }).unwrap();
+        };
+
+        set_theme("blue", 10);
+        pc.backup.sync_now(false).await.unwrap();
+        let pc_file = std::fs::read_dir(&pc_cloud).unwrap().next().unwrap().unwrap().path();
+        let peer_file = laptop_cloud.join(pc_file.file_name().unwrap());
+        std::fs::copy(&pc_file, &peer_file).unwrap();
+        let modified = std::fs::metadata(&peer_file).unwrap().modified().unwrap();
+        let initial = std::fs::read(&peer_file).unwrap();
+        laptop.db.set_setting("sync.test.shortcut", &"laptop-only").unwrap();
+        laptop.backup.sync_now(false).await.unwrap();
+        assert_eq!(laptop.db.get_setting::<String>(key).unwrap().as_deref(), Some("blue"));
+        let cfg = laptop.backup.config().unwrap();
+        assert!(laptop.backup.sync_inner(&laptop_cloud, &cfg, false).unwrap().is_none());
+
+        // A failed read of a peer payload must clear its previously merged digest.
+        let replace_peer = |bytes: &[u8]| {
+            std::fs::write(&peer_file, bytes).unwrap();
+            File::options().write(true).open(&peer_file).unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+            assert_eq!(std::fs::metadata(&peer_file).unwrap().modified().unwrap(), modified);
+        };
+        let mut damaged = initial.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        replace_peer(&damaged);
+        let status = laptop.backup.sync_now(false).await.unwrap();
+        assert_eq!(status.peers[0].error.as_deref(), Some("uses a different sync password"));
+        replace_peer(&initial);
+        assert!(laptop.backup.sync_inner(&laptop_cloud, &cfg, false).unwrap().is_some());
+        assert!(laptop.backup.status().unwrap().peers[0].error.is_none());
+
+        let laptop_file = std::fs::read_dir(&laptop_cloud).unwrap().map(|entry| entry.unwrap().path())
+            .find(|path| path != &peer_file).unwrap();
+        let laptop_publication = std::fs::read(&laptop_file).unwrap();
+
+        set_theme("pink", 20);
+        pc.backup.sync_now(false).await.unwrap();
+        let replacement = std::fs::read(&pc_file).unwrap();
+        assert_eq!(initial.len(), replacement.len(), "fixture must keep the backup file size");
+        assert_ne!(initial, replacement);
+
+        // Model a cloud client retaining the older version under a conflict name,
+        // then delivering a same-size update with the original timestamp.
+        let conflict_name = format!("{} (conflicted copy).{EXTENSION}", pc_file.file_stem().unwrap().to_string_lossy());
+        let laptop_conflict = laptop_cloud.join(&conflict_name);
+        let pc_conflict = pc_cloud.join(&conflict_name);
+        std::fs::rename(&peer_file, &laptop_conflict).unwrap();
+        std::fs::copy(&laptop_conflict, &pc_conflict).unwrap();
+        replace_peer(&replacement);
+
+        let status = laptop.backup.sync_now(false).await.unwrap();
+        assert_eq!(laptop.db.get_setting::<String>(key).unwrap().as_deref(), Some("pink"));
+        assert_eq!(status.peers.len(), 2);
+        assert!(status.peers.iter().all(|peer| peer.device_name == "PC" && peer.error.is_none()));
+
+        let laptop_on_pc = pc_cloud.join(laptop_file.file_name().unwrap());
+        std::fs::write(&laptop_on_pc, &laptop_publication).unwrap();
+        let status = pc.backup.sync_now(true).await.unwrap();
+        assert_eq!(status.peers.len(), 1);
+        assert_eq!(status.peers[0].device_name, "Laptop");
+        assert_eq!(pc.db.get_setting::<String>(key).unwrap().as_deref(), Some("pink"));
+        assert_eq!(pc.db.get_setting::<String>("sync.test.shortcut").unwrap().as_deref(), Some("laptop-only"));
+        assert_eq!(std::fs::read(&laptop_conflict).unwrap(), initial);
+        assert_eq!(std::fs::read(&pc_conflict).unwrap(), initial);
+        assert_eq!(std::fs::read(&peer_file).unwrap(), replacement);
+        assert_eq!(std::fs::read(&laptop_on_pc).unwrap(), laptop_publication);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires a disposable loopback rclone fixture"]
+    async fn sync_recovers_rclone_conflict_copies_and_retries_a_foreign_destination() {
+        use std::process::{Child, Command, Stdio};
+        use std::time::UNIX_EPOCH;
+
+        struct Server(Child);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let rclone = PathBuf::from(std::env::var_os("ROOKERY_TEST_RCLONE").expect("set ROOKERY_TEST_RCLONE"));
+        assert!(rclone.is_absolute());
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = tmp.path().join("cloud.sock");
+        let command = |name: &str| {
+            let mut cmd = Command::new(&rclone);
+            cmd.env_clear()
+                .env("TMPDIR", tmp.path())
+                .arg("--cache-dir").arg(tmp.path().join(name));
+            cmd
+        };
+        let storage = tmp.path().join("storage");
+        std::fs::create_dir(&storage).unwrap();
+        let mut server = Server(command("server-cache").args([
+            "--config", "/dev/null", "serve", "webdav",
+        ]).arg(&storage).args([
+            "--addr", &format!("unix://{}", socket.display()), "--dir-cache-time", "0", "--poll-interval", "0",
+        ]).stdout(Stdio::null()).spawn().unwrap());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !socket.exists() {
+            assert!(server.0.try_wait().unwrap().is_none(), "WebDAV fixture exited");
+            assert!(std::time::Instant::now() < deadline, "WebDAV fixture did not start");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let config = tmp.path().join("rclone.conf");
+        std::fs::write(&config, format!(
+            "[fixture]\ntype = webdav\nurl = http://localhost/\nunix_socket = {}\nvendor = rclone\n",
+            socket.display(),
+        )).unwrap();
+        let device = |name: &str| {
+            let folder = tmp.path().join(format!("{name}-sync"));
+            std::fs::create_dir(&folder).unwrap();
+            let core = crate::Core::init(tmp.path().join(name)).unwrap();
+            core.vault.lock().create("test master password").unwrap();
+            core.backup.set_password("test sync password").unwrap();
+            core.backup.set_config(Some(folder.to_string_lossy().into()), false, name.into()).unwrap();
+            (core, folder)
+        };
+        let bisync = |folder: &Path, name: &str, first: bool| {
+            let mut client = command(&format!("{name}-cache"));
+            client.arg("--config").arg(&config).arg("bisync").arg(folder)
+                .args(["fixture:", "--workdir"]).arg(tmp.path().join(format!("{name}-state")))
+                .args(["--compare", "size,modtime", "--contimeout", "2s", "--timeout", "3s", "--retries", "1", "--low-level-retries", "1"]);
+            if first {
+                client.arg("--resync");
+            }
+            let result = client.output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        };
+        let set_modified = |path: &Path, seconds: u64| {
+            File::options().write(true).open(path).unwrap().set_times(
+                std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + seconds)),
+            ).unwrap();
+        };
+        let (left, left_folder) = device("Left");
+        let (right, right_folder) = device("Right");
+        let theme = "sync.test.theme";
+        let set_theme = |value: &str, updated_at| {
+            left.db.put_setting(&SettingRecord { key: theme.into(), value: value.into(), updated_at }).unwrap();
+        };
+
+        set_theme("blue", 10);
+        left.backup.sync_now(false).await.unwrap();
+        let canonical = std::fs::read_dir(&left_folder).unwrap().next().unwrap().unwrap().path();
+        let peer = right_folder.join(canonical.file_name().unwrap());
+        set_modified(&canonical, 0);
+        // A stable entry keeps rclone's all-files-changed safety check active.
+        std::fs::write(left_folder.join("fixture-marker"), b"disposable").unwrap();
+        bisync(&left_folder, "left", true);
+        bisync(&right_folder, "right", true);
+
+        right.backup.sync_now(false).await.unwrap();
+        assert_eq!(right.db.get_setting::<String>(theme).unwrap().as_deref(), Some("blue"));
+        let foreign = tmp.path().join("foreign.rookerybackup");
+        right.backup.export_file(&foreign, None).unwrap();
+        let foreign_bytes = std::fs::read(&foreign).unwrap();
+
+        // Right is offline when left publishes. Right receives a foreign copy
+        // under the same name and both clients later deliver their changes.
+        set_theme("pink", 20);
+        left.backup.sync_now(false).await.unwrap();
+        set_modified(&canonical, 5);
+        let newest = std::fs::read(&canonical).unwrap();
+        std::fs::copy(&foreign, &peer).unwrap();
+        set_modified(&peer, 10);
+        bisync(&left_folder, "left", false);
+        bisync(&right_folder, "right", false);
+        assert!(!peer.exists(), "rclone should preserve both conflicts under new names");
+        let conflict = |suffix| peer.with_extension(format!("{EXTENSION}.{suffix}"));
+        assert_eq!(std::fs::read(conflict("conflict1")).unwrap(), foreign_bytes);
+        assert_eq!(std::fs::read(conflict("conflict2")).unwrap(), newest);
+
+        right.backup.sync_now(false).await.unwrap();
+        assert_eq!(right.db.get_setting::<String>(theme).unwrap().as_deref(), Some("pink"));
+        assert_eq!(std::fs::read(conflict("conflict2")).unwrap(), newest);
+
+        // Recreate the original name with the foreign file and deliver it.
+        std::fs::copy(&foreign, &peer).unwrap();
+        set_modified(&peer, 15);
+        bisync(&right_folder, "right", false);
+        bisync(&left_folder, "left", false);
+        assert_eq!(std::fs::read(&canonical).unwrap(), foreign_bytes);
+        let error = left.backup.sync_now(true).await.unwrap_err();
+        assert!(error.to_string().contains("nothing was replaced"), "{error}");
+        assert_eq!(std::fs::read(&canonical).unwrap(), foreign_bytes);
+
+        let preserved = left_folder.join(format!("rookery-preserved.{EXTENSION}"));
+        std::fs::rename(&canonical, &preserved).unwrap();
+        left.backup.sync_now(true).await.unwrap();
+        assert_ne!(std::fs::read(&canonical).unwrap(), foreign_bytes);
+        assert_eq!(std::fs::read(&preserved).unwrap(), foreign_bytes);
+        bisync(&left_folder, "left", false);
+        bisync(&right_folder, "right", false);
+        assert_eq!(std::fs::read(&peer).unwrap(), std::fs::read(&canonical).unwrap());
+        assert_eq!(std::fs::read(right_folder.join(preserved.file_name().unwrap())).unwrap(), foreign_bytes);
+    }
+
+    #[test]
+    fn sync_backup_names_accept_numbered_rclone_conflict_copies() {
+        for valid in [
+            "rookery-device.rookerybackup",
+            "rookery-device (conflicted copy).rookerybackup",
+            "rookery-device.rookerybackup.conflict12",
+        ] {
+            assert!(is_sync_backup_name(valid), "{valid}");
+        }
+        for unrelated in [
+            "other-device.rookerybackup.conflict1",
+            "rookery-device.rookerybackup.conflict",
+            "rookery-device.rookerybackup.conflict-notes",
+            "rookery-device.rookerybackup.tmp",
+        ] {
+            assert!(!is_sync_backup_name(unrelated), "{unrelated}");
+        }
     }
 
     #[test]

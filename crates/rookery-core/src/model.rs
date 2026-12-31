@@ -24,6 +24,16 @@ pub enum EnvLabel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
 #[ts(export, export_to = "../../../apps/desktop/src/ipc/bindings/")]
 #[serde(rename_all = "snake_case")]
+pub enum TerminalMode {
+    #[default]
+    Standard,
+    Automatic,
+    Persistent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[ts(export, export_to = "../../../apps/desktop/src/ipc/bindings/")]
+#[serde(rename_all = "snake_case")]
 pub enum StartView {
     #[default]
     Terminal,
@@ -130,6 +140,10 @@ pub struct Host {
     pub auto_reconnect: bool,
     #[serde(default = "default_keepalive")]
     pub keepalive_s: u32,
+    #[serde(default)]
+    pub terminal_mode: TerminalMode,
+    #[serde(default = "default_true")]
+    pub restore_terminals: bool,
     #[serde(default)]
     pub log_session: bool,
     #[serde(default)]
@@ -373,7 +387,19 @@ pub struct SessionInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../../apps/desktop/src/ipc/bindings/")]
+pub struct TmuxSession {
+    pub id: String,
+    pub name: String,
+    pub attached: bool,
+    pub cwd: String,
+    pub created: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/desktop/src/ipc/bindings/")]
 pub struct TermOpen {
+    #[serde(default)]
+    pub tmux_id: Option<String>,
     pub host_id: String,
     pub cols: u16,
     pub rows: u16,

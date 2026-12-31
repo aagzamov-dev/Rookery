@@ -22,6 +22,7 @@ import { shellQuote } from "../files/quote";
 import { terminalRegistry } from "../server-tab/terminal/registry";
 
 type Act = "start" | "stop" | "restart" | "kill" | "remove";
+const noContainers: Container[] = [];
 
 /**
  * Loads on first open (docker ps), then updates only from `docker events`.
@@ -39,25 +40,34 @@ export function DockerView({ hostId, visible: active = true, disconnected = fals
   const [tab, setTab] = useState<DockerTab>("containers");
   const remote = hostId !== COMPUTER_ID;
 
-  const containers = d?.containers ?? [];
+  const containers = d?.containers ?? noContainers;
   const f = q.trim().toLowerCase();
+  const { running, problemCount } = useMemo(() => {
+    let running = 0;
+    let problemCount = 0;
+    for (const container of containers) {
+      if (container.state === "running") running++;
+      if (isProblem(container)) problemCount++;
+    }
+    return { running, problemCount };
+  }, [containers]);
+
   // The Problems toggle hides once no container is a problem (e.g. after a restart),
   // so the filter must switch off with it or every row stays hidden with no way back.
-  const onlyProblems = problems && containers.some(isProblem);
-  const visible = containers.filter(
-    (c) => (!onlyProblems || isProblem(c)) && (!f || c.name.toLowerCase().includes(f) || c.image.toLowerCase().includes(f) || (c.project ?? "").toLowerCase().includes(f)),
-  );
+  const onlyProblems = problems && problemCount > 0;
   const groups = useMemo(() => {
     const m = new Map<string, Container[]>();
-    for (const c of visible) {
+    for (const c of containers) {
+      if (onlyProblems && !isProblem(c)) continue;
+      if (f && !c.name.toLowerCase().includes(f) && !c.image.toLowerCase().includes(f) && !(c.project ?? "").toLowerCase().includes(f)) continue;
       const k = c.project ?? "";
-      m.set(k, [...(m.get(k) ?? []), c]);
+      const group = m.get(k);
+      if (group) group.push(c);
+      else m.set(k, [c]);
     }
     return [...m.entries()].sort(([a], [b]) => (a === "" ? 1 : b === "" ? -1 : a.localeCompare(b)));
-  }, [visible]);
+  }, [containers, f, onlyProblems]);
 
-  const running = containers.filter((c) => c.state === "running").length;
-  const problemCount = containers.filter(isProblem).length;
   const selected = containers.find((c) => c.id === d?.selected) ?? null;
   const prod = host?.env_label === "prod";
 
@@ -214,8 +224,8 @@ export function DockerView({ hostId, visible: active = true, disconnected = fals
                   <span className="text-muted">{project ? "compose" : ""} · {list.length}</span>
                 </div>
                 {list.map((c) => {
-                  const st = statsFor(d, c);
                   const run = c.state === "running";
+                  const st = run ? statsFor(d, c) : undefined;
                   const b = busy[c.id];
                   return (
                     <div
@@ -274,7 +284,7 @@ export function DockerView({ hostId, visible: active = true, disconnected = fals
               </div>
             ))}
             {containers.length === 0 && <div className="px-4 py-6 text-center text-muted">No containers.</div>}
-            {containers.length > 0 && visible.length === 0 && (
+            {containers.length > 0 && groups.length === 0 && (
               <div className="px-4 py-6 text-center text-muted">
                 No containers match{onlyProblems ? " the Problems filter" : ""}{f ? ` “${q.trim()}”` : ""}.{" "}
                 <button

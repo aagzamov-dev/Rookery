@@ -68,6 +68,7 @@ struct Runner<'a> {
     sudo: &'a Sudo,
     host_id: &'a str,
     lease: Option<crate::ssh::Lease>,
+    local_endpoint: Option<&'a str>,
 }
 
 /// Output of one docker call. Remote: stdout and stderr together.
@@ -79,14 +80,14 @@ struct Out {
 impl<'a> Runner<'a> {
     async fn new(conns: &'a ConnectionManager, sudo: &'a Sudo, host_id: &'a str) -> Result<Runner<'a>> {
         let lease = if host_id == crate::computer::ID { None } else { Some(conns.acquire(host_id).await?) };
-        Ok(Self { sudo, host_id, lease })
+        Ok(Self { sudo, host_id, lease, local_endpoint: None })
     }
 
     async fn run(&self, args: &[&str], seconds: u64) -> Result<Out> {
         match &self.lease {
             None => {
-                let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-                Ok(match crate::computer::run_output("docker", &args, None, seconds, false).await {
+                let endpoint = self.local_endpoint.map_or_else(crate::computer::docker_endpoint, str::to_owned);
+                Ok(match crate::computer::run_docker_at(&endpoint, args, seconds, false, None).await {
                     Ok(text) => Out { text, ok: true },
                     Err(e) => Out { text: e.to_string(), ok: false },
                 })
@@ -94,7 +95,11 @@ impl<'a> Runner<'a> {
             Some(lease) => {
                 let h = lease.handle().await?;
                 let cmd = args.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" ");
-                let out = self.sudo.exec_docker(&h, self.host_id, &cmd, Duration::from_secs(seconds)).await?;
+                let reply = self.sudo.exec_docker(&h, self.host_id, &cmd, Duration::from_secs(seconds)).await;
+                let out = match args {
+                    ["rmi", ..] | ["image", "prune", ..] => crate::ssh::action_reply(reply)?,
+                    _ => reply?,
+                };
                 Ok(Out { ok: out.exit == Some(0), text: out.stdout })
             }
         }
@@ -135,6 +140,15 @@ pub(crate) fn clean_message(text: &str) -> String {
 
 pub async fn list(conns: &ConnectionManager, sudo: &Sudo, host_id: &str) -> Result<Vec<DockerImage>> {
     let r = Runner::new(conns, sudo, host_id).await?;
+    list_images(&r).await
+}
+
+pub(crate) async fn list_local(sudo: &Sudo, endpoint: &str) -> Result<Vec<DockerImage>> {
+    let r = Runner { sudo, host_id: crate::computer::ID, lease: None, local_endpoint: Some(endpoint) };
+    list_images(&r).await
+}
+
+async fn list_images(r: &Runner<'_>) -> Result<Vec<DockerImage>> {
     let ls = r.strict(&["image", "ls", "--no-trunc", "--format", "{{json .}}"], 30).await?;
     let rows = parse_image_ls(&ls);
     if rows.is_empty() {

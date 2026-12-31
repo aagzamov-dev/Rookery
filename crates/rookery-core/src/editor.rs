@@ -2,22 +2,24 @@
 //! change, yours or someone else's.
 //!
 //! - Opening remembers the file's version (size, mtime, SHA-256 of the bytes).
-//! - Saving reads the file again first: a different SHA-256 means someone changed it, and
-//!   nothing is written (the UI shows a three-way merge).
+//! - Saving checks the current file and rechecks before writing. A different SHA-256
+//!   opens a three-way merge.
 //! - The server's version is copied to a local backup before anything is written.
 //! - Writing: own file → temp file + one `mv -f` (atomic); someone else's writable file →
 //!   in place (owner / permissions stay); not writable → "Save with sudo" (`sudo cp` from a
 //!   private temp file; the password is the only thing on sudo's stdin).
-//! - The result is read back and must match what was saved.
+//! - The result is read back, including after an uncertain move reply. A lost reply never
+//!   triggers an in-place write.
 //! - File contents are never logged.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use russh_sftp::protocol::{FileAttributes, OpenFlags};
+use russh_sftp::client::error::Error as SftpError;
+use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,7 +28,7 @@ use zeroize::Zeroizing;
 
 use crate::db::Db;
 use crate::sftp::{Conn, Sftp};
-use crate::ssh::{exec, exec_with_input};
+use crate::ssh::{exec, exec_with_input, ExecOutput};
 use crate::sudo::{self, Sudo};
 use crate::terminal::shell_quote;
 use crate::{new_id, now_ms, Error, Result};
@@ -53,6 +55,9 @@ pub struct FileVersion {
     pub mtime: i64,
     pub sha256: String,
 }
+
+// A deleted conflict carries this version back when the user confirms recreating the file.
+const MISSING_VERSION: FileVersion = FileVersion { size: 0, mtime: 0, sha256: String::new() };
 
 /// The cheap "did it change?" check (no content read).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
@@ -105,7 +110,7 @@ pub enum SaveMode {
     Normal,
     /// Same, written with sudo (after "Permission denied").
     Sudo,
-    /// Replace whatever is there now (merge view → "Overwrite theirs", confirmed twice).
+    /// Replace the version confirmed in the merge view, or recreate a confirmed missing file.
     Overwrite,
 }
 
@@ -115,7 +120,7 @@ pub enum SaveMode {
 pub enum SaveOutcome {
     /// `method` = atomic | in_place | sudo
     Saved { version: FileVersion, method: String },
-    /// The file changed on the server since `base`: nothing was written.
+    /// The file changed on the server and needs a merge before another write.
     Conflict {
         /// Its current text (`\n` line ends); empty when it was deleted.
         theirs: String,
@@ -226,6 +231,45 @@ fn parent_and_name(path: &str) -> (&str, &str) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum AtomicMove {
+    Published,
+    Ineligible,
+    Conflict,
+    Uncertain,
+}
+
+fn atomic_move_command(tmp: &str, path: &str, expected: &str) -> String {
+    // Only the preflight can permit an in-place write. A failed move has its own exit code.
+    let script = r#"
+ineligible() { echo rookery-ineligible; exit 40; }
+conflict() { echo rookery-conflict; exit 41; }
+[ ! -L "$2" ] && [ -f "$2" ] || conflict
+d=$(stat -c '%h:%u:%g:%a' -- "$2") || ineligible
+t=$(stat -c '%h:%u:%g:%a' -- "$1") || ineligible
+case "$t" in 1:*) ;; *) ineligible ;; esac
+[ "$d" = "$t" ] || ineligible
+command -v sha256sum >/dev/null 2>&1 || ineligible
+digest=$(sha256sum < "$2") || conflict
+[ "${digest%% *}" = "$3" ] || conflict
+mv -fT -- "$1" "$2" || exit 1
+"#;
+    format!("sh -c {} rookery-move {} {} {}", shell_quote(script), shell_quote(tmp), shell_quote(path), shell_quote(expected))
+}
+
+fn atomic_move_status(reply: Result<ExecOutput>) -> AtomicMove {
+    match reply {
+        Ok(o) if o.exit == Some(0) => AtomicMove::Published,
+        Ok(o) if o.exit == Some(40) && o.stdout.trim() == "rookery-ineligible" => AtomicMove::Ineligible,
+        Ok(o) if o.exit == Some(41) && o.stdout.trim() == "rookery-conflict" => AtomicMove::Conflict,
+        _ => AtomicMove::Uncertain,
+    }
+}
+
+fn sftp_missing(error: &SftpError) -> bool {
+    matches!(error, SftpError::Status(status) if status.status_code == StatusCode::NoSuchFile)
+}
+
 fn is_denied(e: &impl std::fmt::Display) -> bool {
     let m = e.to_string().to_ascii_lowercase();
     m.contains("permission") || m.contains("denied")
@@ -301,6 +345,70 @@ fn parse_sudo_read(out: &str) -> Result<Option<SudoRead>> {
 
 // ------------------------------------------------------------------ engine
 
+struct RemoteSnapshot {
+    bytes: Vec<u8>,
+    attrs: Option<FileAttributes>,
+    version: FileVersion,
+}
+
+impl RemoteSnapshot {
+    fn new(bytes: Vec<u8>, attrs: Option<FileAttributes>, mtime: i64) -> Self {
+        let version = FileVersion { size: bytes.len() as u64, mtime, sha256: sha256_hex(&bytes) };
+        Self { bytes, attrs, version }
+    }
+
+    fn saved(self, method: &str) -> SaveOutcome {
+        SaveOutcome::Saved { version: self.version, method: method.into() }
+    }
+}
+
+fn snapshot_hash(snapshot: Option<&RemoteSnapshot>) -> Option<&str> {
+    snapshot.map(|s| s.version.sha256.as_str())
+}
+
+fn matches_save_base(current: Option<&FileVersion>, base: &FileVersion, mode: SaveMode) -> bool {
+    match (mode, current) {
+        (SaveMode::Overwrite, Some(version)) => version == base,
+        (SaveMode::Overwrite, None) => base == &MISSING_VERSION,
+        (_, Some(version)) => version.sha256 == base.sha256,
+        (_, None) => false,
+    }
+}
+
+fn remote_conflict(snapshot: Option<RemoteSnapshot>) -> Result<SaveOutcome> {
+    match snapshot {
+        Some(s) => Ok(SaveOutcome::Conflict {
+            theirs: decode(&s.bytes).map_err(Error::Other)?.text,
+            theirs_version: s.version,
+            deleted: false,
+        }),
+        None => Ok(SaveOutcome::Conflict {
+            theirs: String::new(),
+            theirs_version: MISSING_VERSION,
+            deleted: true,
+        }),
+    }
+}
+
+fn reconcile_remote_save(
+    current: Option<&RemoteSnapshot>,
+    latest: Result<Option<RemoteSnapshot>>,
+    new_bytes: &[u8],
+    method: &str,
+) -> Result<SaveOutcome> {
+    let unverified = || Error::Other("Could not verify the remote save. Your draft and the previous backup are retained. Reload and compare before trying again.".into());
+    let latest = match latest.map_err(|_| unverified())? {
+        Some(s) if s.bytes == new_bytes => return Ok(s.saved(method)),
+        snapshot => snapshot,
+    };
+    if snapshot_hash(current) != snapshot_hash(latest.as_ref()) {
+        return remote_conflict(latest);
+    }
+    Err(unverified())
+}
+
+type SaveLocks = HashMap<(String, String), Weak<tokio::sync::Mutex<()>>>;
+
 pub struct Editor {
     sftp: Arc<Sftp>,
     db: Arc<Db>,
@@ -308,11 +416,24 @@ pub struct Editor {
     store: Backups,
     /// The login's uid per host (`id -u`), to know whether we own a file.
     uids: Mutex<HashMap<String, u32>>,
+    save_locks: Mutex<SaveLocks>,
 }
 
 impl Editor {
     pub fn new(sftp: Arc<Sftp>, db: Arc<Db>, sudo: Arc<Sudo>, backups_dir: PathBuf) -> Self {
-        Self { sftp, db, sudo, store: Backups::new(backups_dir), uids: Mutex::new(HashMap::new()) }
+        Self { sftp, db, sudo, store: Backups::new(backups_dir), uids: Mutex::new(HashMap::new()), save_locks: Mutex::new(HashMap::new()) }
+    }
+
+    fn save_lock(&self, host_id: &str, path: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.save_locks.lock();
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let entry = locks.entry((host_id.to_string(), path.to_string())).or_default();
+        if let Some(lock) = entry.upgrade() {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        *entry = Arc::downgrade(&lock);
+        lock
     }
 
     async fn uid(&self, host_id: &str) -> Option<u32> {
@@ -339,8 +460,14 @@ impl Editor {
 
     async fn read_all(&self, host_id: &str, path: &str) -> Result<(Vec<u8>, FileAttributes)> {
         let c = self.sftp.conn(host_id).await?;
-        let r = c.s.metadata(path).await;
+        let r = c.s.symlink_metadata(path).await;
+        if r.as_ref().is_err_and(sftp_missing) {
+            return Err(Error::NotFound(path.to_string()));
+        }
         let meta = self.sftp.on_err(host_id, r).await?;
+        if meta.file_type().is_symlink() {
+            return Err(Error::Other("The remote file became a symbolic link. Reopen it before saving.".into()));
+        }
         if meta.is_dir() {
             return Err(Error::Other("that is a folder, not a file".into()));
         }
@@ -350,7 +477,11 @@ impl Editor {
                 VIEW_MAX / 1024 / 1024
             )));
         }
-        let f = c.s.open(path).await.map_err(|e| Error::Other(format!("cannot open {path}: {e}")))?;
+        let r = c.s.open(path).await;
+        if r.as_ref().is_err_and(sftp_missing) {
+            return Err(Error::NotFound(path.to_string()));
+        }
+        let f = self.sftp.on_err(host_id, r).await?;
         let mut data = Vec::new();
         f.take(VIEW_MAX + 1).read_to_end(&mut data).await?;
         if data.len() as u64 > VIEW_MAX { return Err(Error::Other("file is larger than 20 MB; download it or use Database → Import for a database dump".into())); }
@@ -404,124 +535,124 @@ impl Editor {
     /// Save `content` to `real_path` (see the module docs for the rules).
     pub async fn save(&self, host_id: &str, real_path: &str, content: &str, eol: Eol, bom: bool, base: &FileVersion, mode: SaveMode, confirmed: bool) -> Result<SaveOutcome> {
         crate::git::require_confirmation(&self.db, host_id, confirmed)?;
+        if mode == SaveMode::Overwrite && !confirmed {
+            return Err(Error::Other("Confirm overwriting the remote file first.".into()));
+        }
         let path = clean_path(real_path)?;
         let new_bytes = encode(content, eol, bom);
         if new_bytes.len() as u64 > EDIT_MAX {
             return Err(Error::Other(format!("the text is larger than {} MB; it is not saved", EDIT_MAX / 1024 / 1024)));
         }
 
-        // 1. What is on the server now? (A file only root can read: with sudo, or ask for it.)
-        let current = match self.read_all(host_id, &path).await {
-            Ok((bytes, meta)) => Some((bytes, Some(meta))),
-            Err(Error::Ssh(m)) if is_missing(&m) => None,
-            Err(e) if is_missing(&e) => None,
-            Err(e) if is_denied(&e) && mode == SaveMode::Sudo => self.read_sudo(host_id, &path).await?.map(|r| (r.bytes, None)),
-            Err(e) if is_denied(&e) => {
+        let lock = self.save_lock(host_id, &path);
+        let _saving = lock.lock().await;
+        let sudo = mode == SaveMode::Sudo;
+        let current = match self.remote_snapshot(host_id, &path, sudo).await {
+            Err(e) if !sudo && base != &MISSING_VERSION && is_denied(&e) => {
                 return Ok(SaveOutcome::NeedsSudo { message: format!("Permission denied: your login cannot read {path}.") });
             }
-            Err(e) => return Err(e),
+            snapshot => snapshot?,
         };
-        let current_mtime = |meta: &Option<FileAttributes>| meta.as_ref().and_then(|m| m.mtime).unwrap_or(0) as i64;
-        // Already exactly this text (e.g. someone saved the same change): nothing to write.
-        if let Some((bytes, meta)) = &current {
-            if sha256_hex(bytes) == sha256_hex(&new_bytes) {
-                return Ok(SaveOutcome::Saved {
-                    version: FileVersion { size: bytes.len() as u64, mtime: current_mtime(meta), sha256: sha256_hex(bytes) },
-                    method: "unchanged".into(),
-                });
-            }
+        let current = match current {
+            Some(s) if s.bytes == new_bytes => return Ok(s.saved("unchanged")),
+            snapshot => snapshot,
+        };
+        if !matches_save_base(current.as_ref().map(|s| &s.version), base, mode) {
+            return remote_conflict(current);
         }
-        if mode != SaveMode::Overwrite {
-            match &current {
-                None => {
-                    return Ok(SaveOutcome::Conflict { theirs: String::new(), theirs_version: FileVersion { size: 0, mtime: 0, sha256: String::new() }, deleted: true });
+
+        // Keep the observed version on this PC before attempting to publish.
+        if let Some(s) = &current {
+            self.store.add(host_id, &path, &s.bytes).map_err(|e| Error::Other(format!("could not make the backup, nothing was saved: {e}")))?;
+        }
+        let current = current.as_ref();
+        if sudo {
+            if let Some(outcome) = self.write_sudo(host_id, &path, &new_bytes, current).await? {
+                return Ok(outcome);
+            }
+            return reconcile_remote_save(current, self.remote_snapshot(host_id, &path, true).await, &new_bytes, "sudo");
+        }
+
+        if let Some((snapshot, orig)) = current.and_then(|s| s.attrs.as_ref().map(|orig| (s, orig))) {
+            if orig.uid.is_some() && orig.uid == self.uid(host_id).await {
+                let c = self.sftp.conn(host_id).await?;
+                let moved = self.write_atomic(&c, &path, &new_bytes, orig, &snapshot.version.sha256).await?;
+                if moved != AtomicMove::Ineligible {
+                    return reconcile_remote_save(current, self.remote_snapshot(host_id, &path, false).await, &new_bytes, "atomic");
                 }
-                Some((bytes, meta)) if sha256_hex(bytes) != base.sha256 => {
-                    let theirs = decode(bytes).map(|d| d.text).map_err(Error::Other)?;
-                    return Ok(SaveOutcome::Conflict {
-                        theirs,
-                        theirs_version: FileVersion { size: bytes.len() as u64, mtime: current_mtime(meta), sha256: sha256_hex(bytes) },
-                        deleted: false,
-                    });
-                }
-                _ => {}
             }
         }
 
-        // 2. Keep the server's version on this PC first. No backup, no write.
-        if let Some((bytes, _)) = &current {
-            self.store.add(host_id, &path, bytes).map_err(|e| Error::Other(format!("could not make the backup, nothing was saved: {e}")))?;
+        let c = self.sftp.conn(host_id).await?;
+        if let Some(outcome) = self.check_before_write(host_id, &path, current, &new_bytes, false).await? {
+            return Ok(outcome);
         }
-
-        // 3. Write.
-        let orig = current.as_ref().and_then(|(_, m)| m.clone());
-        let owned = match (orig.as_ref().and_then(|m| m.uid), self.uid(host_id).await) {
-            (Some(file), Some(me)) => file == me,
-            _ => false,
-        };
-        let method = if mode == SaveMode::Sudo {
-            self.write_sudo(host_id, &path, &new_bytes).await?;
-            "sudo"
-        } else {
-            match self.write_normal(host_id, &path, &new_bytes, orig.as_ref(), owned).await {
-                Ok(m) => m,
-                Err(e) if is_denied(&e) => {
-                    return Ok(SaveOutcome::NeedsSudo { message: format!("Permission denied: your login cannot write {path}.") });
-                }
-                Err(e) => return Err(e),
-            }
-        };
-
-        // 4. Read it back: it must be exactly what was saved.
-        let (back, back_mtime) = match self.read_all(host_id, &path).await {
-            Ok((b, m)) => (b, m.mtime.unwrap_or(0) as i64),
-            Err(e) if is_denied(&e) && mode == SaveMode::Sudo => {
-                let r = self.read_sudo(host_id, &path).await?.ok_or_else(|| Error::Other(format!("{path} was written but is gone now")))?;
-                (r.bytes, r.mtime)
-            }
-            Err(e) => return Err(e),
-        };
-        if sha256_hex(&back) != sha256_hex(&new_bytes) {
-            return Err(Error::Other(format!(
-                "{path} was written, but reading it back gives different content (someone may have changed it at the same moment). Your text is still in the editor; the previous version is in History."
-            )));
-        }
-        Ok(SaveOutcome::Saved {
-            version: FileVersion { size: back.len() as u64, mtime: back_mtime, sha256: sha256_hex(&back) },
-            method: method.into(),
-        })
+        self.write_in_place(&c, host_id, &path, &new_bytes, current).await
     }
 
-    /// Own file: temp file next to it + `mv -f` (atomic). Otherwise: in place (keeps owner / mode).
-    async fn write_normal(&self, host_id: &str, path: &str, bytes: &[u8], orig: Option<&FileAttributes>, owned: bool) -> Result<&'static str> {
-        let c = self.sftp.conn(host_id).await?;
-        if owned && self.write_atomic(&c, path, bytes, orig).await? {
-            return Ok("atomic");
+    async fn remote_snapshot(&self, host_id: &str, path: &str, sudo: bool) -> Result<Option<RemoteSnapshot>> {
+        match self.read_all(host_id, path).await {
+            Ok((bytes, attrs)) => {
+                let mtime = attrs.mtime.unwrap_or(0) as i64;
+                Ok(Some(RemoteSnapshot::new(bytes, Some(attrs), mtime)))
+            }
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(e) if sudo && is_denied(&e) => {
+                let read = self.read_sudo(host_id, path).await?;
+                match read {
+                    Some(r) if r.real_path != path => Err(Error::Other("The remote file path changed. Reopen it before saving.".into())),
+                    Some(r) => Ok(Some(RemoteSnapshot::new(r.bytes, None, r.mtime))),
+                    None => Ok(None),
+                }
+            }
+            Err(e) => Err(e),
         }
-        let mut f = c
-            .s
-            .open_with_flags(path, OpenFlags::WRITE | OpenFlags::TRUNCATE | OpenFlags::CREATE)
-            .await
-            .map_err(|e| Error::Other(format!("cannot write {path}: {e}")))?;
+    }
+
+    async fn check_before_write(&self, host_id: &str, path: &str, current: Option<&RemoteSnapshot>, new_bytes: &[u8], sudo: bool) -> Result<Option<SaveOutcome>> {
+        let latest = self.remote_snapshot(host_id, path, sudo).await?;
+        if snapshot_hash(current) == snapshot_hash(latest.as_ref()) {
+            return Ok(None);
+        }
+        match latest {
+            Some(s) if s.bytes == new_bytes => Ok(Some(s.saved("unchanged"))),
+            snapshot => remote_conflict(snapshot).map(Some),
+        }
+    }
+
+    /// Keep the target's inode, owner, and permissions when a replace is unavailable.
+    async fn write_in_place(&self, c: &Conn, host_id: &str, path: &str, bytes: &[u8], current: Option<&RemoteSnapshot>) -> Result<SaveOutcome> {
+        // Never create over another writer's file or resurrect a deleted existing file.
+        let flags = if current.is_some() { OpenFlags::TRUNCATE } else { OpenFlags::CREATE | OpenFlags::EXCLUDE };
+        let mut f = match c.s.open_with_flags(path, OpenFlags::WRITE | flags).await {
+            Ok(file) => file,
+            Err(SftpError::Status(status)) if current.is_some() && status.status_code == StatusCode::PermissionDenied => {
+                return Ok(SaveOutcome::NeedsSudo { message: format!("Permission denied: your login cannot write {path}.") });
+            }
+            Err(e) => {
+                // The name may have appeared or disappeared after the snapshot recheck.
+                if let Ok(Some(outcome)) = self.check_before_write(host_id, path, current, bytes, false).await {
+                    return Ok(outcome);
+                }
+                return Err(Error::Other(format!("cannot write {path}: {e}")));
+            }
+        };
         f.write_all(bytes).await?;
         let _ = f.sync_all().await;
         f.shutdown().await?;
-        Ok("in_place")
+        reconcile_remote_save(current, self.remote_snapshot(host_id, path, false).await, bytes, "in_place")
     }
 
-    /// Write a temp file in the same folder, give it the original's group and permissions, and
-    /// `mv -f` it over the original, but only if it then looks exactly like the original (one
-    /// link, same group, same mode). `Ok(false)`: not possible here, write in place instead.
-    /// An error while writing the temp file (e.g. disk full) is returned: the original is untouched.
-    async fn write_atomic(&self, c: &Conn, path: &str, bytes: &[u8], orig: Option<&FileAttributes>) -> Result<bool> {
-        let Some(orig) = orig else { return Ok(false) };
+    /// Stage the new bytes and verify the original before replacing it. Only preflight
+    /// ineligibility allows an in-place save. Any other reply requires readback.
+    async fn write_atomic(&self, c: &Conn, path: &str, bytes: &[u8], orig: &FileAttributes, expected: &str) -> Result<AtomicMove> {
         let perms = orig.permissions.unwrap_or(0o644) & 0o7777;
         let (dir, name) = parent_and_name(path);
         let tmp = format!("{}/.{}.rookery-{}.tmp", dir.trim_end_matches('/'), name, &new_id()[..8]);
         let mut attrs = FileAttributes::empty();
         attrs.permissions = Some(perms & 0o777);
         let Ok(mut f) = c.s.open_with_flags_and_attributes(&tmp, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE, attrs).await else {
-            return Ok(false); // e.g. the folder is not writable, only the file
+            return Ok(AtomicMove::Ineligible); // e.g. the folder is not writable, only the file
         };
         let written = async {
             f.write_all(bytes).await?;
@@ -544,13 +675,12 @@ impl Editor {
             let _ = c.s.remove_file(&tmp).await;
             return Err(e);
         }
-        let (t, d) = (shell_quote(&tmp), shell_quote(path));
-        let cmd = format!("d=$(stat -c '%h:%g:%a' -- {d}) && t=$(stat -c '%h:%g:%a' -- {t}) && [ \"$d\" = \"$t\" ] && mv -f -- {t} {d}");
+        let cmd = atomic_move_command(&tmp, path, expected);
         let moved = match c.lease.handle().await {
-            Ok(h) => matches!(exec(&h, &cmd, CMD_TIMEOUT).await, Ok(o) if o.exit == Some(0)),
-            Err(_) => false,
+            Ok(h) => atomic_move_status(exec(&h, &cmd, CMD_TIMEOUT).await),
+            Err(_) => AtomicMove::Uncertain,
         };
-        if !moved {
+        if moved != AtomicMove::Published {
             let _ = c.s.remove_file(&tmp).await;
         }
         Ok(moved)
@@ -612,7 +742,7 @@ impl Editor {
     }
 
     /// `sudo cp` from a private temp file; the sudo password is the only thing on stdin.
-    async fn write_sudo(&self, host_id: &str, path: &str, bytes: &[u8]) -> Result<()> {
+    async fn write_sudo(&self, host_id: &str, path: &str, bytes: &[u8], current: Option<&RemoteSnapshot>) -> Result<Option<SaveOutcome>> {
         let password = self.sudo_password(host_id)?;
         let c = self.sftp.conn(host_id).await?;
         let tmp = format!("/tmp/.rookery-{}.tmp", new_id());
@@ -630,13 +760,16 @@ impl Editor {
             let mut input = Zeroizing::new(Vec::with_capacity(password.len() + 1));
             input.extend_from_slice(password.as_bytes());
             input.push(b'\n');
+            if let Some(outcome) = self.check_before_write(host_id, path, current, bytes, true).await? {
+                return Ok(Some(outcome));
+            }
             // cp onto an existing file keeps its owner and permissions.
             let cmd = format!("sudo -S -p '' cp -- {} {}", shell_quote(&tmp), shell_quote(path));
             let out = exec_with_input(&h, &cmd, &input, CMD_TIMEOUT).await?;
             if out.exit != Some(0) {
                 return Err(Error::Other(sudo_error(&out.stderr, "save the file")));
             }
-            Ok(())
+            Ok(None)
         }
         .await;
         let _ = c.s.remove_file(&tmp).await;
@@ -725,37 +858,30 @@ impl Editor {
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        if let Some((bytes, meta)) = &current {
+        let current_version = current.as_ref().map(|(bytes, meta)| local_version(bytes, meta));
+        if let (Some((_, meta)), Some(version)) = (&current, &current_version) {
             if meta.permissions().readonly() {
                 return Err(Error::Other(
                     "This local file is read-only. Choose a writable file.".into(),
                 ));
             }
-            if sha256_hex(bytes) == sha256_hex(&new_bytes) {
+            if version.sha256 == sha256_hex(&new_bytes) {
                 return Ok(SaveOutcome::Saved {
-                    version: local_version(bytes, meta),
+                    version: version.clone(),
                     method: "unchanged".into(),
                 });
             }
         }
-        if mode != SaveMode::Overwrite
-            && current
-                .as_ref()
-                .is_none_or(|(b, _)| sha256_hex(b) != base.sha256)
-        {
-            return match current {
-                Some((b, m)) => Ok(SaveOutcome::Conflict {
+        if !matches_save_base(current_version.as_ref(), base, mode) {
+            return match (current, current_version) {
+                (Some((b, _)), Some(version)) => Ok(SaveOutcome::Conflict {
                     theirs: decode(&b).map_err(Error::Other)?.text,
-                    theirs_version: local_version(&b, &m),
+                    theirs_version: version,
                     deleted: false,
                 }),
-                None => Ok(SaveOutcome::Conflict {
+                _ => Ok(SaveOutcome::Conflict {
                     theirs: String::new(),
-                    theirs_version: FileVersion {
-                        size: 0,
-                        mtime: 0,
-                        sha256: String::new(),
-                    },
+                    theirs_version: MISSING_VERSION,
                     deleted: true,
                 }),
             };
@@ -767,15 +893,15 @@ impl Editor {
             .parent()
             .ok_or_else(|| Error::Other("Choose a file.".into()))?;
         let temp = parent.join(format!(".rookery-{}.tmp", new_id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut f = options.open(&temp)?;
         let result = (|| -> Result<SaveOutcome> {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut f = options.open(&temp)?;
             f.write_all(&new_bytes)?;
             f.sync_all()?;
             if let Some((_, meta)) = &current {
@@ -790,7 +916,11 @@ impl Editor {
             {
                 return Err(Error::Other("The local file changed while saving. Your draft is retained; reload and merge before retrying.".into()));
             }
-            std::fs::rename(&temp, &path)?;
+            if current.is_none() {
+                crate::computer::rename_exclusive(&temp, &path)?;
+            } else {
+                std::fs::rename(&temp, &path)?;
+            }
             let (back, meta) = crate::computer::read(value, VIEW_MAX)?;
             if back != new_bytes {
                 return Err(Error::Other("The file changed immediately after saving. Your draft and previous backup are retained.".into()));
@@ -861,14 +991,18 @@ impl Backups {
         idx.host_id = host_id.into();
         idx.path = path.into();
         let sha = sha256_hex(bytes);
-        // The same version twice (save, save again): one copy is enough.
+        // A duplicate counts only if it survives retention and its body is still intact.
+        let mut removed = prune(&mut idx.entries, now, BACKUPS_KEEP, BACKUP_MAX_AGE_MS);
+        idx.entries.retain(|e| {
+            e.sha256 != sha || self.read(host_id, path, &e.id).is_ok_and(|body| body == bytes)
+        });
         if !idx.entries.iter().any(|e| e.sha256 == sha) {
             let id = format!("{now}-{}", &new_id()[..6]);
             std::fs::write(dir.join(format!("{id}.bak")), bytes)?;
             // Stable timestamp sorting must retain capture order when several saves share a millisecond.
             idx.entries.insert(0, EditorBackup { id, at: now, size: bytes.len() as u64, sha256: sha });
         }
-        let removed = prune(&mut idx.entries, now, BACKUPS_KEEP, BACKUP_MAX_AGE_MS);
+        removed.extend(idx.entries.drain(BACKUPS_KEEP.min(idx.entries.len())..));
         let tmp = dir.join("index.json.tmp");
         std::fs::write(&tmp, serde_json::to_vec(&idx)?)?;
         std::fs::rename(&tmp, dir.join("index.json"))?;
@@ -918,6 +1052,66 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn second_writer_cannot_publish_against_the_old_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("destination ' file");
+        let first = dir.path().join("first stage");
+        let second = dir.path().join("second stage");
+        std::fs::write(&dst, b"original").unwrap();
+        std::fs::write(&first, b"first writer").unwrap();
+        std::fs::write(&second, b"second writer").unwrap();
+        let base = sha256_hex(b"original");
+        let publish = |stage: &Path| {
+            let cmd = atomic_move_command(stage.to_str().unwrap(), dst.to_str().unwrap(), &base);
+            let out = std::process::Command::new("sh").arg("-c").arg(cmd).output().unwrap();
+            atomic_move_status(Ok(ExecOutput {
+                stdout: String::from_utf8(out.stdout).unwrap(),
+                stderr: String::from_utf8(out.stderr).unwrap(),
+                exit: out.status.code().map(|code| code as u32),
+            }))
+        };
+        let hard_link = dir.path().join("hard link");
+        std::fs::hard_link(&dst, &hard_link).unwrap();
+        assert_eq!(publish(&first), AtomicMove::Ineligible);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"original");
+        std::fs::remove_file(hard_link).unwrap();
+        assert_eq!(publish(&first), AtomicMove::Published);
+        assert_eq!(publish(&second), AtomicMove::Conflict);
+        assert_eq!(std::fs::read(dst).unwrap(), b"first writer");
+        assert_eq!(std::fs::read(second).unwrap(), b"second writer");
+    }
+
+    #[test]
+    fn lost_or_unsuccessful_move_reply_requires_verification() {
+        for status in [None, Some(1), Some(40), Some(127)] {
+            let reply = ExecOutput { stdout: String::new(), stderr: String::new(), exit: status };
+            assert_eq!(atomic_move_status(Ok(reply)), AtomicMove::Uncertain);
+        }
+        assert_eq!(atomic_move_status(Err(Error::Ssh("command timed out".into()))), AtomicMove::Uncertain);
+    }
+
+    #[test]
+    fn move_readback_requires_the_draft_or_reports_the_observed_conflict() {
+        let snapshot = |bytes: &[u8]| RemoteSnapshot::new(bytes.to_vec(), None, 8);
+        let base = snapshot(b"base");
+        let reconcile = |latest| reconcile_remote_save(Some(&base), latest, b"draft", "atomic");
+        assert!(matches!(
+            reconcile(Ok(Some(snapshot(b"draft")))).unwrap(),
+            SaveOutcome::Saved { version, method }
+                if version.sha256 == sha256_hex(b"draft") && version.mtime == 8 && method == "atomic"
+        ));
+        assert!(matches!(
+            reconcile(Ok(Some(snapshot(b"other writer")))).unwrap(),
+            SaveOutcome::Conflict { theirs, deleted: false, .. } if theirs == "other writer"
+        ));
+        assert!(matches!(reconcile(Ok(None)).unwrap(), SaveOutcome::Conflict { deleted: true, .. }));
+        for latest in [Ok(Some(snapshot(b"base"))), Err(Error::Ssh("read timed out".into()))] {
+            assert!(reconcile(latest).unwrap_err().to_string().contains("Could not verify"));
+        }
+    }
 
     #[test]
     fn crlf_and_bom_round_trip() {
@@ -974,6 +1168,27 @@ mod tests {
     #[test]
     fn sha256_matches_known_value() {
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn captures_again_when_the_only_matching_backup_expired_or_is_damaged() {
+        for defect in ["expired", "missing", "corrupt"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Backups::new(tmp.path().to_path_buf());
+            store.add_at("host", "/config", b"original", 1).unwrap();
+            let id = store.list("host", "/config").unwrap()[0].id.clone();
+            let body = store.dir("host", "/config").join(format!("{id}.bak"));
+            match defect {
+                "missing" => std::fs::remove_file(body).unwrap(),
+                "corrupt" => std::fs::write(body, b"modified").unwrap(),
+                _ => {}
+            }
+            let now = if defect == "expired" { BACKUP_MAX_AGE_MS + 2 } else { 2 };
+            store.add_at("host", "/config", b"original", now).unwrap();
+            let entries = store.list("host", "/config").unwrap();
+            assert_eq!(entries.len(), 1, "{defect}");
+            assert_eq!(store.read("host", "/config", &entries[0].id).unwrap(), b"original", "{defect}");
+        }
     }
 
     #[test]
@@ -1036,6 +1251,29 @@ mod tests {
 mod local_tests {
     use super::*;
     #[test]
+    fn local_overwrite_requires_the_reviewed_version_or_an_absent_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path().join("data")).unwrap();
+        let file = dir.path().join("draft.txt");
+        let path = crate::computer::display(&file);
+        std::fs::write(&file, b"reviewed").unwrap();
+        let reviewed = core.editor.local_open(&path).unwrap().version;
+        let missing = MISSING_VERSION;
+        let save = |base| core.editor.local_save(&path, "mine", Eol::Lf, false, base, SaveMode::Overwrite, true).unwrap();
+
+        std::fs::write(&file, b"replacement").unwrap();
+        for base in [&reviewed, &missing] {
+            assert!(matches!(save(base), SaveOutcome::Conflict { theirs, deleted: false, .. } if theirs == "replacement"));
+            assert_eq!(std::fs::read(&file).unwrap(), b"replacement");
+        }
+
+        std::fs::remove_file(&file).unwrap();
+        assert!(matches!(save(&reviewed), SaveOutcome::Conflict { deleted: true, .. }));
+        assert!(matches!(save(&missing), SaveOutcome::Saved { .. }));
+        assert_eq!(std::fs::read(file).unwrap(), b"mine");
+    }
+
+    #[test]
     fn local_editor_keeps_bom_eol_backups_and_rejects_conflicts() {
         let dir = tempfile::tempdir().unwrap();
         let core = crate::Core::init(dir.path().join("data")).unwrap();
@@ -1064,6 +1302,7 @@ mod local_tests {
             SaveOutcome::Conflict { deleted: false, .. }
         ));
         assert_eq!(std::fs::read(&file).unwrap(), b"theirs\n");
+        let theirs = core.editor.local_open(&path).unwrap();
         assert!(core
             .editor
             .local_save(
@@ -1083,7 +1322,7 @@ mod local_tests {
                 "mine\n",
                 opened.eol,
                 opened.bom,
-                &opened.version,
+                &theirs.version,
                 SaveMode::Overwrite,
                 true,
             )

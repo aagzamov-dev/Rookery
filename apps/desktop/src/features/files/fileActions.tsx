@@ -354,8 +354,8 @@ export async function archiveEntry(ctx: FileCtx, e: FileEntry, mode: ArchiveMode
     useArchiveJobs.getState().drop(id);
   } catch (x) {
     const message = asCoreError(x).message;
-    if (cancelled(x) || message.startsWith("Cancelled")) useArchiveJobs.getState().drop(id);
-    else useArchiveJobs.getState().put({ id, hostId: ctx.hostId, label: `${extract ? "Extract" : "Archive"} ${e.name} failed`, state: "failed", error: message });
+    if (cancelled(x)) useArchiveJobs.getState().drop(id);
+    else useArchiveJobs.getState().put({ id, hostId: ctx.hostId, label: `${extract ? "Extract" : "Archive"} ${e.name}`, state: "failed", error: message });
   }
   filesChanged(ctx.hostId, [dir]);
 }

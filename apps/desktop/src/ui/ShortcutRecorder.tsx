@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 import clsx from "clsx";
 import { chordParts, eventToChord, isMac, isValidChord, shellKeyNote } from "../keys/chord";
 import { useKeys } from "../stores/keys";
+import { ModalsSuspended } from "./primitives";
 
 interface Props {
   value: string | null;
@@ -36,9 +37,14 @@ export function ShortcutRecorder({ value, onChange, conflicts, placeholder = "No
   const [recording, setRecording] = useState(false);
   const [hint, setHint] = useState<string | null>(null);
   const setGlobalRecording = useKeys((s) => s.setRecording);
+  const suspended = useContext(ModalsSuspended);
 
   useEffect(() => {
     if (!recording) return;
+    if (suspended) {
+      setRecording(false);
+      return;
+    }
     setGlobalRecording(true);
     const onKey = (e: KeyboardEvent) => {
       e.preventDefault();
@@ -64,7 +70,7 @@ export function ShortcutRecorder({ value, onChange, conflicts, placeholder = "No
       window.removeEventListener("keydown", onKey, true);
       setGlobalRecording(false);
     };
-  }, [recording, onChange, setGlobalRecording]);
+  }, [recording, onChange, setGlobalRecording, suspended]);
 
   const used = value && conflicts ? conflicts(value) : [];
 

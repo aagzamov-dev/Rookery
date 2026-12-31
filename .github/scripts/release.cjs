@@ -1,4 +1,6 @@
 const fs = require('node:fs');
+const { verifyUpdate } = require('./verify.cjs');
+const { receiptName } = require('../../site/downloads.js');
 const path = require('node:path');
 
 const TARGETS = {
@@ -6,7 +8,7 @@ const TARGETS = {
   macos: ['darwin-aarch64', 'darwin-x86_64'],
   ubuntu: ['linux-x86_64'],
 };
-const MARKER = /^ready-(windows|macos|ubuntu)\.json$/;
+const markerName = (platform) => `ready-${platform}.json`;
 const manifestName = (target) => `latest-${target}.json`;
 const versionOf = (tag) => /^v(\d+\.\d+\.\d+)$/.exec(tag)?.[1];
 function compareVersions(a, b) {
@@ -57,14 +59,17 @@ function canonicalRelease(group) {
 }
 async function putAsset(github, repo, release, name, data) {
   const existing = (await assets(github, repo, release)).find((a) => a.name === name);
-  // Shared JSON files are written by the serialized publisher only. Completed binaries are immutable.
   if (existing) await github.rest.repos.deleteReleaseAsset({ ...repo, asset_id: existing.id });
+  await uploadAsset(github, repo, release, name, data);
+}
+async function uploadAsset(github, repo, release, name, data) {
   await github.rest.repos.uploadReleaseAsset({ ...repo, release_id: release.id, name, data,
     headers: { 'content-type': name.endsWith('.json') ? 'application/json' : 'application/octet-stream', 'content-length': data.length } });
 }
 async function putJson(github, repo, release, name, data) {
   const existing = (await assets(github, repo, release)).find((a) => a.name === name);
-  if (existing && JSON.stringify(await readJson(github, repo, existing)) === JSON.stringify(data)) return;
+  // A failed upload can leave a starter asset with no JSON payload.
+  if (existing?.state === 'uploaded' && JSON.stringify(await readJson(github, repo, existing)) === JSON.stringify(data)) return;
   await putAsset(github, repo, release, name, Buffer.from(JSON.stringify(data, null, 2)));
 }
 async function allReleases(github, repo) {
@@ -96,10 +101,18 @@ async function prepare({ github, context, core, platform }) {
     if (!release) throw new Error('Release was not visible after creation; retry this platform.');
   }
   if (release.target_commitish !== context.sha) throw new Error('Release commit does not match this tagged build.');
-  const ready = (await assets(github, repo, release)).some((a) => a.name === `ready-${platform}.json`);
+  const list = await assets(github, repo, release);
+  const ready = Boolean(await readReadyMarker(github, repo, release, platform, list));
   core.setOutput('release-id', release.id);
   core.setOutput('version', version);
   core.setOutput('ready', String(ready));
+}
+// Already published builds through 1.4.1 shipped without detached DMG signatures.
+const requiresSignedInstallers = (version) => compareVersions(version, '1.4.1') > 0;
+function universalDmg(names) {
+  const images = names.filter((name) => name.endsWith('.dmg'));
+  if (images.length !== 1 || !images[0].endsWith('_universal.dmg')) throw new Error('Expected one universal DMG');
+  return images[0];
 }
 function makeMarker(platform, version, sha, uploaded, signatures, repo) {
   const pick = (pattern) => {
@@ -112,7 +125,8 @@ function makeMarker(platform, version, sha, uploaded, signatures, repo) {
   let platforms;
   if (platform === 'windows') platforms = { 'windows-x86_64': pick(/_x64-setup\.exe$/) };
   else if (platform === 'macos') {
-    if (!uploaded.some((a) => /_universal\.dmg$/.test(a.name))) throw new Error('Missing universal DMG');
+    const image = universalDmg(uploaded.map(a => a.name));
+    if (requiresSignedInstallers(version) && !signatures[image + '.sig']?.trim()) throw new Error('Missing signature for DMG');
     const update = pick(/\.app\.tar\.gz$/);
     platforms = { 'darwin-aarch64': update, 'darwin-x86_64': update };
   } else if (platform === 'ubuntu') platforms = {
@@ -127,7 +141,8 @@ async function upload({ github, context, platform, releaseId, artifactPaths }) {
   const release = (await github.rest.repos.getRelease({ ...repo, release_id: Number(releaseId) })).data;
   const version = versionOf(release.tag_name);
   if (!version || release.target_commitish !== context.sha) throw new Error('Invalid build release');
-  if ((await assets(github, repo, release)).some((a) => a.name === `ready-${platform}.json`)) return;
+  const list = await assets(github, repo, release);
+  if (await readReadyMarker(github, repo, release, platform, list)) return;
   const paths = JSON.parse(artifactPaths);
   const bundles = paths.filter((p) => /\.(exe|dmg|AppImage|deb|app\.tar\.gz)(\.sig)?$/.test(p));
   const signatures = {}, uploaded = [];
@@ -142,21 +157,84 @@ async function upload({ github, context, platform, releaseId, artifactPaths }) {
   for (const file of bundles) files.set(path.basename(file), file);
   for (const file of bundles.filter((p) => !p.endsWith('.sig'))) if (fs.existsSync(`${file}.sig`)) files.set(path.basename(`${file}.sig`), `${file}.sig`);
   for (const [name, file] of files) await putAsset(github, repo, release, name, fs.readFileSync(file));
-  await putJson(github, repo, release, `ready-${platform}.json`, marker);
+  await putReadyMarker(github, repo, release, marker);
 }
 function validateMarker(marker, platform, release, repo, assetNames) {
+  if (!marker || typeof marker !== 'object' || Array.isArray(marker)) throw new Error('Invalid release marker payload');
   if (marker.platform !== platform || marker.version !== versionOf(release.tag_name) || marker.tag !== release.tag_name || marker.sha !== release.target_commitish) throw new Error('Build marker does not match tagged release');
+  if (typeof marker.pub_date !== 'string' || !Number.isFinite(Date.parse(marker.pub_date))) throw new Error('Invalid release marker date');
   const expected = platform === 'ubuntu' ? ['linux-x86_64-appimage', 'linux-x86_64-deb'] : TARGETS[platform];
   if (!marker.platforms || Object.keys(marker.platforms).sort().join() !== [...expected].sort().join()) throw new Error('Unexpected updater targets');
-  for (const entry of Object.values(marker.platforms)) {
+  for (const [target, entry] of Object.entries(marker.platforms)) {
     const prefix = `https://github.com/${repo.owner}/${repo.repo}/releases/download/${release.tag_name}/`;
-    if (typeof entry.url !== 'string' || !entry.url.startsWith(prefix) || typeof entry.signature !== 'string' || !entry.signature.trim()) throw new Error('Invalid updater entry');
+    if (!entry || typeof entry.url !== 'string' || !entry.url.startsWith(prefix) || typeof entry.signature !== 'string' || !entry.signature.trim()) throw new Error('Invalid updater entry');
     const name = decodeURIComponent(entry.url.slice(prefix.length));
+    const suffix = platform === 'windows' ? '_x64-setup.exe' : platform === 'macos' ? '.app.tar.gz'
+      : target.endsWith('-deb') ? '.deb' : '.AppImage';
+    if (!name.endsWith(suffix) || !Array.isArray(marker.assets) || !marker.assets.includes(name)
+      || entry.url !== prefix + encodeURIComponent(name)) throw new Error('Unexpected installer for updater target');
     if (!assetNames.has(name) || !assetNames.has(`${name}.sig`)) throw new Error('Incomplete signed build');
   }
   if (!Array.isArray(marker.assets) || !marker.assets.length || marker.assets.some((name) => !assetNames.has(name))) throw new Error('Incomplete installer assets');
+  if (platform === 'macos' && requiresSignedInstallers(marker.version) && !assetNames.has(universalDmg(marker.assets) + '.sig')) {
+    throw new Error('Missing DMG signature');
+  }
   const bundle = platform === 'windows' ? /\.exe$/ : platform === 'macos' ? /\.(dmg|app\.tar\.gz)$/ : /\.(deb|AppImage)$/;
   if (marker.assets.some((name) => typeof name !== 'string' || /[\\/]/.test(name) || !bundle.test(name))) throw new Error('Unexpected installer asset name');
+}
+// The website selects by suffix from the full release, including assets
+// outside the marker. For each download there must be only one choice.
+function installerChoices(marker, list) {
+  if (!requiresSignedInstallers(marker.version)) return [];
+  const patterns = {
+    windows: [/_x64-setup\.exe$/i],
+    macos: [/\.dmg$/i],
+    ubuntu: [/\.deb$/i, /\.AppImage$/i],
+  };
+  return patterns[marker.platform].map(pattern => {
+    const matches = list.filter(asset => pattern.test(asset.name));
+    if (matches.length !== 1 || !marker.assets.includes(matches[0].name)) {
+      throw new Error(`Ambiguous installer for ${marker.platform}`);
+    }
+    return matches[0];
+  });
+}
+function uploadedAssetNames(list) {
+  return new Set(list.filter((asset) => asset.state === 'uploaded').map((asset) => asset.name));
+}
+async function readReadyMarker(github, repo, release, platform, list) {
+  const name = markerName(platform);
+  const asset = list.find((entry) => entry.name === name);
+  // GitHub can leave a starter record when an upload fails. It has no marker to read.
+  if (!asset || asset.state === 'starter') return;
+  if (asset.state !== 'uploaded') throw new Error(`Unexpected release asset state for ${name}: ${asset.state}`);
+  let marker;
+  try {
+    marker = await readJson(github, repo, asset);
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new Error(`Invalid release marker JSON: ${name}`, { cause: error });
+    throw error;
+  }
+  validateMarker(marker, platform, release, repo, uploadedAssetNames(list));
+  return marker;
+}
+function requireMatchingMarker(existing, marker) {
+  if (JSON.stringify(existing.platforms) !== JSON.stringify(marker.platforms)
+    || JSON.stringify(existing.assets) !== JSON.stringify(marker.assets)
+    || existing.sha !== marker.sha || existing.version !== marker.version) throw new Error(`Conflicting completed platform: ${marker.platform}`);
+}
+async function putReadyMarker(github, repo, release, marker) {
+  const list = await assets(github, repo, release);
+  const existing = await readReadyMarker(github, repo, release, marker.platform, list);
+  if (existing) {
+    requireMatchingMarker(existing, marker);
+    return;
+  }
+  validateMarker(marker, marker.platform, release, repo, uploadedAssetNames(list));
+  const name = markerName(marker.platform);
+  const starter = list.find((asset) => asset.name === name && asset.state === 'starter');
+  if (starter) await github.rest.repos.deleteReleaseAsset({ ...repo, asset_id: starter.id });
+  await uploadAsset(github, repo, release, name, Buffer.from(JSON.stringify(marker, null, 2)));
 }
 function manifestsFor(markers, previous = {}) {
   const result = { ...previous };
@@ -171,20 +249,26 @@ function manifestsFor(markers, previous = {}) {
     platforms: Object.assign({}, ...markers.map((m) => m.platforms)) };
   return result;
 }
-async function completedPlatforms(github, repo, source) {
-  const list = await assets(github, repo, source), names = new Set(list.map((a) => a.name));
+async function completedPlatforms(github, repo, source, verifyAsset) {
+  const assetsOnRelease = await assets(github, repo, source);
+  const list = assetsOnRelease.filter((asset) => asset.state === 'uploaded');
   const result = [];
-  for (const asset of list) {
-    const match = MARKER.exec(asset.name);
-    if (!match) continue;
-    const marker = await readJson(github, repo, asset);
-    validateMarker(marker, match[1], source, repo, names);
+  for (const platform of Object.keys(TARGETS)) {
+    const marker = await readReadyMarker(github, repo, source, platform, assetsOnRelease);
+    if (!marker) continue;
+    const installers = installerChoices(marker, list);
+    if (platform === 'macos' && requiresSignedInstallers(marker.version)) {
+      const image = universalDmg(marker.assets);
+      const signature = await readBytes(github, repo, list.find(a => a.name === image + '.sig'));
+      await verifyAsset(list.find(a => a.name === image), signature.toString('utf8').trim(), marker.version);
+    }
     for (const entry of Object.values(marker.platforms)) {
       const name = decodeURIComponent(new URL(entry.url).pathname.split('/').pop());
       const signature = await readBytes(github, repo, list.find((a) => a.name === `${name}.sig`));
       if (signature.toString('utf8').trim() !== entry.signature.trim()) throw new Error(`Signature does not match marker: ${name}`);
+      await verifyAsset(list.find((asset) => asset.name === name), entry.signature.trim(), marker.version);
     }
-    result.push({ marker, list, source });
+    result.push({ marker, list, source, installers });
   }
   return result;
 }
@@ -192,14 +276,8 @@ async function consolidatePlatform(github, repo, canonical, completed) {
   const { marker, list, source } = completed;
   if (source.id === canonical.id) return;
   const canonicalAssets = await assets(github, repo, canonical);
-  const markerName = `ready-${marker.platform}.json`;
-  const existingMarker = canonicalAssets.find((a) => a.name === markerName);
-  if (existingMarker) {
-    const existing = await readJson(github, repo, existingMarker);
-    if (JSON.stringify(existing.platforms) !== JSON.stringify(marker.platforms)
-      || JSON.stringify(existing.assets) !== JSON.stringify(marker.assets)
-      || existing.sha !== marker.sha || existing.version !== marker.version) throw new Error(`Conflicting completed platform: ${marker.platform}`);
-  }
+  const existingMarker = await readReadyMarker(github, repo, canonical, marker.platform, canonicalAssets);
+  if (existingMarker) requireMatchingMarker(existingMarker, marker);
   const names = new Set(marker.assets);
   for (const entry of Object.values(marker.platforms)) {
     const name = decodeURIComponent(new URL(entry.url).pathname.split('/').pop());
@@ -222,12 +300,11 @@ async function consolidatePlatform(github, repo, canonical, completed) {
     }
     // Never replace completed binaries. A partially completed copy is safe to retry
     // because existing bytes are compared before reusing them; readiness is copied last.
-    await github.rest.repos.uploadReleaseAsset({ ...repo, release_id: canonical.id, name, data,
-      headers: { 'content-type': 'application/octet-stream', 'content-length': data.length } });
+    await uploadAsset(github, repo, canonical, name, data);
   }
-  if (!existingMarker) await putJson(github, repo, canonical, markerName, marker);
+  if (!existingMarker) await putReadyMarker(github, repo, canonical, marker);
 }
-async function publish({ github, context }) {
+async function publish({ github, context, verify = verifyUpdate }) {
   const repo = context.repo;
   const event = context.payload.workflow_run;
   if (context.eventName === 'workflow_dispatch') {
@@ -238,6 +315,15 @@ async function publish({ github, context }) {
     if (event.head_repository?.full_name !== `${repo.owner}/${repo.repo}`) throw new Error('Untrusted build repository');
   }
   const releases = await allReleases(github, repo);
+  // One asset can appear under both Mac architectures and again after consolidation.
+  // Cache only within this run. Replacing an asset gives it a new GitHub ID.
+  const verified = new Set();
+  const verifyAsset = async (asset, signature, version) => {
+    const key = JSON.stringify([asset.id, signature, version]);
+    if (verified.has(key)) return;
+    await verify(await readBytes(github, repo, asset), signature, version);
+    verified.add(key);
+  };
   // Reconcile ALL tags: GitHub coalesces pending publisher runs. Within each tag,
   // builders can race and create separate drafts, so only the canonical release publishes.
   const tags = [...new Set(releases.filter((r) => !r.prerelease && versionOf(r.tag_name)).map((r) => r.tag_name))]
@@ -246,10 +332,13 @@ async function publish({ github, context }) {
     const group = releases.filter((r) => !r.prerelease && r.tag_name === tag);
     const release = canonicalRelease(group);
     const completed = [];
-    for (const source of group) completed.push(...await completedPlatforms(github, repo, source));
+    for (const source of group) completed.push(...await completedPlatforms(github, repo, source, verifyAsset));
     if (!completed.length) continue;
     for (const platform of completed) await consolidatePlatform(github, repo, release, platform);
-    const markers = (await completedPlatforms(github, repo, release)).map(({ marker }) => ({ ...marker, notes: release.body }));
+    // Consolidation assigns new asset IDs. Only the verified canonical copies
+    // should enable first installs, even when a late build is already public.
+    const verifiedPlatforms = await completedPlatforms(github, repo, release, verifyAsset);
+    const markers = verifiedPlatforms.map(({ marker }) => ({ ...marker, notes: release.body }));
     const version = versionOf(release.tag_name);
     const older = releases.filter((r) => !r.draft && !r.prerelease && versionOf(r.tag_name) && compareVersions(versionOf(r.tag_name), version) < 0)
       .sort((a, b) => compareVersions(versionOf(b.tag_name), versionOf(a.tag_name)));
@@ -258,7 +347,7 @@ async function publish({ github, context }) {
     for (const old of older) {
       const oldAssets = await assets(github, repo, old);
       for (const asset of oldAssets.filter((a) => /^latest(?:-(windows-x86_64|darwin-aarch64|darwin-x86_64|linux-x86_64))?\.json$/.test(a.name))) {
-        if (!previous[asset.name]) previous[asset.name] = await readJson(github, repo, asset);
+        if (asset.state === 'uploaded' && !previous[asset.name]) previous[asset.name] = await readJson(github, repo, asset);
       }
       const legacy = previous['latest.json'];
       if (legacy) for (const target of Object.values(TARGETS).flat()) {
@@ -268,6 +357,14 @@ async function publish({ github, context }) {
     }
     const manifests = manifestsFor(markers, previous);
     for (const [name, manifest] of Object.entries(manifests)) await putJson(github, repo, release, name, manifest);
+    for (const { installers, list } of verifiedPlatforms) {
+      for (const file of installers) {
+        const signature = list.find(a => a.name === file.name + '.sig');
+        const receipt = receiptName(version, file, signature);
+        if (!receipt) throw new Error('Missing verified installer asset IDs');
+        await putJson(github, repo, release, receipt, { version, installer: file.id, signature: signature.id });
+      }
+    }
     const newerPublished = releases.some((r) => !r.draft && !r.prerelease && versionOf(r.tag_name) && compareVersions(versionOf(r.tag_name), version) > 0);
     await github.rest.repos.updateRelease({ ...repo, release_id: release.id, draft: false, make_latest: newerPublished ? 'false' : 'true' });
     release.draft = false;

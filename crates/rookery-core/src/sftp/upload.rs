@@ -13,6 +13,7 @@ pub(crate) enum UploadProgress {
     CreatingStage,
     StageNotCreated,
     Staged,
+    StageUncertain,
     Sending(u64),
     Checkpoint(u64),
     Paused(u64, u32),
@@ -37,7 +38,7 @@ pub(crate) struct VerifiedUpload {
     modified: Option<u32>,
 }
 
-fn stopped(cancel: &AtomicBool) -> bool {
+pub(super) fn stopped(cancel: &AtomicBool) -> bool {
     cancel.load(Ordering::SeqCst)
 }
 
@@ -47,7 +48,7 @@ async fn wait_for_cancel(cancel: &AtomicBool) {
     }
 }
 
-async fn cancellable<T>(
+pub(super) async fn cancellable<T>(
     cancel: &AtomicBool,
     operation: impl Future<Output = Result<T>>,
 ) -> Result<T> {
@@ -56,6 +57,17 @@ async fn cancellable<T>(
         _ = wait_for_cancel(cancel) => Err(Error::Other("Upload cancelled".into())),
         result = operation => result,
     }
+}
+
+pub(super) async fn publish_if_running(
+    cancel: &AtomicBool,
+    publication: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    if stopped(cancel) {
+        return Err(Error::Other("Upload cancelled before publication".into()));
+    }
+    // A dispatched publication can change the destination even if the reply is lost.
+    publication.await
 }
 
 async fn upload_io<T>(
@@ -424,19 +436,43 @@ async fn remote_matches(c: &Conn, path: &str, digest: [u8; 32], size: u64) -> Re
 
 impl Sftp {
     pub fn has_uploads(&self) -> bool {
-        !self.uploads.lock().is_empty()
+        !self.uploads.lock().running.is_empty()
     }
 
     pub fn stop_uploads(&self) {
-        let uploads = self.uploads.lock();
-        self.stopping_uploads.store(true, Ordering::SeqCst);
-        for cancel in uploads.values() {
+        self.stop_uploads_with(UploadAdmission::Stopping);
+    }
+
+    /// Permanently close upload admission once the native exit has been accepted.
+    pub fn begin_upload_exit(&self) {
+        self.stop_uploads_with(UploadAdmission::Exiting);
+    }
+
+    fn stop_uploads_with(&self, admission: UploadAdmission) {
+        let mut uploads = self.uploads.lock();
+        if uploads.admission != UploadAdmission::Exiting {
+            uploads.admission = admission;
+        }
+        for cancel in uploads.running.values() {
             cancel.store(true, Ordering::SeqCst);
         }
     }
 
     pub fn allow_uploads(&self) {
-        self.stopping_uploads.store(false, Ordering::SeqCst);
+        let mut uploads = self.uploads.lock();
+        if uploads.admission == UploadAdmission::Stopping {
+            uploads.admission = UploadAdmission::Open;
+        }
+    }
+
+    pub(super) fn register_upload(&self, id: &str) -> Result<Arc<AtomicBool>> {
+        let mut uploads = self.uploads.lock();
+        if uploads.admission != UploadAdmission::Open || !self.vault.lock().is_unlocked() {
+            return Err(Error::VaultLocked);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        uploads.running.insert(id.to_owned(), cancel.clone());
+        Ok(cancel)
     }
 
     pub async fn wait_uploads(&self, max: Duration) {
@@ -569,14 +605,7 @@ impl Sftp {
             .map_err(|_| {
                 Error::Other("Four transfers are already running; wait for one to finish".into())
             })?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        {
-            let mut uploads = self.uploads.lock();
-            if self.stopping_uploads.load(Ordering::SeqCst) || !self.vault.lock().is_unlocked() {
-                return Err(Error::VaultLocked);
-            }
-            uploads.insert(id.clone(), cancel.clone());
-        }
+        let cancel = self.register_upload(&id)?;
         let service = self.clone();
         self.emit(&t);
         tokio::spawn(async move {
@@ -616,12 +645,12 @@ impl Sftp {
                 }
             }
             service.emit(&t);
-            service.uploads.lock().remove(&t.id);
+            service.uploads.lock().running.remove(&t.id);
         });
         Ok(id)
     }
 
-    fn upload_stage(&self, t: &mut Transfer, phase: &str) {
+    pub(super) fn upload_stage(&self, t: &mut Transfer, phase: &str) {
         t.state = TransferState::Running;
         t.upload_phase = Some(phase.into());
         t.retry_attempt = None;
@@ -691,7 +720,9 @@ impl Sftp {
                 digest,
                 cancel,
                 |progress| match progress {
-                    UploadProgress::CreatingStage => *recovery = Some(UploadStaging::Possible(staging.clone())),
+                    UploadProgress::CreatingStage | UploadProgress::StageUncertain => {
+                        *recovery = Some(UploadStaging::Possible(staging.clone()))
+                    }
                     UploadProgress::StageNotCreated => *recovery = None,
                     UploadProgress::Staged => *recovery = Some(UploadStaging::Confirmed(staging.clone())),
                     UploadProgress::Resuming => self.upload_stage(t, "resuming"),
@@ -714,6 +745,9 @@ impl Sftp {
             .await?
             .ok_or_else(|| Error::Other("Upload cancelled".into()))?;
 
+        // The publication checks can reject a changed staging path. Leave the
+        // complete file for inspection rather than deleting whatever is there.
+        *recovery = Some(UploadStaging::Possible(staging.clone()));
         let mut attempt = 0;
         let (current, stage_version) = loop {
             let result = cancellable(cancel, async {
@@ -744,19 +778,17 @@ impl Sftp {
             }
         };
         destination.validate(&self.db)?;
-        if stopped(cancel) {
-            return Err(Error::Other("Upload cancelled before publication".into()));
-        }
-
-        self.upload_stage(t, "publishing");
         let version = stage_version.as_deref();
         let initial_stage = version.map(|version| PublicationStage { version, access: None });
-        let result = publish_upload(&current, &staging, &t.remote, &original, initial_stage).await;
+        let result = publish_if_running(cancel, async {
+            // Once dispatched, publication errors already identify the stage.
+            *recovery = None;
+            self.upload_stage(t, "publishing");
+            publish_upload(&current, &staging, &t.remote, &original, initial_stage).await
+        }).await;
         match result {
             Ok(()) => *recovery = None,
             Err(error) if transport_failed(&error) => {
-                // Preserve the complete stage until we know whether publication succeeded.
-                *recovery = None;
                 self.forget_upload_session(host_id, &current).await;
                 let reconciliation = async {
                     let mut attempt = 0;
@@ -797,8 +829,20 @@ impl Sftp {
                         .await;
                         let result = match check {
                             Ok(None) => {
-                                // The link may have succeeded before the staging name was removed.
-                                *recovery = Some(UploadStaging::Confirmed(staging.clone()));
+                                // A link can succeed before removing the staging name. The
+                                // destination confirms publication but says nothing about
+                                // what currently occupies the staging path.
+                                if original == "missing" {
+                                    if let Some(conn) = session {
+                                        let stage = tokio::time::timeout(
+                                            Duration::from_secs(5),
+                                            staging_attrs(&conn, &staging),
+                                        ).await;
+                                        if !matches!(stage, Ok(Ok(None))) {
+                                            *recovery = Some(UploadStaging::Possible(staging.clone()));
+                                        }
+                                    }
+                                }
                                 return Ok(());
                             }
                             Ok(Some((conn, stage))) => {
@@ -906,27 +950,23 @@ impl Sftp {
                     if staging.is_none() {
                         create_attempted = true;
                         progress(UploadProgress::CreatingStage);
-                        let file = match open_staging(&conn, remote).await {
+                        let file = match open_staging(&conn.s, remote).await {
                             Ok(file) => file,
                             Err(error) => {
-                                use russh_sftp::client::error::Error as SftpError;
-                                if matches!(&error, SftpError::Status(status) if matches!(status.status_code,
-                                    StatusCode::NoSuchFile | StatusCode::PermissionDenied | StatusCode::Failure
-                                    | StatusCode::BadMessage | StatusCode::OpUnsupported))
-                                {
+                                if staging_create_rejected(&error) {
                                     progress(UploadProgress::StageNotCreated);
                                 }
                                 return Err(sftp_err(error));
                             }
                         };
-                        create_confirmed = true;
-                        progress(UploadProgress::Staged);
                         let attrs = file.metadata().await.map_err(sftp_err)?;
                         let owner = attrs.uid.ok_or_else(|| Error::Other("The server did not report the upload staging owner.".into()))?;
                         let candidate = Staging { owner, total };
                         if staging_size(&attrs, &candidate)? != 0 {
                             return Err(Error::Other("The upload staging file was changed during setup.".into()));
                         }
+                        create_confirmed = true;
+                        progress(UploadProgress::Staged);
                         staging = Some(candidate);
                         new_file = Some(file);
                     }
@@ -935,7 +975,8 @@ impl Sftp {
                 let mut offset = if new_file.is_some() {
                     0
                 } else {
-                    require_staging(&conn, remote, staging).await?.0
+                    require_staging(&conn, remote, staging).await
+                        .inspect_err(|_| progress(UploadProgress::StageUncertain))?.0
                 };
                 let current_source = tokio::fs::metadata(local).await?;
                 if current_source.len() != total || current_source.modified()? != source_metadata.modified()? {
@@ -943,6 +984,7 @@ impl Sftp {
                 }
                 let mut digest = checkpoint.1.clone();
                 if offset < checkpoint.0 {
+                    progress(UploadProgress::StageUncertain);
                     return Err(Error::Other("The partial upload shrank since its last checkpoint. Start the upload again.".into()));
                 }
                 if offset > 0 && offset < total {
@@ -950,8 +992,10 @@ impl Sftp {
                     source.seek(SeekFrom::Start(checkpoint.0)).await?;
                     let tail = offset - checkpoint.0;
                     if hash_into(&mut source, tail, &mut digest).await? != tail
-                        || !remote_matches(&conn, remote, finish_hash(digest.clone()), offset).await?
+                        || !remote_matches(&conn, remote, finish_hash(digest.clone()), offset).await
+                            .inspect_err(|_| progress(UploadProgress::StageUncertain))?
                     {
+                        progress(UploadProgress::StageUncertain);
                         return Err(Error::Other("The partial upload no longer matches the source. Start the upload again.".into()));
                     }
                     checkpoint = (offset, digest.clone());
@@ -995,8 +1039,12 @@ impl Sftp {
                 }
                 progress(UploadProgress::Sending(total));
                 progress(UploadProgress::Verifying);
-                let (size, modified) = require_staging(&conn, remote, staging).await?;
-                if size != total || !remote_matches(&conn, remote, expected, total).await? {
+                let (size, modified) = require_staging(&conn, remote, staging).await
+                    .inspect_err(|_| progress(UploadProgress::StageUncertain))?;
+                if size != total || !remote_matches(&conn, remote, expected, total).await
+                    .inspect_err(|_| progress(UploadProgress::StageUncertain))?
+                {
+                    progress(UploadProgress::StageUncertain);
                     return Err(Error::Other("The uploaded bytes did not match the approved file. Start the upload again.".into()));
                 }
                 if !create_confirmed {
@@ -1107,6 +1155,33 @@ mod tests {
         attrs.permissions = Some(0o100600);
         attrs.size = Some(11);
         assert!(staging_size(&attrs, &expected).is_err());
+    }
+
+    #[tokio::test]
+    async fn upload_publication_waits_for_result_after_cancellation() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (started, publishing) = tokio::sync::oneshot::channel();
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let mut task = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                publish_if_running(&cancel, async {
+                    started.send(()).unwrap();
+                    response.await.unwrap();
+                    Ok(())
+                }).await
+            }
+        });
+        publishing.await.unwrap();
+        cancel.store(true, Ordering::SeqCst);
+        assert!(tokio::time::timeout(Duration::from_millis(250), &mut task).await.is_err());
+        reply.send(()).unwrap();
+        assert!(task.await.unwrap().is_ok());
+
+        let next = publish_if_running(&cancel, async {
+            panic!("cancellation should stop the next publication");
+        }).await;
+        assert!(matches!(next, Err(Error::Other(message)) if message.contains("cancelled")));
     }
 
     #[tokio::test]

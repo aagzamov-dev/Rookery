@@ -45,6 +45,7 @@ export function TerminalPane({ termKey, hostId, visible, active = visible, disco
     const ro = new ResizeObserver(() => terminalRegistry.fit(termKey));
     if (ref.current) ro.observe(ref.current);
     return () => {
+      terminalRegistry.setVisible(termKey, false);
       cancelAnimationFrame(raf);
       ro.disconnect();
     };

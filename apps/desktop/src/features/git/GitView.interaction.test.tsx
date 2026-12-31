@@ -20,7 +20,7 @@ import { useHosts } from "../../stores/hosts";
 import { useEditor } from "../../stores/editor";
 import { forgetHost, noteChange, replaceText, textOf } from "../editor/actions";
 
-const host: Host = { id: "host", name: "Test server", address: "127.0.0.1", port: 22, env_label: "dev", group_id: null, tags: [], identity_id: null, jump_host_id: null, theme: null, start_view: "terminal", start_folder: "/repo", auto_reconnect: false, keepalive_s: 30, log_session: false, refresh: { mode: "inherit", interval_s: null, collect: null, desktop: null, mobile: null, wifi_only: null }, sort: 0, created_at: 0, updated_at: 0 };
+const host: Host = { id: "host", name: "Test server", address: "127.0.0.1", port: 22, env_label: "dev", group_id: null, tags: [], identity_id: null, jump_host_id: null, theme: null, start_view: "terminal", start_folder: "/repo", auto_reconnect: false, keepalive_s: 30, terminal_mode: "standard", restore_terminals: true, log_session: false, refresh: { mode: "inherit", interval_s: null, collect: null, desktop: null, mobile: null, wifi_only: null }, sort: 0, created_at: 0, updated_at: 0 };
 const file = (path: string, index = ".", worktree = "M", original: string | null = null): GitFile => ({ path, index, worktree, original_path: original, conflicted: false });
 const snapshot = (files: GitFile[]): GitStatus => ({ root: "/repo", branch: "main", upstream: "origin/main", ahead: 0, behind: 0, operation: null, files, branches: ["main"], remotes: ["origin"], stashes: [] });
 let container: HTMLDivElement;
@@ -234,4 +234,15 @@ it("folder discard of many files needs the folder name typed", async () => {
   await click("Discard folder lib");
   expect(button("Discard 12 changes in lib", document.body).disabled).toBe(true);
   expect(ipc.action).not.toHaveBeenCalled();
+});
+
+it("offers only Apply for an existing stash and sends the selected object ID", async () => {
+  const entry = { reference: "stash@{1}", oid: "a".repeat(40), subject: "local edits" };
+  current.stashes = [entry];
+  await render();
+  const panel = button("Stash changes").closest("details")!;
+  expect(Array.from(panel.querySelectorAll("button"), (item) => item.textContent?.trim())).toEqual(["Stash changes", "Apply"]);
+  await click("Apply", panel);
+  expect(ipc.action).toHaveBeenCalledExactlyOnceWith("host", "/repo",
+    { kind: "stash_apply", reference: entry.reference, oid: entry.oid }, expect.any(Boolean));
 });

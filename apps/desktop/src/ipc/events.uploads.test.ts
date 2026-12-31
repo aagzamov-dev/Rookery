@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { useSessions } from "../stores/sessions";
+import type { SessionInfo } from "./bindings/SessionInfo";
 import { dispatch } from "./events";
 import { api } from "./api";
 import type { ImageImportJob } from "./bindings/ImageImportJob";
@@ -176,4 +178,26 @@ it("recovers an accepted file when the batch rejects after a gap and keeps dismi
   await vi.waitFor(() => expect(useFiles.getState().transfers.second?.error).toBe("Check /tmp/stage.part"));
   expect(Object.keys(useFiles.getState().transfers).sort()).toEqual(["fourth", "second", "third"]);
   expect(invoke).toHaveBeenCalledTimes(2);
+});
+
+it("refreshes SSH independently of a failed SQL status request", async () => {
+  vi.mocked(api.sqlActiveQueries).mockRejectedValue(new Error("offline"));
+  dispatch({ type: "events_lost", count: 1 });
+  await vi.waitFor(() => expect(api.sqlActiveQueries).toHaveBeenCalled());
+  expect(api.sessionsAll).toHaveBeenCalledOnce();
+});
+
+it("keeps the newest SSH snapshot when connection events are lost in a burst", async () => {
+  const host = { host_id: "burst", error: null, leases: 1, latency_ms: null };
+  let first!: (values: SessionInfo[]) => void;
+  let second!: (values: SessionInfo[]) => void;
+  vi.mocked(api.sessionsAll)
+    .mockReturnValueOnce(new Promise(resolve => { first = resolve; }))
+    .mockReturnValueOnce(new Promise(resolve => { second = resolve; }));
+  dispatch({ type: "events_lost", count: 1 });
+  dispatch({ type: "events_lost", count: 1 });
+  first([{ ...host, state: "reconnecting" }]);
+  await Promise.resolve();
+  second([{ ...host, state: "connected" }]);
+  await vi.waitFor(() => expect(useSessions.getState().byHost.burst.state).toBe("connected"));
 });

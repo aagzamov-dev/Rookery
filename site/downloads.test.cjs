@@ -1,7 +1,12 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { selectDownloads } = require('./downloads.js');
+const { selectDownloads, receiptName } = require('./downloads.js');
 const asset = (name) => ({ name, browser_download_url: `https://example.test/${name}` });
+function verified(version, name, id) {
+  const file = { ...asset(name), id };
+  const signature = { ...asset(name + '.sig'), id: id + 1 };
+  return [file, signature, asset(receiptName(version, file, signature))];
+}
 test('partial release offers ready platform and previous platform download', () => {
   const result = selectDownloads([
     { tag_name: 'v1.3.0', assets: [asset('ready-windows.json'), asset('Rookery_1.3_x64-setup.exe'), asset('Rookery_1.3_universal.dmg')] },
@@ -14,8 +19,8 @@ test('partial release offers ready platform and previous platform download', () 
 });
 test('newest stable version wins even if an older release was created later', () => {
   const result = selectDownloads([
-    { tag_name: 'v1.9.0', assets: [asset('Rookery_old.deb')] },
-    { tag_name: 'v1.10.0', assets: [asset('ready-ubuntu.json'), asset('Rookery_new.deb'), asset('Rookery_new.AppImage')] },
+    { tag_name: 'v1.9.0', assets: [asset('ready-ubuntu.json'), ...verified('1.9.0', 'Rookery_old.deb', 1)] },
+    { tag_name: 'v1.10.0', assets: [asset('ready-ubuntu.json'), ...verified('1.10.0', 'Rookery_new.deb', 3), ...verified('1.10.0', 'Rookery_new.AppImage', 5)] },
     { tag_name: 'v2.0.0', prerelease: true, assets: [asset('Rookery_beta.deb')] },
   ]);
   assert.equal(result.latest, '1.10.0');
@@ -25,4 +30,31 @@ test('newest stable version wins even if an older release was created later', ()
 test('draft releases and unfinished asset uploads are not offered', () => {
   assert.deepEqual(selectDownloads([{ tag_name: 'v1.3.0', draft: true, assets: [asset('x.deb')] }]).downloads, {});
   assert.deepEqual(selectDownloads([{ tag_name: 'v1.3.0', assets: [{ ...asset('x.deb'), state: 'starter' }] }]).downloads, {});
+});
+
+test('first-install guidance keeps operating system warnings intact', () => {
+  const { readFileSync } = require('node:fs');
+  const { join } = require('node:path');
+  for (const file of ['index.html', 'main.js', 'llms.txt', '../.github/release-notes.md', '../docs/06-AUTO-UPDATE.md']) {
+    const text = readFileSync(join(__dirname, file), 'utf8');
+    assert.doesNotMatch(text, /com\.apple\.quarantine|run anyway|updates install by themselves/i, file);
+  }
+});
+
+test('new downloads require an uploaded marker, a single installer and its uploaded signature', () => {
+  const name = 'Rookery_1.4.2_universal.dmg';
+  const ready = asset('ready-macos.json');
+  const [installer, signature, receipt] = verified('1.4.2', name, 11);
+  const select = (assets) => selectDownloads([
+    { tag_name: 'v1.4.2', assets },
+    { tag_name: 'v1.4.1', assets: [asset('Rookery_1.4.1_universal.dmg')] },
+  ]).downloads.mac.version;
+  assert.equal(select([ready, installer, signature, receipt]), '1.4.2');
+  assert.equal(select([ready, installer, signature]), '1.4.1');
+  assert.equal(select([ready, installer, signature, { ...receipt, state: 'starter' }]), '1.4.1');
+  assert.equal(select([installer, signature, receipt]), '1.4.1');
+  assert.equal(select([{ ...ready, state: 'starter' }, installer, signature, receipt]), '1.4.1');
+  assert.equal(select([ready, installer, receipt]), '1.4.1');
+  assert.equal(select([ready, installer, receipt, { ...signature, state: 'starter' }]), '1.4.1');
+  assert.equal(select([ready, installer, signature, receipt, asset('other.DMG')]), '1.4.1');
 });

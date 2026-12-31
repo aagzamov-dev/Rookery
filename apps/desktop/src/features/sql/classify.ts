@@ -78,8 +78,28 @@ export interface Risk {
   writes: boolean;
   /** Reasons to ask before running (empty = just run). */
   reasons: string[];
-  /** DDL on MySQL: it commits any open transaction at once. */
+  /** The script contains DDL that implicitly commits an open MySQL transaction. */
   mysqlDdl: boolean;
+}
+
+const withCommands = new Set(["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "VALUES", "TABLE"]);
+
+function afterCtes(tokens: string[]): number {
+  // WITH [RECURSIVE] name [(columns)] AS [[NOT] MATERIALIZED] (body), ...
+  // The splitter retains parentheses at depth zero and skips their contents.
+  let start = 1;
+  while (start < tokens.length) {
+    const as = tokens.indexOf("AS", start);
+    if (as < 0) return -1;
+    let body = as + 1;
+    if (tokens[body] === "NOT") body++;
+    if (tokens[body] === "MATERIALIZED") body++;
+    if (tokens[body] !== "(" || tokens[body + 1] !== ")") return -1;
+    const next = body + 2;
+    if (tokens[next] !== ",") return next;
+    start = next + 1;
+  }
+  return -1;
 }
 
 export function classifySql(stmts: Stmt[], dialect: "postgres" | "mysql"): Risk {
@@ -88,10 +108,29 @@ export function classifySql(stmts: Stmt[], dialect: "postgres" | "mysql"): Risk 
   let mysqlDdl = false;
   for (const s of stmts) {
     const k = kindOf(s);
-    const f = first(s);
+    let tokens = s.outerTokens.map((word) => word.toUpperCase());
+    if (first(s) === "EXPLAIN" && k === "write") {
+      // ANALYZE executes the plan. Skip its options, then check the write as usual.
+      const start = tokens.findIndex((word) => word === "WITH" || withCommands.has(word));
+      if (start < 0) reasons.push("Review the changes this execution plan may make");
+      else tokens = tokens.slice(start);
+    }
+    const f = tokens[0];
+    const commandIndex = f === "WITH" ? afterCtes(tokens) : 0;
+    const command = tokens[commandIndex];
+    const temporaryTable = (f === "CREATE" || f === "DROP") && tokens[1] === "TEMPORARY" && tokens[2] === "TABLE";
     if (k === "write" || k === "ddl") writes = true;
-    if (k === "ddl" && dialect === "mysql" && !(f === "CREATE" && has(s, "TEMPORARY"))) mysqlDdl = true;
-    if ((f === "UPDATE" || f === "DELETE") && !has(s, "WHERE")) reasons.push(`${f} without WHERE changes every row of the table`);
+    if (k === "ddl" && dialect === "mysql" && !temporaryTable) mysqlDdl = true;
+    if (f === "WITH" && k === "write") {
+      // Outer filters do not constrain rows changed inside a CTE.
+      const countChanges = (words: string[]) => words.filter((w) => /^(UPDATE|DELETE)$/i.test(w)).length;
+      if (!withCommands.has(command) || countChanges(s.words) > countChanges(tokens)) {
+        reasons.push("Review the changes inside this common table expression before running it");
+      }
+    }
+    if ((command === "UPDATE" || command === "DELETE") && !tokens.includes("WHERE", commandIndex + 1)) {
+      reasons.push(`${command} without WHERE can change every row of the table`);
+    }
     if (f === "DROP") reasons.push("DROP removes it for good");
     if (f === "TRUNCATE") reasons.push("TRUNCATE empties the table");
     if (f === "ALTER") reasons.push("ALTER changes the table structure");

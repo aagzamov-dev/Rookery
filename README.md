@@ -118,7 +118,7 @@ Built with a Rust core and Tauri's native webview. [Read about data, sync and se
 
 ## Run from source
 
-You'll need Git, Node.js 20+, Rust 1.90+ and the [Tauri 2 prerequisites for your OS](https://v2.tauri.app/start/prerequisites/).
+You'll need Git, Node.js 20+, Rust 1.94+ and the [Tauri 2 prerequisites for your OS](https://v2.tauri.app/start/prerequisites/).
 
 ```bash
 git clone https://github.com/aagzamov-dev/Rookery.git

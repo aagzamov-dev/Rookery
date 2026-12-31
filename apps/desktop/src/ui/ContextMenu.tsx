@@ -1,16 +1,24 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import clsx from "clsx";
 import { Check } from "lucide-react";
 import { useVault } from "../stores/vault";
+import { ModalsSuspended } from "./primitives";
 
 export type MenuItem =
   | { kind?: "item"; label: string; icon?: ReactNode; onClick: () => void; checked?: boolean; disabled?: boolean; danger?: boolean }
   | { kind: "separator" }
   | { kind: "label"; label: string };
 
+type MenuProps = { x: number; y: number; items: MenuItem[]; onClose: () => void; className?: string };
+
+/** Portals live outside the hidden shell. Unmount their global handlers on lock too. */
+export function ContextMenu(props: MenuProps) {
+  return useContext(ModalsSuspended) ? null : <VisibleMenu {...props} />;
+}
+
 /** Right-click menu at the pointer. Closes on outside click, Esc, scroll or blur. */
-export function ContextMenu({ x, y, items, onClose, className }: { x: number; y: number; items: MenuItem[]; onClose: () => void; className?: string }) {
+function VisibleMenu({ x, y, items, onClose, className }: MenuProps) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ x, y });
 

@@ -55,8 +55,8 @@ The `workflow_run` publisher executes code from the default branch; merge these 
 6. **After restart.** Run DB migrations (already automatic) and show a toast: "Updated to 0.2.0 — what's new".
 
 ### 1.4 Before installing
-- Warn when terminals or transfers are open: "3 terminals and 1 upload will close. Update now / After I'm done". The "after I'm done" choice installs on next quit.
-- Never update while the vault is mid-write (keep the existing atomic save).
+- Download first. Before installing, check again for active uploads, database jobs and queries. Show the open terminal and transfer count, including This computer, and settle drafts and transactions. Canceling keeps the downloaded update available for retry. The update never installs automatically on quit.
+- Still required before release: coordinate native installation with outstanding vault writes and block new work during final shutdown.
 
 ---
 
@@ -108,9 +108,10 @@ Each release:
    Only the tag starts a release; pushing `main` alone runs CI only. The tag must match the version in `tauri.conf.json`. Each platform uploads independently to the same release. Completed platforms are skipped on retries; do not move a published tag or delete its release.
 4. As each platform finishes, the serialized publisher adds its manifests and makes its downloads available. Other platforms continue building. Existing `latest.json` clients wait for Windows + macOS only; upgraded clients use their platform manifest.
 
-macOS without Apple notarization: the first download shows "damaged / unidentified developer". Run `xattr -dr com.apple.quarantine "/Applications/Rookery.app"` once (it removes the "downloaded from the internet" mark); updates afterwards install normally, because the updater downloads them itself.
-
-Windows without a code-signing certificate: SmartScreen warns on the first install (More info → Run anyway). Updates install silently.
+- Download Rookery from the [official releases](https://github.com/aagzamov-dev/Rookery/releases). Check the platform, version and filename. Compare the SHA-256 digest with the release asset digest when available.
+- **Windows** uses a per-user installer. If SmartScreen warns you, pause installation until you can verify the unsigned file.
+- **macOS** uses a disk image. Drag Rookery to Applications. If macOS reports damage, stop and review [Apple’s guidance](https://support.apple.com/en-us/102445). Keep system protections enabled and report persistent warnings to the maintainers.
+- Rookery offers updates in the app. You choose when to install them.
 
 ## 3. Rules
 
@@ -133,3 +134,13 @@ To show the portable AppImage in the application menu, integrate it with your de
 PR CI adds Ubuntu core tests and desktop compilation; release builds also run typecheck, frontend tests and core tests before signing. Local mocked GitHub tests cover independent readiness, coherent legacy manifests, retries, first publication, delayed older tags and late fallback updates. Actual Ubuntu packages, keyring, Wayland/X11, notification/hotkey behavior, administrator-assisted `.deb` updates and GitHub publishing still need validation on their target systems.
 
 Parallel platform preparation can create duplicate draft releases for the same tag. The publisher validates their commit IDs, chooses the already-public release (otherwise the earliest draft), and copies completed signed platforms into it with the readiness marker last. Identical partial copies are reused; conflicting payloads or commits stop publication. Duplicate drafts are retained while active jobs may still upload to them. Only the canonical release becomes public, and old tags never replace newer releases as latest.
+
+## Publisher verification
+
+The trusted publisher builds the locked helper in `.github/verify-update`. It checks signed updater packages against the public key from the default branch before updating manifests. It reads the actual release bytes and checks the version in the signed comment. For compatibility, signatures without a version are accepted only through 1.4.1. After 1.4.1 the builder also signs the universal first-install DMG. The publisher checks its detached signature and version separately from the macOS updater archive. The Tauri signature does not establish Apple notarization or confirm that Gatekeeper accepts the app.
+
+A GitHub asset in the `starter` state is incomplete. Builders can retry incomplete markers. Invalid completed markers and mismatched signatures stop publication. A publisher run reads each distinct signed updater asset it reconciles, which increases download time for older releases.
+
+For versions after 1.4.1 the publisher rejects multiple uploaded installer choices for a ready target, including files outside the build marker. The builder writes a ready marker when uploads finish. After verifying the canonical copies, the publisher writes a separate receipt whose name includes the version, installer filename and GitHub IDs of the installer and its signature. A late platform can join a public release only after this verification step enables its website link.
+
+On page load, history restoration and every ordinary download or retry click, the download page checks fresh release metadata for an uploaded platform marker, a single installer per format, an uploaded signature and a matching receipt. If these are missing or ambiguous, it tries the previous stable build. If fetching metadata fails or takes longer than ten seconds, downloads fall back to GitHub Releases. Opening a link in another tab or copying its address also uses GitHub Releases. The publisher verifies the bytes. The receipt records workflow completion and relies on trusted release write access. It does not independently authenticate a manual download or prevent someone with release write access from replacing files.

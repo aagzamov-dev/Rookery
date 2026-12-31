@@ -4,11 +4,12 @@
 //! The confirmed job stages remote uploads privately and verifies the bytes, Docker daemon, and
 //! tag conflicts before calling `docker load`. If the load result is lost, inventory on that daemon
 //! can show which images are present. Keep the staged file because Docker may still be reading it.
-//! Local imports revalidate the source and pass its path to Docker as one argument.
+//! Local imports verify the archive before passing its open file handle to Docker.
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
-use std::io::Read;
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -48,6 +49,10 @@ const LOAD_SECONDS: u64 = 30 * 60;
 const MIB: u64 = 1024 * 1024;
 const NOT_DOCKER: &str = "This is not a Docker image file (made with docker save).";
 const CHANGED: &str = "The file changed after you confirmed; import again.";
+const DAEMON_CHANGED: &str = "The Docker daemon changed since preflight. Open a new import preview.";
+const DAEMON_ID_MARKER: &str = "ROOKERY-DOCKER-ID:";
+const DAEMON_ID_FORMAT: &str = "ROOKERY-DOCKER-ID:{{json .ID}}";
+const INVENTORY_FORMAT: &str = "{{json .}}";
 const DEFAULT_UPLOAD_DIR: &str = "/var/tmp";
 const PREVIEW_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_PREVIEWS: usize = 16;
@@ -160,6 +165,29 @@ fn inspect_and_hash(path: &Path, cancel: Option<Arc<AtomicBool>>) -> Result<Insp
 
 fn file_metadata_changed(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
     before.len() != after.len() || before.modified().ok() != after.modified().ok()
+}
+
+fn open_verified_archive(path: &Path, size: u64, hash: [u8; 32], cancel: Arc<AtomicBool>) -> Result<(File, Metadata)> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path).map_err(|e| Error::Other(format!("Cannot read {}: {e}", path.display())))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != size {
+        return Err(Error::Other(CHANGED.into()));
+    }
+    let counted = Counting { inner: (&mut file).take(size), n: 0, cancel: Some(cancel) };
+    let mut reader = HashingReader { inner: counted, hash: Context::new(&SHA256), bytes: 0 };
+    std::io::copy(&mut reader, &mut std::io::sink())?;
+    if reader.bytes != size || reader.hash.finish().as_ref() != hash || file_metadata_changed(&meta, &file.metadata()?) {
+        return Err(Error::Other(CHANGED.into()));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok((file, meta))
 }
 
 fn read_up_to(r: &mut impl Read, buf: &mut [u8]) -> Result<usize> {
@@ -992,7 +1020,12 @@ struct ImportDestination {
 
 struct ImportApproval {
     inventory: TagInventory,
-    daemon_id: Option<String>,
+    daemon: ApprovedDaemon,
+}
+
+enum ApprovedDaemon {
+    Local { endpoint: String, id: String },
+    Remote(String),
 }
 
 struct ImportPreviewReceipt {
@@ -1077,6 +1110,89 @@ fn changed_replacements(expected: &[ImageTagIds], approved: &TagInventory, curre
     }).collect()
 }
 
+fn check_tag_replacements(expected: &[ImageTagIds], approved: &TagInventory, current: &TagInventory) -> Result<()> {
+    if let Some(first) = changed_replacements(expected, approved, current).first() {
+        return Err(Error::Other(format!(
+            "Docker tags changed since confirmation (including {first}). Open a new import preview to review the current replacements."
+        )));
+    }
+    Ok(())
+}
+
+fn inventory_from_output(expected: &[ImageTagIds], out: &str) -> TagInventory {
+    image_tags(expected, crate::images::parse_image_ls(out).into_iter()
+        .map(|row| (format!("{}:{}", row.repository, row.tag), row.id)))
+}
+
+fn local_inventory(expected: &[ImageTagIds], out: &str) -> Result<TagInventory> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Row {
+        #[serde(rename = "ID")]
+        id: String,
+        repository: String,
+        tag: String,
+    }
+
+    let bad_inventory = || Error::Other("Could not verify Docker tags. Open a new import preview.".into());
+    let names: BTreeSet<_> = expected.iter().map(|image| image.tag.as_str()).collect();
+    let mut inventory = TagInventory::new();
+    for line in out.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let row: Row = serde_json::from_str(line).map_err(|_| bad_inventory())?;
+        let id = row.id.strip_prefix("sha256:").unwrap_or(&row.id);
+        if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(bad_inventory());
+        }
+        let valid_repository = !row.repository.is_empty()
+            && row.repository.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.-/:[]".contains(&byte));
+        if !valid_repository && row.repository != "<none>" {
+            return Err(bad_inventory());
+        }
+        if row.tag == "<none>" {
+            continue;
+        }
+        if !valid_repository || row.tag.is_empty()
+            || !row.tag.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+        {
+            return Err(bad_inventory());
+        }
+        // Compare the same references the archive preview can identify. Docker can also list
+        // unrelated references outside those rules, including bracketed IPv6 registries.
+        if let Some(tag) = normalize_ref(&format!("{}:{}", row.repository, row.tag))
+            .filter(|tag| names.contains(tag.as_str()))
+        {
+            inventory.entry(tag).or_default().insert(id.to_owned());
+        }
+    }
+    Ok(inventory)
+}
+
+fn unverified_daemon() -> Error {
+    Error::Other("Could not verify the Docker daemon identity. Open a new import preview.".into())
+}
+
+fn parse_daemon_id(out: &str) -> Result<String> {
+    let mut values = out.lines().filter_map(|line| line.trim().strip_prefix(DAEMON_ID_MARKER));
+    let id = match (values.next(), values.next()) {
+        (Some(value), None) => serde_json::from_str::<String>(value).ok(),
+        _ => None,
+    };
+    id.filter(|id| !id.is_empty() && !id.chars().any(|c| c.is_whitespace() || c.is_control()))
+        .ok_or_else(unverified_daemon)
+}
+
+fn check_daemon_id(actual: &str, approved: &str) -> Result<()> {
+    if actual != approved {
+        return Err(Error::Other(DAEMON_CHANGED.into()));
+    }
+    Ok(())
+}
+
+async fn local_daemon_id(endpoint: &str) -> Result<String> {
+    let out = crate::computer::run_docker_at(endpoint, &["info", "--format", DAEMON_ID_FORMAT], 30, false, None).await?;
+    parse_daemon_id(&out)
+}
+
 fn proven_present(expected: &[ImageTagIds], inventory: &TagInventory) -> Vec<String> {
     expected.iter().filter_map(|image| {
         let ids = inventory.get(&image.tag)?;
@@ -1088,25 +1204,37 @@ fn expired_preview() -> Error {
     Error::Other("The import preview expired. Choose the archive again.".into())
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum ImportAdmission {
+    #[default]
+    Open,
+    Locking,
+    Exiting,
+}
+
+#[derive(Default)]
+struct ImportJobs {
+    admission: ImportAdmission,
+    /// Job id → (cancel flag, host). The slot stays occupied through staging cleanup.
+    running: HashMap<String, (Arc<AtomicBool>, String)>,
+}
+
 pub struct ImageImports {
     db: Arc<Db>,
     conns: Arc<ConnectionManager>,
     sudo: Arc<Sudo>,
     sftp: Arc<Sftp>,
     events: broadcast::Sender<CoreEvent>,
-    /// Running jobs: id → (cancel flag, host). The slot stays occupied through staging cleanup.
-    running: Mutex<HashMap<String, (Arc<AtomicBool>, String)>>,
+    jobs: Mutex<ImportJobs>,
     status: Mutex<Vec<ImageImportJob>>,
     previews: Mutex<HashMap<String, ImportPreviewReceipt>>,
-    /// Set while the app locks: no job starts.
-    stopping: AtomicBool,
 }
 
 impl ImageImports {
     pub fn new(db: Arc<Db>, conns: Arc<ConnectionManager>, sudo: Arc<Sudo>, sftp: Arc<Sftp>, events: broadcast::Sender<CoreEvent>) -> Self {
         Self {
             db, conns, sudo, sftp, events,
-            running: Default::default(), status: Default::default(), previews: Default::default(), stopping: AtomicBool::new(false),
+            jobs: Default::default(), status: Default::default(), previews: Default::default(),
         }
     }
 
@@ -1128,8 +1256,8 @@ impl ImageImports {
             })
         };
         let archive = Self::inspect_with(path, None).await?;
-        let _running = self.running.lock();
-        if self.stopping.load(Ordering::SeqCst) {
+        let jobs = self.jobs.lock();
+        if jobs.admission != ImportAdmission::Open {
             return Err(Error::VaultLocked);
         }
         let mut previews = self.previews.lock();
@@ -1176,18 +1304,25 @@ impl ImageImports {
         };
         // The inventory used to warn about replacements also forms the approval baseline.
         let (images, approval) = if space.problem.is_none() {
-            let daemon_id = match &h {
-                Some(h) => Some(self.docker_daemon_id(h, host_id).await?),
-                None => None,
+            let (images, daemon) = match &h {
+                Some(h) => {
+                    let id = self.docker_daemon_id(h, host_id).await?;
+                    let images = crate::images::list(&self.conns, &self.sudo, host_id).await?;
+                    self.verify_docker_daemon(h, host_id, &id).await?;
+                    (images, ApprovedDaemon::Remote(id))
+                }
+                None => {
+                    let endpoint = crate::computer::docker_endpoint();
+                    let id = local_daemon_id(&endpoint).await?;
+                    let images = crate::images::list_local(&self.sudo, &endpoint).await?;
+                    check_daemon_id(&local_daemon_id(&endpoint).await?, &id)?;
+                    (images, ApprovedDaemon::Local { endpoint, id })
+                }
             };
-            let images = crate::images::list(&self.conns, &self.sudo, host_id).await?;
-            if let (Some(h), Some(daemon_id)) = (&h, &daemon_id) {
-                self.verify_docker_daemon(h, host_id, daemon_id).await?;
-            }
             let inventory = image_tags(
                 &expected_tags(&info), images.iter().map(|image| (image.reference.clone(), image.id.clone())),
             );
-            (images, Some(ImportApproval { inventory, daemon_id }))
+            (images, Some(ImportApproval { inventory, daemon }))
         } else {
             (Vec::new(), None)
         };
@@ -1208,26 +1343,19 @@ impl ImageImports {
     }
 
     async fn docker_daemon_id(&self, h: &SshHandle, host_id: &str) -> Result<String> {
-        const MARKER: &str = "ROOKERY-DOCKER-ID:";
-        let format = sh_quote(&format!("{MARKER}{{{{json .ID}}}}"));
+        let format = sh_quote(DAEMON_ID_FORMAT);
         let out = self.sudo.exec_docker(h, host_id, &format!("info --format {format}"), Duration::from_secs(30)).await?;
         if out.exit.is_none() {
             return Err(Error::Ssh("connection lost while identifying the Docker daemon".into()));
         }
-        let mut values = out.stdout.lines().filter_map(|line| line.trim().strip_prefix(MARKER));
-        let id = match (out.exit, values.next(), values.next()) {
-            (Some(0), Some(value), None) => serde_json::from_str::<String>(value).ok(),
-            _ => None,
-        };
-        id.filter(|id| !id.is_empty() && !id.chars().any(|c| c.is_whitespace() || c.is_control()))
-            .ok_or_else(|| Error::Other("Could not verify the Docker daemon identity. Open a new import preview.".into()))
+        if out.exit != Some(0) {
+            return Err(unverified_daemon());
+        }
+        parse_daemon_id(&out.stdout)
     }
 
     async fn verify_docker_daemon(&self, h: &SshHandle, host_id: &str, approved: &str) -> Result<()> {
-        if self.docker_daemon_id(h, host_id).await? != approved {
-            return Err(Error::Other("The Docker daemon changed since preflight. Open a new import preview.".into()));
-        }
-        Ok(())
+        check_daemon_id(&self.docker_daemon_id(h, host_id).await?, approved)
     }
 
     /// Free space before the upload. This computer: nothing to check.
@@ -1294,11 +1422,13 @@ impl ImageImports {
         let id = new_id();
         let cancel = Arc::new(AtomicBool::new(false));
         let receipt = {
-            let mut running = self.running.lock();
-            if self.stopping.load(Ordering::SeqCst) {
-                return Err(Error::Other("Rookery is locking; no import can start now.".into()));
+            let mut jobs = self.jobs.lock();
+            match jobs.admission {
+                ImportAdmission::Open => {}
+                ImportAdmission::Locking => return Err(Error::Other("Rookery is locking; no import can start now.".into())),
+                ImportAdmission::Exiting => return Err(Error::Other("Rookery is closing; no import can start now.".into())),
             }
-            if running.values().any(|(_, host)| *host == req.host_id) {
+            if jobs.running.values().any(|(_, host)| *host == req.host_id) {
                 return Err(Error::Other("Another import to this server is still running. Wait for it to finish or cancel it.".into()));
             }
             let mut previews = self.previews.lock();
@@ -1315,7 +1445,7 @@ impl ImageImports {
                 return Err(Error::Other(CHANGED.into()));
             }
             let receipt = previews.remove(&req.preview_id).ok_or_else(expired_preview)?;
-            running.insert(id.clone(), (cancel.clone(), req.host_id.clone()));
+            jobs.running.insert(id.clone(), (cancel.clone(), req.host_id.clone()));
             receipt
         };
         let this = self.clone();
@@ -1383,41 +1513,54 @@ impl ImageImports {
             }
             job.phase = String::new();
             job.retry_attempt = None;
-            this.running.lock().remove(&job_id);
+            this.jobs.lock().running.remove(&job_id);
             this.emit(&job);
         });
         Ok(id)
     }
 
     pub fn cancel(&self, job_id: &str) {
-        if let Some((flag, _)) = self.running.lock().get(job_id) {
+        if let Some((flag, _)) = self.jobs.lock().running.get(job_id) {
             flag.store(true, Ordering::SeqCst);
         }
     }
 
     pub fn cancel_all(&self) {
-        for (flag, _) in self.running.lock().values() {
+        for (flag, _) in self.jobs.lock().running.values() {
             flag.store(true, Ordering::SeqCst);
         }
     }
 
-    /// Lock / quit: no new job starts and every running one is cancelled. [`Self::allow_new`] undoes it.
+    /// Stop admitting jobs during vault lock and cancel every running job.
     pub fn begin_shutdown(&self) {
-        // Under the same lock as `start`, so no job slips in between the flag and the cancel.
-        let running = self.running.lock();
-        self.stopping.store(true, Ordering::SeqCst);
+        self.stop_jobs(ImportAdmission::Locking);
+    }
+
+    /// Permanently close admission once native exit has been accepted.
+    pub fn begin_exit(&self) {
+        self.stop_jobs(ImportAdmission::Exiting);
+    }
+
+    fn stop_jobs(&self, admission: ImportAdmission) {
+        let mut jobs = self.jobs.lock();
+        if jobs.admission != ImportAdmission::Exiting {
+            jobs.admission = admission;
+        }
         self.previews.lock().clear();
-        for (flag, _) in running.values() {
+        for (flag, _) in jobs.running.values() {
             flag.store(true, Ordering::SeqCst);
         }
     }
 
     pub fn allow_new(&self) {
-        self.stopping.store(false, Ordering::SeqCst);
+        let mut jobs = self.jobs.lock();
+        if jobs.admission == ImportAdmission::Locking {
+            jobs.admission = ImportAdmission::Open;
+        }
     }
 
     pub fn has_running(&self) -> bool {
-        !self.running.lock().is_empty()
+        !self.jobs.lock().running.is_empty()
     }
 
     /// Wait (at most `max`) until every job has finished, temporary files cleaned up included.
@@ -1462,17 +1605,40 @@ impl ImageImports {
         let host_id = receipt.host_id.as_str();
         let info = &receipt.archive.info;
         self.validate_destination(host_id, receipt.destination.as_ref())?;
-        if host_id == crate::computer::ID {
-            let actual = stoppable!(Self::inspect_with(&receipt.path, Some(cancel.clone())))?;
-            if actual.hash != receipt.archive.hash {
+        let approval = receipt.approval.as_ref().ok_or_else(expired_preview)?;
+        if let ApprovedDaemon::Local { endpoint, id } = &approval.daemon {
+            if cancel.load(Ordering::SeqCst) {
+                return Ok(Outcome::Cancelled);
+            }
+            let path = Self::check_path(&receipt.path)?;
+            let size = info.file_bytes;
+            let hash = receipt.archive.hash;
+            let flag = cancel.clone();
+            let verified = tokio::task::spawn_blocking(move || open_verified_archive(&path, size, hash, flag));
+            let (file, metadata) = stoppable!(verified)
+                .map_err(|e| Error::Other(format!("reading the file failed: {e}")))??;
+            stoppable!(async {
+                if crate::computer::docker_endpoint() != *endpoint {
+                    return Err(Error::Other(DAEMON_CHANGED.into()));
+                }
+                check_daemon_id(&local_daemon_id(endpoint).await?, id)?;
+                let args = ["image", "ls", "--no-trunc", "--format", INVENTORY_FORMAT];
+                let out = crate::computer::run_docker_at(endpoint, &args, 30, false, None).await?;
+                let current = local_inventory(&job.expected, &out)?;
+                check_tag_replacements(&job.expected, &approval.inventory, &current)?;
+                check_daemon_id(&local_daemon_id(endpoint).await?, id)
+            })?;
+            if file_metadata_changed(&metadata, &file.metadata()?) {
                 return Err(Error::Other(CHANGED.into()));
             }
-            return self.load_local(&receipt.path, cancel, job).await;
+            return self.load_local(endpoint, file, cancel, job).await;
         }
 
         let destination = receipt.destination.as_ref().ok_or_else(expired_preview)?;
-        let approval = receipt.approval.as_ref().ok_or_else(expired_preview)?;
-        let daemon_id = approval.daemon_id.as_deref().ok_or_else(expired_preview)?;
+        let ApprovedDaemon::Remote(daemon_id) = &approval.daemon else {
+            return Err(expired_preview());
+        };
+        let daemon_id = daemon_id.as_str();
         let lease = self.sftp.acquire_upload_lease(&destination.ssh, cancel, |attempt| {
             job.retry_attempt = attempt;
             job.phase = "paused".into();
@@ -1520,7 +1686,7 @@ impl ImageImports {
             |progress| {
                 job.retry_attempt = None;
                 match progress {
-                    UploadProgress::CreatingStage => {
+                    UploadProgress::CreatingStage | UploadProgress::StageUncertain => {
                         *temp.lock() = Some(UploadStaging::Possible(remote.clone()));
                         return;
                     }
@@ -1555,6 +1721,9 @@ impl ImageImports {
             return Ok(Outcome::Cancelled);
         };
 
+        // A failed pre-load check can mean another file occupies this path.
+        // Only the successful checks below restore automatic cleanup.
+        *temp.lock() = Some(UploadStaging::Possible(remote.clone()));
         let mut attempt = 0;
         let h = loop {
             self.validate_destination(host_id, Some(destination))?;
@@ -1583,6 +1752,7 @@ impl ImageImports {
             }
         };
         self.validate_destination(host_id, Some(destination))?;
+        *temp.lock() = Some(UploadStaging::Confirmed(remote.clone()));
         if cancel.load(Ordering::SeqCst) {
             return Ok(Outcome::Cancelled);
         }
@@ -1625,17 +1795,12 @@ impl ImageImports {
             }
         }
         let current = self.remote_inventory(h, job).await?;
-        let changed = changed_replacements(&job.expected, approved, &current);
-        if let Some(first) = changed.first() {
-            return Err(Error::Other(format!(
-                "Docker tags changed since confirmation (including {first}). Open a new import preview to review the current replacements."
-            )));
-        }
+        check_tag_replacements(&job.expected, approved, &current)?;
         self.verify_docker_daemon(h, &job.host_id, daemon_id).await
     }
 
     async fn remote_inventory(&self, h: &SshHandle, job: &ImageImportJob) -> Result<TagInventory> {
-        let args = format!("image ls --no-trunc --format {}", sh_quote("{{json .}}"));
+        let args = format!("image ls --no-trunc --format {}", sh_quote(INVENTORY_FORMAT));
         let out = self.sudo.exec_docker(h, &job.host_id, &args, Duration::from_secs(30)).await?;
         if out.exit.is_none() {
             return Err(Error::Ssh("connection lost while listing images".into()));
@@ -1643,8 +1808,7 @@ impl ImageImports {
         if out.exit != Some(0) {
             return Err(Error::Other(clean_message(&out.stdout)));
         }
-        Ok(image_tags(&job.expected, crate::images::parse_image_ls(&out.stdout).into_iter()
-            .map(|row| (format!("{}:{}", row.repository, row.tag), row.id))))
+        Ok(inventory_from_output(&job.expected, &out.stdout))
     }
 
     async fn reconcile_load(&self, job: &mut ImageImportJob, info: &ImageArchiveInfo, destination: &ImportDestination, daemon_id: &str, lease: &crate::ssh::Lease, cancel: &AtomicBool) {
@@ -1689,12 +1853,14 @@ impl ImageImports {
         }
     }
 
-    /// This computer: no upload, `docker load -i <path>` with the path as one argument (no shell).
-    async fn load_local(&self, path: &str, cancel: &AtomicBool, job: &mut ImageImportJob) -> Result<Outcome> {
+    /// This computer: Docker reads the verified file on stdin without reopening the path.
+    async fn load_local(&self, endpoint: &str, file: File, cancel: &AtomicBool, job: &mut ImageImportJob) -> Result<Outcome> {
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(Outcome::Cancelled);
+        }
         job.phase = "loading".into();
         self.emit(job);
-        let args = vec!["load".to_string(), "-i".to_string(), path.to_string()];
-        let run = crate::computer::run_output("docker", &args, None, LOAD_SECONDS, true);
+        let run = crate::computer::run_docker_at(endpoint, &["load"], LOAD_SECONDS, true, Some(file));
         let Some(result) = until_cancelled(run, cancel).await else {
             job.add_note("Cancelled while docker load was running. The Docker command was stopped, but Docker may already have loaded some images: refresh the list.");
             return Ok(Outcome::Cancelled);
@@ -1841,6 +2007,10 @@ pub(crate) async fn exercise_interrupted_import(core: &crate::Core, host_id: &st
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    mod live;
+    #[cfg(unix)]
+    mod local;
     mod recovery;
     use super::*;
     use std::io::Write;
@@ -2209,7 +2379,7 @@ mod tests {
         let preview = imports.inspect(host_id, path).await.unwrap();
         let err = imports.start(ImageImportRequest { host_id: host_id.into(), preview_id: preview.id }).unwrap_err();
         assert!(err.to_string().contains("Check the destination"));
-        assert!(imports.running.lock().is_empty());
+        assert!(!imports.has_running());
     }
 
     #[tokio::test]
@@ -2228,7 +2398,8 @@ mod tests {
             id: String::new(), group_id: None, name: "fixture".into(), address: "test.invalid".into(),
             port: 22, env_label: EnvLabel::Dev, tags: Vec::new(), identity_id: Some(identity.id.clone()), jump_host_id: None,
             theme: None, start_view: Default::default(), start_folder: None, auto_reconnect: false,
-            keepalive_s: 30, log_session: false, refresh: Default::default(), sort: 0, created_at: 0, updated_at: 0,
+            keepalive_s: 30, terminal_mode: Default::default(), restore_terminals: true,
+            log_session: false, refresh: Default::default(), sort: 0, created_at: 0, updated_at: 0,
         }).unwrap();
         let path = write_tmp(dir.path(), "a.tar", &docker_tar(&["a:1"]));
         let preview = imports.inspect(&host.id, path.to_str().unwrap()).await.unwrap();
@@ -2299,7 +2470,7 @@ mod tests {
         let core = crate::Core::init(dir.path()).unwrap();
         let imports = core.image_imports.clone();
         let flag = Arc::new(AtomicBool::new(false));
-        imports.running.lock().insert("j1".into(), (flag.clone(), crate::computer::ID.into()));
+        imports.jobs.lock().running.insert("j1".into(), (flag.clone(), crate::computer::ID.into()));
         let err = imports.start(ImageImportRequest {
             host_id: crate::computer::ID.into(), preview_id: "unused".into(),
         }).unwrap_err();
@@ -2594,6 +2765,26 @@ mod tests {
     // ---- the job around a changed file, and shutdown
 
     #[tokio::test]
+    async fn import_exit_admission_stays_closed_after_lock_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        let imports = &core.image_imports;
+        let host_id = crate::computer::ID;
+        let path = write_tmp(dir.path(), "a.tar", &docker_tar(&["a:1"]));
+        let path = path.to_str().unwrap();
+
+        core.lock(false).await;
+        let preview = imports.inspect(host_id, path).await.unwrap();
+        imports.begin_exit();
+        core.lock(false).await;
+
+        assert!(matches!(imports.inspect(host_id, path).await, Err(Error::VaultLocked)));
+        let error = imports.start(ImageImportRequest { host_id: host_id.into(), preview_id: preview.id }).unwrap_err();
+        assert!(error.to_string().contains("no import can start"));
+        assert!(!imports.has_running());
+    }
+
+    #[tokio::test]
     async fn a_file_that_changed_after_confirmation_is_not_imported() {
         let dir = tempfile::tempdir().unwrap();
         let core = crate::Core::init(dir.path()).unwrap();
@@ -2605,7 +2796,8 @@ mod tests {
         let p = write_tmp(dir.path(), "a.tar", &original);
         let preview = imports.inspect(host_id, p.to_str().unwrap()).await.unwrap();
         imports.previews.lock().get_mut(&preview.id).unwrap().approval = Some(ImportApproval {
-            inventory: TagInventory::new(), daemon_id: None,
+            inventory: TagInventory::new(),
+            daemon: ApprovedDaemon::Local { endpoint: String::new(), id: String::new() },
         });
         std::fs::write(p, changed).unwrap();
         let mut rx = core.subscribe_events();
@@ -2628,7 +2820,7 @@ mod tests {
         let core = crate::Core::init(dir.path()).unwrap();
         let imports = Arc::new(ImageImports::new(core.db.clone(), core.connections.clone(), core.sudo.clone(), core.sftp.clone(), core.events.clone()));
         imports.wait_idle(Duration::from_secs(5)).await;
-        imports.running.lock().insert("j".into(), (Arc::new(AtomicBool::new(false)), "h".into()));
+        imports.jobs.lock().running.insert("j".into(), (Arc::new(AtomicBool::new(false)), "h".into()));
         assert!(imports.has_running());
         let t = Instant::now();
         imports.wait_idle(Duration::from_millis(300)).await;
@@ -2636,7 +2828,7 @@ mod tests {
         let later = imports.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            later.running.lock().clear();
+            later.jobs.lock().running.clear();
         });
         let t = Instant::now();
         imports.wait_idle(Duration::from_secs(5)).await;

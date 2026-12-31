@@ -33,6 +33,8 @@ import { useUi } from "../../stores/ui";
 import { useVault } from "../../stores/vault";
 import { Button } from "../../ui/primitives";
 import { bytes, pct, rate, uptime } from "../../ui/format";
+import { BroadcastBanner } from "./terminal/BroadcastBanner";
+import { SessionMenu } from "./terminal/SessionMenu";
 import { TerminalPane } from "./terminal/TerminalPane";
 import { SnippetBar } from "../snippets/SnippetBar";
 import { terminalRegistry } from "./terminal/registry";
@@ -86,7 +88,7 @@ export function ServerTab({ hostId, active, onEditHost }: Props) {
   const unlocked = useVault((s) => !!s.status?.unlocked);
   const deferred = useTabs((s) => !!s.deferred[hostId]);
   const disconnected = !local && info?.state !== "connected";
-  const resourceActive = active && windowActive && unlocked && (local ? enabled && !deferred : !disconnected);
+  const resourceActive = active && windowActive && unlocked && !deferred && (local ? enabled : !disconnected);
 
   useEffect(() => {
     if (resourceActive && views) setVisited((current) => current.includes(views.active) ? current : [...current, views.active]);
@@ -94,8 +96,8 @@ export function ServerTab({ hostId, active, onEditHost }: Props) {
 
   // Connect when the tab is shown for the first time (not before). Restored tabs wait for a click.
   useEffect(() => {
-    if (!local && active && !deferred) void attach(hostId);
-  }, [active, deferred, hostId, attach, local]);
+    if (!local && active && unlocked && !deferred) void attach(hostId);
+  }, [active, unlocked, deferred, hostId, attach, local]);
 
   useEffect(() => {
     if (info?.state === "connected") setEverConnected(true);
@@ -279,11 +281,13 @@ function ViewBar({ hostId, current, disconnected, onSelect }: { hostId: string; 
         <div className="flex min-w-0 flex-shrink items-center gap-0.5 overflow-x-auto rounded-[7px] border border-line p-0.5 [scrollbar-width:none]">
           {views.terminals.map((t) => (
             <span key={t.key} className={clsx("group/s flex h-6 flex-none items-center rounded-[5px] font-mono text-[11px] whitespace-nowrap", views.activeTerminal === t.key ? "bg-panel2 text-text" : "text-muted")}>
-              <button className="pl-2.5 pr-1" onClick={() => setActiveTerminal(hostId, t.key)}>
+              <button title={t.tmuxId ? "Persistent tmux session" : t.title} className="max-w-44 truncate pl-2.5 pr-1" onClick={() => setActiveTerminal(hostId, t.key)}>
+                {t.tmuxId && <span className="mr-1 text-accent">tmux</span>}
                 {t.title}
               </button>
               <button
-                aria-label={`Close ${t.title}`}
+                aria-label={`${t.tmuxId ? "Detach" : "Close"} ${t.title}`}
+                title={t.tmuxId ? "Detach and keep running" : "Close terminal"}
                 className="grid h-5 w-5 place-items-center rounded opacity-0 group-hover/s:opacity-100 hover:text-text"
                 onClick={() => {
                   terminalRegistry.dispose(t.key);
@@ -299,6 +303,7 @@ function ViewBar({ hostId, current, disconnected, onSelect }: { hostId: string; 
           </button>
         </div>
       )}
+      {hostId !== COMPUTER_ID && current === "terminal" && <SessionMenu hostId={hostId} />}
       {hostId !== COMPUTER_ID && current === "terminal" && (
         <button
           disabled={disconnected}
@@ -338,24 +343,13 @@ function ViewBar({ hostId, current, disconnected, onSelect }: { hostId: string; 
 function TerminalView({ hostId, visible, active, disconnected }: { hostId: string; visible: boolean; active: boolean; disconnected: boolean }) {
   const views = useTabs((s) => s.views[hostId]);
   const panelOpen = useFiles((s) => s.byHost[hostId]?.panelOpen ?? false);
-  const broadcast = useTermUi((s) => s.broadcast);
-  const setBroadcast = useTermUi((s) => s.setBroadcast);
-  const broadcasting = broadcast.mode === "all" || (broadcast.mode === "tab" && broadcast.hostId === hostId);
   if (!views) return null;
   return (
     <div className="absolute inset-0 flex" style={{ display: visible ? "flex" : "none" }}>
       <div className="relative min-w-0 flex-1">
-        {broadcasting && (
-          <div className="absolute inset-x-0 top-0 z-10 flex items-center gap-2 border-b border-[#6A5828] bg-[#352F20] px-3 py-1 text-xs text-[#F7CB6A]">
-            <Radio size={12} /> Broadcasting — what you type goes to {terminalRegistry.broadcastTargets()} terminals
-            {broadcast.mode === "all" ? " in all tabs" : " in this tab"}
-            <button onClick={() => setBroadcast("off", null)} className="ml-auto text-text underline">
-              Stop
-            </button>
-          </div>
-        )}
+        <BroadcastBanner hostId={hostId} />
         {views.terminals.map((t) => (
-          hostId === COMPUTER_ID ? <ComputerTerminal key={t.key} termKey={t.key} visible={visible && views.activeTerminal === t.key} active={active && views.activeTerminal === t.key} cwd={t.cwd} container={t.container} /> : <TerminalPane key={t.key} termKey={t.key} hostId={hostId} visible={visible && views.activeTerminal === t.key} active={active && views.activeTerminal === t.key} disconnected={disconnected} opts={{ cwd: t.cwd, container: t.container }} />
+          hostId === COMPUTER_ID ? <ComputerTerminal key={t.key} termKey={t.key} visible={visible && views.activeTerminal === t.key} active={active && views.activeTerminal === t.key} cwd={t.cwd} container={t.container} /> : <TerminalPane key={t.key} termKey={t.key} hostId={hostId} visible={visible && views.activeTerminal === t.key} active={active && views.activeTerminal === t.key} disconnected={disconnected} opts={{ cwd: t.cwd, container: t.container, mode: t.mode, tmuxId: t.tmuxId }} />
         ))}
         {views.terminals.length === 0 && <div className="grid h-full place-items-center text-muted">No terminals. Use + to open one.</div>}
       </div>
@@ -373,15 +367,20 @@ function ConnectionBanner({ hostId, host, cached, onEditHost }: { hostId: string
   const err = useSessions((s) => s.errors[hostId]);
   const attaching = useSessions((s) => s.attaching[hostId]);
   const attach = useSessions((s) => s.attach);
-  const detach = useSessions((s) => s.detach);
   const clearError = useSessions((s) => s.clearError);
   const [busy, setBusy] = useState(false);
   const [trustErr, setTrustErr] = useState<string | null>(null);
 
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
   const retry = async () => {
+    if (!mounted.current) return;
     clearError(hostId);
-    await detach(hostId);
-    await attach(hostId);
+    await attach(hostId, true);
   };
 
   if (err?.kind === "unknown_host_key" || err?.kind === "host_key_changed") {
@@ -484,7 +483,6 @@ function Waiting({ hostId }: { hostId: string }) {
   const attaching = useSessions((s) => s.attaching[hostId]);
   const err = useSessions((s) => s.errors[hostId]);
   const attach = useSessions((s) => s.attach);
-  const detach = useSessions((s) => s.detach);
   const clearError = useSessions((s) => s.clearError);
   const busy = attaching || info?.state === "connecting" || info?.state === "reconnecting";
   return (
@@ -502,8 +500,7 @@ function Waiting({ hostId }: { hostId: string }) {
               onClick={async () => {
                 useTabs.getState().setDeferred(hostId, false);
                 clearError(hostId);
-                await detach(hostId);
-                await attach(hostId);
+                await attach(hostId, true);
               }}
             >
               Connect

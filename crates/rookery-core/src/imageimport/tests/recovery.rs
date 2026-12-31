@@ -12,13 +12,32 @@ use russh::{
 };
 use russh_sftp::protocol::{Attrs, FileAttributes, Handle, OpenFlags, Status, StatusCode};
 use std::{collections::HashMap, sync::Arc, time::Duration};
+use tokio::sync::Notify;
 
 const MIB: usize = 1024 * 1024;
 const CONFIG: &[u8] = br#"{"architecture":"amd64","os":"linux"}"#;
 const TARGET: &str = "/tmp/demo.tar";
 
 #[derive(Default)]
+struct ImportShutdownGates {
+    write_started: Notify,
+    release_write: Notify,
+    cleanup_started: Notify,
+    release_cleanup: Notify,
+}
+
+#[derive(Clone, Copy)]
+enum ActionReply {
+    Missing,
+    Refused,
+    Exit(u32),
+}
+
+#[derive(Default)]
 struct Remote {
+    action_reply: Option<ActionReply>,
+    action_count: usize,
+    shutdown_gates: Option<Arc<ImportShutdownGates>>,
     logins: usize,
     reauth_attempts: usize,
     authorized_key: Option<russh::keys::PublicKey>,
@@ -159,17 +178,42 @@ impl russh::server::Handler for Client {
     async fn exec_request(&mut self, id: ChannelId, command: &[u8], session: &mut Session) -> Result<(), Self::Error> {
         let cmd = String::from_utf8_lossy(command);
         let mut remote = self.remote.lock();
+        if let Some(reply) = remote.action_reply {
+            remote.action_count += 1;
+            if matches!(reply, ActionReply::Refused) {
+                session.channel_failure(id)?;
+                return session.close(id);
+            }
+            session.channel_success(id)?;
+            // Partial stdout must never stand in for the exit status.
+            let text = if matches!(reply, ActionReply::Exit(1)) { "permission denied" } else { "rook-ok 1" };
+            session.data(id, text.as_bytes().to_vec())?;
+            if let ActionReply::Exit(code) = reply {
+                session.exit_status_request(id, code)?;
+            }
+            session.eof(id)?;
+            return session.close(id);
+        }
         // Drop only the reply, after the server has processed the request.
         let mut lose_reply = false;
         let mut disconnect = false;
         let mut exit = 0;
         let output = if cmd.contains("ROOKERY-SHA256") {
+            if remote.scenario == Scenario::VerifyCorrupt {
+                remote.stage_inode += 1;
+                remote.data[0] ^= 1;
+            }
             let data = if cmd.contains(TARGET) {
                 remote.target.as_deref().unwrap()
             } else {
                 remote.data.as_slice()
             };
             let checksum = sha(data);
+            if remote.scenario == Scenario::DockerStageChanged {
+                // Return the valid initial checksum, then replace the staging path.
+                remote.stage_inode += 1;
+                remote.data = b"unrelated replacement".to_vec();
+            }
             if remote.scenario == Scenario::Resume && remote.data.len() > 10 * MIB {
                 remote.checksum_checks += 1;
                 lose_reply = remote.checksum_checks == 1;
@@ -214,6 +258,10 @@ impl russh::server::Handler for Client {
         } else if cmd.contains("ROOKERY-STAGE:") {
             remote.stage_identity_checks += 1;
             lose_reply = remote.scenario == Scenario::PublishIdentityReplyLost && remote.stage_identity_checks == 1;
+            if remote.scenario == (Scenario::PublishStageRejected { before_publication: true }) {
+                remote.stage_inode += 1;
+                remote.data = b"unrelated replacement".to_vec();
+            }
             format!("test login banner\nROOKERY-STAGE:1:{}:1000:{}:{}|1970-01-01 00:00:01.000000001 +0000\n", remote.stage_inode, remote.stage_links, remote.data.len())
         } else if cmd.contains("chmod 600 -- /proc/self/fd/3") {
             let stage = format!("1:{}:1000:{}:{}|1970-01-01 00:00:01.000000001 +0000", remote.stage_inode, remote.stage_links, remote.data.len());
@@ -234,7 +282,14 @@ impl russh::server::Handler for Client {
         } else if cmd.contains("ln --") || cmd.contains("mv -f --") {
             remote.publication_requests += 1;
             let first = remote.publication_requests == 1;
-            if first && remote.scenario == Scenario::PublishStageChanged {
+            if first && remote.scenario == (Scenario::PublishStageRejected { before_publication: false }) {
+                // A different file took the staging name after capture. The server
+                // checks the inode before chmod or rename and rejects publication.
+                assert!(cmd.contains("stat -c '%d:%i:%u:%h:%s|%y'"));
+                remote.stage_inode += 1;
+                remote.data = b"unrelated replacement".to_vec();
+                exit = 1;
+            } else if first && remote.scenario == Scenario::PublishStageChanged {
                 remote.data[0] ^= 1;
                 lose_reply = true;
             } else if first && matches!(
@@ -273,8 +328,17 @@ impl russh::server::Handler for Client {
                 remote.publications += 1;
                 remote.target = Some(remote.data.clone());
                 remote.target_mode = original_target_mode(remote.scenario);
-                remote.stage = None;
-                disconnect = first && remote.scenario == Scenario::PublishReplyLost;
+                if remote.scenario == Scenario::PublishReplyLostWithReplacedStage {
+                    // Publication completed, but someone reused the staging name before reconnection.
+                    remote.stage_inode += 1;
+                    remote.data = b"unrelated replacement".to_vec();
+                } else {
+                    remote.stage = None;
+                }
+                disconnect = first && matches!(
+                    remote.scenario,
+                    Scenario::PublishReplyLost | Scenario::PublishReplyLostWithReplacedStage
+                );
             } else {
                 exit = 1;
             }
@@ -350,6 +414,11 @@ impl russh_sftp::server::Handler for Files {
         Ok(ok(id))
     }
     async fn remove(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+        let gates = self.remote.lock().shutdown_gates.clone();
+        if let Some(gates) = gates {
+            gates.cleanup_started.notify_one();
+            gates.release_cleanup.notified().await;
+        }
         let mut remote = self.remote.lock();
         if remote.stage.as_deref() == Some(path.as_str()) {
             remote.stage = None;
@@ -360,6 +429,11 @@ impl russh_sftp::server::Handler for Files {
     async fn write(&mut self, id: u32, _: String, offset: u64, data: Vec<u8>) -> Result<Status, StatusCode> {
         if self.dropped {
             return Err(StatusCode::ConnectionLost);
+        }
+        let gates = self.remote.lock().shutdown_gates.clone();
+        if let Some(gates) = gates.filter(|_| offset == 0) {
+            gates.write_started.notify_one();
+            gates.release_write.notified().await;
         }
         if offset == 0 && self.remote.lock().scenario == Scenario::Resume {
             // Let the client queue data before it gets the first acknowledgement.
@@ -443,9 +517,9 @@ async fn connect(core: &Core, remote: Shared, auth: AuthKind) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let key =
-        russh::keys::PrivateKey::random(&mut rand_ssh::rng(), russh::keys::ssh_key::Algorithm::Ed25519).unwrap();
+        russh::keys::PrivateKey::random(&mut ssh_rand::rng(), russh::keys::ssh_key::Algorithm::Ed25519).unwrap();
     let mut config = russh::server::Config::default();
-    config.keys = vec![key];
+    config.keys.push(key);
     core.vault.lock().create("fixture password").unwrap();
     let identity = core
         .db
@@ -467,7 +541,7 @@ async fn connect(core: &Core, remote: Shared, auth: AuthKind) -> String {
         use russh::keys::{ssh_key::LineEnding, Algorithm, PrivateKey};
         config.preferred.cipher = vec![russh::cipher::AES_128_CTR].into();
         config.preferred.mac = vec![russh::mac::HMAC_SHA256].into();
-        let key = PrivateKey::random(&mut rand_ssh::rng(), Algorithm::Ed25519).unwrap();
+        let key = PrivateKey::random(&mut ssh_rand::rng(), Algorithm::Ed25519).unwrap();
         remote.lock().authorized_key = Some(key.public_key().clone());
         let pem = key.to_openssh(LineEnding::LF).unwrap();
         core.vault.lock().set(&identity.secret_id("key"), pem.as_str()).unwrap();
@@ -513,6 +587,8 @@ async fn connect(core: &Core, remote: Shared, auth: AuthKind) -> String {
             start_folder: None,
             auto_reconnect: true,
             keepalive_s: 30,
+            terminal_mode: Default::default(),
+            restore_terminals: true,
             log_session: false,
             refresh: Default::default(),
             sort: 0,
@@ -525,6 +601,43 @@ async fn connect(core: &Core, remote: Shared, auth: AuthKind) -> String {
     };
     core.connections.trust_pending_key(&host.id, &fingerprint).unwrap();
     host.id
+}
+
+#[tokio::test]
+async fn remote_actions_require_an_exit_status_and_never_replay() {
+    use crate::{actions, git, images};
+    let tmp = tempfile::tempdir().unwrap();
+    let core = Core::init(tmp.path()).unwrap();
+    let remote = Arc::new(Mutex::new(Remote { action_reply: Some(ActionReply::Missing), ..Default::default() }));
+    let host = connect(&core, remote.clone(), AuthKind::Password).await;
+    let conns = &core.connections;
+    let results = [
+        actions::docker_action(conns, &core.sudo, &host, "demo", actions::DockerAction::Restart).await,
+        actions::process_kill(conns, &host, 123, false).await,
+        actions::install_shell_integration(conns, &host).await.map(drop),
+        core.sftp.delete(&host, "/demo", true, true).await,
+        core.sftp.duplicate(&host, "/demo", "/copy").await,
+        core.sftp.archive(&host, "/demo", "demo.zip", "zip", "fixture").await,
+        git::mutate(&core.db, conns, &host, "/repo", &git::GitAction::Stage { paths: vec!["a".into()] }, true).await.map(drop),
+        images::prune(conns, &core.sudo, &host, false).await.map(drop),
+    ];
+    let removed = images::remove(conns, &core.sudo, &host, &["demo:a".into(), "demo:b".into()]).await.unwrap();
+    for result in results {
+        assert!(result.unwrap_err().to_string().contains("outcome is unknown"));
+    }
+    assert!(removed.removed.is_empty());
+    assert!(removed.failed[0].message.contains("outcome is unknown"));
+    assert!(removed.failed[1].message.contains("not attempted"));
+    assert_eq!(remote.lock().action_count, 9);
+    remote.lock().action_reply = Some(ActionReply::Exit(1));
+    let error = actions::process_kill(conns, &host, 123, false).await.unwrap_err();
+    assert_eq!(error.to_string(), "permission denied");
+    remote.lock().action_reply = Some(ActionReply::Exit(0));
+    actions::process_kill(conns, &host, 123, false).await.unwrap();
+    remote.lock().action_reply = Some(ActionReply::Refused);
+    let refused = actions::process_kill(conns, &host, 123, false).await.unwrap_err();
+    assert!(refused.to_string().contains("refused"));
+    assert_eq!(remote.lock().action_count, 12);
 }
 
 #[tokio::test]
@@ -586,8 +699,65 @@ async fn docker_resumes_using_a_connection_reused_after_idle() {
 }
 
 #[tokio::test]
-async fn changed_partial_file_is_not_published() {
+async fn changed_partial_file_is_neither_published_nor_removed() {
     exercise(false, Scenario::Corrupt).await;
+}
+
+#[tokio::test]
+async fn file_changed_during_final_verification_is_neither_published_nor_removed() {
+    exercise(false, Scenario::VerifyCorrupt).await;
+}
+
+#[tokio::test]
+async fn locking_and_repeated_exit_drain_a_live_import_before_closing_ssh() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let gates = Arc::new(ImportShutdownGates::default());
+        let remote = Arc::new(Mutex::new(Remote {
+            shutdown_gates: Some(gates.clone()),
+            ..Default::default()
+        }));
+        let tmp = tempfile::tempdir().unwrap();
+        let core = Arc::new(Core::init(tmp.path()).unwrap());
+        let host = connect(&core, remote.clone(), AuthKind::Password).await;
+        let archive = tmp.path().join("demo.tar");
+        std::fs::write(&archive, super::docker_tar(&["demo:latest"])).unwrap();
+        let imports = &core.image_imports;
+        let preview = imports.inspect(&host, archive.to_str().unwrap()).await.unwrap();
+        imports.preflight(&host, &preview.id).await.unwrap();
+        let request = || ImageImportRequest { host_id: host.clone(), preview_id: preview.id.clone() };
+        let id = imports.start(request()).unwrap();
+        gates.write_started.notified().await;
+        assert!(remote.lock().stage.is_some());
+
+        let locking = core.clone();
+        let lock = tokio::spawn(async move { locking.lock(true).await });
+        while core.vault.lock().is_unlocked() {
+            tokio::task::yield_now().await;
+        }
+        imports.begin_exit();
+        imports.begin_exit();
+        assert!(imports.start(request()).unwrap_err().to_string().contains("closing"));
+        gates.release_write.notify_one();
+        gates.cleanup_started.notified().await;
+        assert!(imports.has_running());
+        assert!(!lock.is_finished());
+        assert!(core.connections.has_live_transport(&host));
+
+        gates.release_cleanup.notify_one();
+        lock.await.unwrap();
+        assert!(!imports.has_running());
+        assert!(!core.connections.has_live_transport(&host));
+        assert_eq!(imports.status(&[id])[0].state, "cancelled");
+        assert!(imports.start(request()).unwrap_err().to_string().contains("closing"));
+        let remote = remote.lock();
+        assert_eq!(remote.loads, 0);
+        assert!(remote.stage.is_none());
+    }).await.expect("live import failed to drain");
+}
+
+#[tokio::test]
+async fn docker_does_not_load_or_remove_a_stage_replaced_before_use() {
+    exercise(true, Scenario::DockerStageChanged).await;
 }
 
 #[tokio::test]
@@ -673,6 +843,16 @@ async fn files_do_not_chmod_a_substituted_stage_even_with_identical_bytes() {
 }
 
 #[tokio::test]
+async fn files_do_not_delete_a_substituted_stage_after_publication_rejection() {
+    exercise(false, Scenario::PublishStageRejected { before_publication: false }).await;
+}
+
+#[tokio::test]
+async fn files_do_not_delete_a_substituted_stage_before_publication() {
+    exercise(false, Scenario::PublishStageRejected { before_publication: true }).await;
+}
+
+#[tokio::test]
 async fn files_retry_the_stage_identity_check_when_its_reply_is_lost() {
     exercise(false, Scenario::PublishIdentityReplyLost).await;
 }
@@ -709,6 +889,11 @@ async fn files_confirm_publication_after_reply_is_lost() {
 }
 
 #[tokio::test]
+async fn files_do_not_delete_a_substituted_stage_after_lost_reply() {
+    exercise(false, Scenario::PublishReplyLostWithReplacedStage).await;
+}
+
+#[tokio::test]
 async fn docker_rechecks_tags_after_rehashing_on_a_new_connection() {
     exercise(true, Scenario::DockerTagChanged).await;
 }
@@ -731,6 +916,8 @@ enum Scenario {
     ResumeCreate,
     #[default]
     Resume,
+    VerifyCorrupt,
+    DockerStageChanged,
     ResumeAfterIdle,
     ResumeWithKey,
     DropReauthentication(AuthKind),
@@ -752,11 +939,13 @@ enum Scenario {
     PublishUnsafeMode,
     PublishStageLinked,
     PublishStageReplaced,
+    PublishStageRejected { before_publication: bool },
     PublishIdentityReplyLost,
     PublishChanged,
     PublishChangedBeforeRetry,
     PublishCoarseTimestamps,
     PublishReplyLost,
+    PublishReplyLostWithReplacedStage,
     PublishStageChanged,
 }
 
@@ -780,13 +969,14 @@ async fn exercise(docker: bool, scenario: Scenario) {
     let unsafe_publication = matches!(
         scenario,
         Scenario::PublishWrongGroup | Scenario::PublishChanged | Scenario::PublishChangedBeforeRetry | Scenario::PublishCoarseTimestamps
-            | Scenario::PublishStageChanged | Scenario::PublishStageLinked | Scenario::PublishStageReplaced | Scenario::PublishUnsafeMode
+            | Scenario::PublishStageChanged | Scenario::PublishStageLinked | Scenario::PublishStageReplaced
+            | Scenario::PublishStageRejected { .. } | Scenario::PublishUnsafeMode
     );
     let target = matches!(
         scenario,
         Scenario::PublishPrivileged(_) | Scenario::PublishGroup | Scenario::PublishWrongGroup | Scenario::PublishExisting | Scenario::PublishModeCopied | Scenario::PublishStageLinked | Scenario::PublishStageReplaced | Scenario::PublishIdentityReplyLost
             | Scenario::PublishChanged | Scenario::PublishChangedBeforeRetry | Scenario::PublishLateMove | Scenario::PublishUnsafeMode
-            | Scenario::PublishCoarseTimestamps
+            | Scenario::PublishCoarseTimestamps | Scenario::PublishStageRejected { .. }
     ).then(|| b"original".to_vec());
     let remote = Arc::new(Mutex::new(Remote {
         target, target_mode: original_target_mode(scenario), scenario, ..Default::default()
@@ -921,12 +1111,26 @@ async fn exercise(docker: bool, scenario: Scenario) {
                         break;
                     }
                     if corrupt && t.state == TransferState::Failed {
-                        assert!(t.error.unwrap().contains("no longer matches"));
+                        let stage = remote.lock().stage.clone().expect("changed partial upload was removed");
+                        let error = t.error.unwrap();
+                        assert!(error.contains("no longer matches"));
+                        assert!(error.contains(&stage));
+                        break;
+                    }
+                    if scenario == Scenario::VerifyCorrupt && t.state == TransferState::Failed {
+                        let stage = remote.lock().stage.clone().expect("changed verified upload was removed");
+                        let error = t.error.unwrap();
+                        assert!(error.contains("uploaded bytes did not match"));
+                        assert!(error.contains(&stage));
                         break;
                     }
                     if t.state == TransferState::Done {
-                        assert!(!corrupt && !unsafe_publication, "Files published during {scenario:?}");
+                        assert!(!corrupt && !unsafe_publication && scenario != Scenario::VerifyCorrupt, "Files published during {scenario:?}");
                         if scenario == Scenario::ResumeCreate { assert!(t.error.is_none()); }
+                        if scenario == Scenario::PublishReplyLostWithReplacedStage {
+                            let stage = remote.lock().stage.clone().expect("staging file was removed");
+                            assert!(t.error.unwrap().contains(&stage));
+                        }
                         break;
                     }
                     assert!(!matches!(t.state, TransferState::Failed | TransferState::Cancelled), "{:?}", t.error);
@@ -940,6 +1144,12 @@ async fn exercise(docker: bool, scenario: Scenario) {
                 CoreEvent::ImageImport { job: j } if docker => {
                     if matches!(scenario, Scenario::DropReauthentication(_)) && j.state == "done" {
                         assert_eq!(j.loaded, ["demo:latest"]);
+                        break;
+                    }
+                    if scenario == Scenario::DockerStageChanged && j.state == "failed" {
+                        let stage = remote.lock().stage.clone().expect("replacement archive was removed");
+                        assert!(j.error.unwrap().contains("verified upload changed"));
+                        assert!(j.note.unwrap().contains(&stage));
                         break;
                     }
                     if scenario == Scenario::DockerTagChanged && j.state == "failed" {
@@ -1084,6 +1294,20 @@ async fn exercise(docker: bool, scenario: Scenario) {
             assert_eq!(server.target.as_deref(), Some(b"original".as_slice()));
             return;
         }
+        Scenario::PublishStageRejected { before_publication } => {
+            assert_eq!(server.publication_requests, usize::from(!before_publication));
+            assert_eq!(server.publications, 0);
+            assert_eq!(server.data, b"unrelated replacement");
+            assert_eq!(server.target.as_deref(), Some(b"original".as_slice()));
+            return;
+        }
+        Scenario::PublishReplyLostWithReplacedStage => {
+            assert_eq!(server.publication_requests, 1);
+            assert_eq!(server.publications, 1);
+            assert_eq!(server.data, b"unrelated replacement");
+            assert_eq!(server.target.as_deref(), Some(bytes.as_slice()));
+            return;
+        }
         Scenario::PublishLateMove => {
             assert_eq!(server.publications, 1);
             assert_eq!(server.target.as_deref(), Some(bytes.as_slice()));
@@ -1119,6 +1343,19 @@ async fn exercise(docker: bool, scenario: Scenario) {
             assert_ne!(server.data[0], bytes[0]);
             return;
         }
+        Scenario::VerifyCorrupt => {
+            assert_eq!(server.publication_requests, 0);
+            assert_eq!(reconnects, 0);
+            assert!(server.target.is_none());
+            assert_eq!(server.data[1..], bytes[1..]);
+            assert_ne!(server.data[0], bytes[0]);
+            return;
+        }
+        Scenario::DockerStageChanged => {
+            assert_eq!(server.loads, 0);
+            assert_eq!(server.data, b"unrelated replacement");
+            return;
+        }
         _ => {}
     }
     assert_eq!(server.publications, usize::from(!docker && scenario == Scenario::Resume));
@@ -1126,6 +1363,9 @@ async fn exercise(docker: bool, scenario: Scenario) {
         assert_eq!(server.loads, 0);
         assert_eq!(server.offsets, [0]);
         assert_eq!(phases.iter().any(|phase| phase == "paused"), cancel);
+        if full {
+            assert!(server.stage.is_none(), "an owned, unchanged stage should be cleaned up");
+        }
         return;
     }
     assert_eq!(reconnects, if corrupt { 1 } else { 2 });
@@ -1168,7 +1408,7 @@ async fn shared_upload_lease_retries_refusal_but_stops_on_a_changed_host_key() {
         retries.push(attempt);
         let listener = socket.take().unwrap().listen(4).unwrap();
         let key =
-            russh::keys::PrivateKey::random(&mut rand_ssh::rng(), russh::keys::ssh_key::Algorithm::Ed25519).unwrap();
+            russh::keys::PrivateKey::random(&mut ssh_rand::rng(), russh::keys::ssh_key::Algorithm::Ed25519).unwrap();
         let mut config = russh::server::Config::default();
         config.keys = vec![key];
         // The retry must still reach host-key verification with older SSH negotiation settings.

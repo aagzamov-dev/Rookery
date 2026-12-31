@@ -383,6 +383,19 @@ export function HostEditor({ draft, onClose }: { draft: HostDraft; onClose: () =
           </Select>
         </Field>
       </div>
+      <div className="grid grid-cols-2 items-center gap-3">
+        <Field label="New terminals" hint="Closing a tmux tab leaves its work running on the server">
+          <Select value={h.terminal_mode} onChange={(e) => set("terminal_mode", e.target.value as Host["terminal_mode"])}>
+            <option value="automatic">Automatic · prefer tmux</option>
+            <option value="persistent">Persistent · require tmux</option>
+            <option value="standard">Standard SSH</option>
+          </Select>
+        </Field>
+        <label className="flex items-center gap-2">
+          <input type="checkbox" checked={h.restore_terminals} onChange={(e) => set("restore_terminals", e.target.checked)} className="accent-accent" />
+          Restore terminals with server tabs
+        </label>
+      </div>
       <div className="flex flex-wrap gap-5">
         <label className="flex items-center gap-2">
           <input type="checkbox" checked={h.auto_reconnect} onChange={(e) => set("auto_reconnect", e.target.checked)} className="accent-accent" />

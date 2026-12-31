@@ -26,11 +26,10 @@
 
 ## Install
 
-- Windows: download Rookery_x.y.z_x64-setup.exe from the latest release and run it (no admin rights). SmartScreen may warn because the app is not code-signed yet: More info → Run anyway.
-- macOS: download Rookery_x.y.z_universal.dmg, drag Rookery to Applications, then run once in Terminal:
-  xattr -dr com.apple.quarantine "/Applications/Rookery.app"
-  This is needed because Rookery is not signed with a paid Apple Developer account yet, so macOS reports it as "damaged". The command only removes the "downloaded from the internet" mark from Rookery.
-- After installing, Rookery updates itself.
+- Download Rookery from the [official releases](https://github.com/aagzamov-dev/Rookery/releases). Check the platform, version and filename. Compare the SHA-256 digest with the release asset digest when available.
+- **Windows** uses a per-user installer. If SmartScreen warns you, pause installation until you can verify the unsigned file.
+- **macOS** uses a disk image. Drag Rookery to Applications. If macOS reports damage, stop and review [Apple’s guidance](https://support.apple.com/en-us/102445). Keep system protections enabled and report persistent warnings to the maintainers.
+- Rookery offers updates in the app. You choose when to install them.
 
 ## Not available yet
 

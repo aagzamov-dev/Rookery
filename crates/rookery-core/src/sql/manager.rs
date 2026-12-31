@@ -168,6 +168,17 @@ struct State {
     running: bool,
 }
 
+impl State {
+    fn reconcile_transaction(&mut self, server_open: bool) -> bool {
+        if server_open || !self.tx_open {
+            return false;
+        }
+        self.tx_open = false;
+        self.tx_rows = 0;
+        true
+    }
+}
+
 struct Session {
     id: String,
     /// Query history key (see [`conn_key`]).
@@ -259,20 +270,20 @@ impl SqlManager {
 
     // ------------------------------------------------------------- targets
 
-    fn saved_password(&self, conn_id: &str) -> Result<Option<Zeroizing<String>>> {
+    fn saved_connection(&self, conn_id: &str) -> Result<(DbConnection, Option<Zeroizing<String>>)> {
         let v = self.vault.lock();
         if !v.is_unlocked() {
             return Err(Error::VaultLocked);
         }
-        v.get(&db_secret_id(conn_id))
+        let _profile = v.lock_current_file()?;
+        Ok((self.db.get_db_connection(conn_id)?, v.get(&db_secret_id(conn_id))?))
     }
 
     /// Connection settings for a target, how to reach it, and whether it opens protected (read-only).
     fn resolve(&self, target: &SqlTarget) -> Result<(ConnParams, Route, bool)> {
         match target {
             SqlTarget::Saved { id } => {
-                let c = self.db.get_db_connection(id)?;
-                let password = self.saved_password(id)?;
+                let (c, password) = self.saved_connection(id)?;
                 let route = self.route_of(&c)?;
                 Ok((params_of(&c, password), route, c.opens_read_only()))
             }
@@ -343,7 +354,15 @@ impl SqlManager {
         let route = self.route_of(conn)?;
         let password = match password.filter(|p| !p.is_empty()) {
             Some(p) => Some(Zeroizing::new(p)),
-            None if !conn.id.is_empty() => self.saved_password(&conn.id)?,
+            None if !conn.id.is_empty() => {
+                let (saved, password) = self.saved_connection(&conn.id)?;
+                if password.is_some() && (saved.engine != conn.engine || saved.via != conn.via
+                    || saved.host_id != conn.host_id || saved.address != conn.address || saved.port != conn.port
+                    || saved.username != conn.username || saved.ssl_mode != conn.ssl_mode || saved.ca_path != conn.ca_path) {
+                    return Err(Error::SecretRequired("Enter the password to test changed connection settings.".into()));
+                }
+                password
+            }
             None => None,
         };
         let mut params = params_of(conn, password);
@@ -829,10 +848,13 @@ impl SqlManager {
                 break;
             };
 
-            // Writes on a protected session always go into a transaction.
-            if protected && !read_only && info.changes_data() && !info.no_tx && !tx_open {
+            // Start a transaction for changes that normally participate in one.
+            if protected && !read_only && info.starts_protected_transaction(engine) && !tx_open {
                 if let Err(e) = conn.tx("BEGIN").await {
                     sink.error(e.message, None);
+                    if engine == DbEngine::Mysql {
+                        self.reconcile_mysql_error(sess, &mut guard, e.fatal).await;
+                    }
                     break;
                 }
                 tx_open = true;
@@ -897,8 +919,7 @@ impl SqlManager {
                                 ended_tx = true;
                             }
                             Kind::Write if st.tx_open => st.tx_rows += done.affected.unwrap_or(0),
-                            // MySQL commits DDL at once.
-                            Kind::Ddl if engine == DbEngine::Mysql && st.tx_open => {
+                            Kind::Ddl if engine == DbEngine::Mysql && info.commits_mysql_transaction() && st.tx_open => {
                                 st.tx_open = false;
                                 st.tx_rows = 0;
                                 ended_tx = true;
@@ -927,7 +948,11 @@ impl SqlManager {
                     let pos = e.position.map(|p| lex::char_index(sql, stmt.start) as u32 + p.saturating_sub(1));
                     let message = if ctl.cancelled.load(Ordering::SeqCst) { format!("Cancelled. {}", e.message) } else { e.message };
                     sink.error(message, pos);
-                    if e.fatal {
+                    if engine == DbEngine::Mysql {
+                        if self.reconcile_mysql_error(sess, &mut guard, e.fatal).await {
+                            sink.notice("The server ended the transaction. Check which changes were applied before retrying.".into());
+                        }
+                    } else if e.fatal {
                         self.invalidate(sess, &mut guard, "Connection lost; the operation was not replayed. Verify its outcome before retrying");
                     } else if savepoint {
                         let cleanup = match conn.tx("ROLLBACK TO SAVEPOINT rookery_stmt").await {
@@ -938,7 +963,7 @@ impl SqlManager {
                             sink.notice(format!("Transaction cleanup failed: {}", error.message));
                             self.invalidate(sess, &mut guard, "Connection reset after transaction cleanup failed");
                         }
-                    } else if tx_open && engine == DbEngine::Postgres {
+                    } else if tx_open {
                         self.invalidate(sess, &mut guard, "Transaction-control or session statement failed; connection reset to avoid an aborted transaction. Verify pending changes before retrying");
                     }
                     break;
@@ -976,7 +1001,15 @@ impl SqlManager {
                 TxAction::Commit => "COMMIT",
                 TxAction::Rollback => "ROLLBACK",
             };
-            conn.tx(sql).await.map_err(|e| Error::Other(e.message))?;
+            if let Err(e) = conn.tx(sql).await {
+                let ended = self.reconcile_mysql_error(&sess, &mut guard, e.fatal).await;
+                let message = if ended {
+                    format!("{} The server ended the transaction. Check which changes were applied before retrying.", e.message)
+                } else {
+                    e.message
+                };
+                return Err(Error::Other(message));
+            }
             {
                 let mut st = sess.st.lock();
                 st.tx_open = action == TxAction::Begin;
@@ -993,6 +1026,35 @@ impl SqlManager {
             self.emit(&sess, "connected", None);
             Ok(())
         }).await
+    }
+
+    /// Reconcile a failed MySQL command without guessing whether it ended the transaction.
+    async fn reconcile_mysql_error(&self, sess: &Session, guard: &mut Option<Conn>, fatal: bool) -> bool {
+        let Some(conn) = guard.as_mut() else { return false };
+        let Conn::My(mysql, _) = conn else { return false };
+        if fatal {
+            self.invalidate(sess, guard, "Connection lost; the operation was not replayed. Verify its outcome before retrying");
+            return false;
+        }
+        if !sess.st.lock().tx_open {
+            return false;
+        }
+        let open = match mysql.transaction_open_after_error().await {
+            Ok(open) => open,
+            Err(_) => {
+                self.invalidate(sess, guard, "Could not verify the MySQL transaction status. Connection reset; verify changes before retrying");
+                return false;
+            }
+        };
+        if !sess.st.lock().reconcile_transaction(open) {
+            return false;
+        }
+        if self.after_tx_end(sess, conn).await.is_err() {
+            self.invalidate(sess, guard, "Connection reset because read-only protection could not be restored");
+        } else {
+            self.emit(sess, "connected", None);
+        }
+        true
     }
 
     /// Writes ran out while a transaction was open: make the server read-only again now.
@@ -1402,6 +1464,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mysql_error_reconciles_pending_rows_with_server_transaction_state() {
+        let mut state = State {
+            protected: true,
+            read_only: true,
+            server_read_only: false,
+            writes_until: None,
+            writes_gen: 0,
+            tx_open: true,
+            tx_rows: 3,
+            database: None,
+            last_used: Instant::now(),
+            running: true,
+        };
+        // A statement-only error keeps the open transaction and its pending writes.
+        assert!(!state.reconcile_transaction(true));
+        assert!(state.tx_open);
+        assert_eq!(state.tx_rows, 3);
+        // A deadlock or implicit commit can end the transaction even though the statement failed.
+        assert!(state.reconcile_transaction(false));
+        assert!(!state.tx_open);
+        assert_eq!(state.tx_rows, 0);
+        assert!(!state.reconcile_transaction(false));
+    }
+
+    #[test]
     fn parses_database_urls() {
         let p = parse_url("postgres://app:s%40cret@db.example.com:6543/shop?sslmode=verify-full").unwrap();
         assert_eq!(p.params.engine, DbEngine::Postgres);
@@ -1579,7 +1666,7 @@ mod tests {
     /// Against real servers (any of the three):
     /// `ROOKERY_TEST_PG_URL=postgres://postgres:pw@localhost/postgres`
     /// `ROOKERY_TEST_MYSQL_URL=mysql://root:pw@localhost/shop`, `ROOKERY_TEST_MARIADB_URL=mariadb://root:pw@localhost/shop`
-    /// then `cargo test -p rookery-core -- --ignored`.
+    /// then `cargo test -p rookery-core real_ -- --ignored --test-threads=1`.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn real_servers_end_to_end() {
@@ -1706,7 +1793,13 @@ mod tests {
         eprintln!("  {}", opened.server_version);
         assert!(opened.read_only, "PROD opens read-only");
         let sid = opened.session_id.clone();
-        let ro_query = if pg { "show transaction_read_only" } else { "select @@transaction_read_only" };
+        let ro_query = if pg {
+            "show transaction_read_only"
+        } else if opened.server_version.starts_with("MariaDB") {
+            "select @@tx_read_only"
+        } else {
+            "select @@transaction_read_only"
+        };
         let ro_on = if pg { "on" } else { "1" };
         let first_cell = |ev: &[CoreEvent]| {
             ev.iter().find_map(|e| match e {
@@ -1738,7 +1831,8 @@ mod tests {
         // allow changes: writes go into a transaction; rollback undoes them
         core.sql.allow_writes(&sid, 15).await.unwrap();
         let values: Vec<String> = (1..=37).map(|i| format!("({i})")).collect();
-        let script = format!("create temporary table t (a int); insert into t values {}", values.join(","));
+        let storage = if pg { "" } else { " ENGINE=InnoDB" };
+        let script = format!("create temporary table t (a int){storage}; insert into t values {}", values.join(","));
         let ev = run_and_collect(&core, &mut rx, &sid, &script, None).await;
         assert_eq!(first_error(&ev), None);
         {
@@ -1755,10 +1849,64 @@ mod tests {
         }
         let ev = run_and_collect(&core, &mut rx, &sid, "select count(*) from t", None).await;
         assert_eq!(first_cell(&ev).as_deref(), Some("37"));
+        if !pg {
+            for ddl in ["create temporary table scratch (a int)", "drop temporary table scratch"] {
+                let ev = run_and_collect(&core, &mut rx, &sid, ddl, None).await;
+                assert_eq!(first_error(&ev), None);
+                let sess = core.sql.session(&sid).unwrap();
+                let st = sess.st.lock();
+                assert!(st.tx_open, "{ddl} ended the transaction");
+                assert_eq!(st.tx_rows, 37, "{ddl} reset the pending row count");
+            }
+            let ev = run_and_collect(&core, &mut rx, &sid, "insert into t values (38)", None).await;
+            assert_eq!(first_error(&ev), None);
+        }
         core.sql.tx(&sid, TxAction::Rollback).await.unwrap();
         let ev = run_and_collect(&core, &mut rx, &sid, "select count(*) from t", None).await;
         if pg {
             assert!(first_error(&ev).is_some(), "the table was created in the rolled-back transaction");
+        } else {
+            assert_eq!(first_cell(&ev).as_deref(), Some("0"), "temporary DDL did not commit pending rows");
+            // A failed non-temporary DDL statement can commit earlier changes before it fails.
+            let name = format!("rookery_{}", crate::new_id().replace('-', ""));
+            let create = format!("create table {name} (n int) ENGINE=InnoDB");
+            raw_exec(&core, &sid, &create).await.unwrap();
+            let ev = run_and_collect(&core, &mut rx, &sid, "insert into t values (10)", None).await;
+            assert_eq!(first_error(&ev), None);
+            assert!(core.sql.session(&sid).unwrap().st.lock().tx_open);
+            let failed = run_and_collect(&core, &mut rx, &sid, &create, None).await;
+            let still_open = core.sql.session(&sid).unwrap().st.lock().tx_open;
+            raw_exec(&core, &sid, "rollback").await.unwrap();
+            let status = run_and_collect(&core, &mut rx, &sid, "select count(*) from t", None).await;
+            // Two InnoDB writers lock rows in opposite order. Only the victim loses its transaction.
+            raw_exec(&core, &sid, &format!("alter table {name} add primary key (n), add column v int default 0")).await.unwrap();
+            raw_exec(&core, &sid, &format!("insert into {name} (n) values (1),(2)")).await.unwrap();
+            let peer = core.sql.open(SqlTarget::Saved { id: conn.id.clone() }).await.unwrap().session_id;
+            core.sql.allow_writes(&peer, 15).await.unwrap();
+            let one = format!("update {name} set v=v+1 where n=1");
+            let two = format!("update {name} set v=v+1 where n=2");
+            let mut other = core.subscribe_events();
+            assert_eq!(first_error(&run_and_collect(&core, &mut rx, &sid, &one, None).await), None);
+            assert_eq!(first_error(&run_and_collect(&core, &mut other, &peer, &two, None).await), None);
+            let (left, right) = tokio::join!(
+                run_and_collect(&core, &mut rx, &sid, &two, None),
+                run_and_collect(&core, &mut other, &peer, &one, None)
+            );
+            let errors = [first_error(&left), first_error(&right)];
+            let mut open = Vec::new();
+            for session in [&sid, &peer] {
+                let pending = core.sql.session(session).unwrap().st.lock().tx_open;
+                open.push(pending);
+                if pending { core.sql.tx(session, TxAction::Rollback).await.unwrap(); }
+            }
+            core.sql.close(&peer).await;
+            raw_exec(&core, &sid, &format!("drop table {name}")).await.unwrap();
+            assert_eq!(errors.iter().flatten().count(), 1, "{errors:?}");
+            assert!(errors.iter().flatten().any(|e| e.to_lowercase().contains("deadlock")), "{errors:?}");
+            assert_eq!(open, errors.map(|error| error.is_none()));
+            assert!(first_error(&failed).is_some());
+            assert!(!still_open, "the failed DDL implicitly committed the earlier insert");
+            assert_eq!(first_cell(&status).as_deref(), Some("1"));
         }
         // writes off again
         core.sql.allow_writes(&sid, 0).await.unwrap();
@@ -1829,15 +1977,7 @@ mod tests {
         assert!(core.sql.sessions.lock().is_empty(), "locking closes SQL sessions");
     }
 
-    /// Through an SSH server: \`ROOKERY_TEST_SSH=user:pw@127.0.0.1:2222\` and
-    /// \`ROOKERY_TEST_SSH_DB=postgres://postgres:pw@<db host as seen from the server>:5432/postgres\`.
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore]
-    async fn through_a_server_end_to_end() {
-        let (Ok(ssh), Ok(db_url)) = (std::env::var("ROOKERY_TEST_SSH"), std::env::var("ROOKERY_TEST_SSH_DB")) else {
-            eprintln!("ROOKERY_TEST_SSH / ROOKERY_TEST_SSH_DB not set; skipped");
-            return;
-        };
+    async fn ssh_fixture(ssh: &str) -> (tempfile::TempDir, crate::Core, crate::model::Host) {
         let (cred, addr) = ssh.rsplit_once('@').unwrap();
         let (user, pw) = cred.split_once(':').unwrap();
         let (h, port) = addr.rsplit_once(':').unwrap();
@@ -1877,6 +2017,8 @@ mod tests {
                 start_folder: None,
                 auto_reconnect: true,
                 keepalive_s: 30,
+                terminal_mode: Default::default(),
+                restore_terminals: true,
                 log_session: false,
                 refresh: Default::default(),
                 sort: 0,
@@ -1896,6 +2038,27 @@ mod tests {
             Ok(_) => {}
         }
 
+        (tmp, core, host)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn ssh_publication_reply_loss() {
+        let ssh = std::env::var("ROOKERY_TEST_SSH").expect("requires a disposable SSH server");
+        let (_tmp, core, host) = ssh_fixture(&ssh).await;
+        crate::recovery_checks::lost_publication_reply(&core, &host.id).await;
+    }
+
+    /// Through an SSH server: \`ROOKERY_TEST_SSH=user:pw@127.0.0.1:2222\` and
+    /// \`ROOKERY_TEST_SSH_DB=postgres://postgres:pw@<db host as seen from the server>:5432/postgres\`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn through_a_server_end_to_end() {
+        let (Ok(ssh), Ok(db_url)) = (std::env::var("ROOKERY_TEST_SSH"), std::env::var("ROOKERY_TEST_SSH_DB")) else {
+            eprintln!("ROOKERY_TEST_SSH / ROOKERY_TEST_SSH_DB not set; skipped");
+            return;
+        };
+        let (tmp, core, host) = ssh_fixture(&ssh).await;
         let p = parse_url(&db_url).unwrap().params;
         let mut rx = core.subscribe_events();
         let opened = core
@@ -1965,6 +2128,7 @@ mod tests {
         assert!(!o2.read_only);
 
         crate::sftp::exercise_staged_uploads(&core, &host.id).await;
+        crate::recovery_checks::exercise_files(&core, tmp.path(), &host.id).await;
         if let Ok(path) = std::env::var("ROOKERY_TEST_DOCKER_ARCHIVE") {
             crate::imageimport::exercise_interrupted_import(&core, &host.id, &path).await;
         }

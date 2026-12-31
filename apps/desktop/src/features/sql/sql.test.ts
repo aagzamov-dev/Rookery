@@ -67,6 +67,18 @@ describe("splitSql", () => {
 const risk = (sql: string, d: "postgres" | "mysql" = "postgres") => classifySql(splitSql(sql, d).statements, d);
 
 describe("classifySql", () => {
+  it("checks the underlying write when EXPLAIN executes it", () => {
+    for (const prefix of ["EXPLAIN ANALYZE", "explain analyse verbose", "EXPLAIN (ANALYZE, BUFFERS)"]) {
+      expect(risk(`${prefix} delete from orders`).reasons).toEqual([expect.stringContaining("DELETE without WHERE")]);
+      const cte = "with chosen as (select id from t where enabled)";
+      expect(risk(`${prefix} ${cte} update orders set done = true`).reasons).toEqual([expect.stringContaining("UPDATE without WHERE")]);
+      expect(risk(`${prefix} ${cte} delete from orders where id in (select id from chosen)`).reasons).toEqual([]);
+      expect(risk(`${prefix} with changed as (delete from orders returning *) select * from changed`).reasons).toHaveLength(1);
+    }
+    expect(risk("explain delete from orders").reasons).toEqual([]);
+    expect(risk("explain analyze select 'delete from orders'").reasons).toEqual([]);
+  });
+
   it("lets reads run without asking", () => {
     expect(risk("select * from users where id = 1")).toEqual({ writes: false, reasons: [], mysqlDdl: false });
     expect(risk("select 1; select 2").reasons).toEqual([]);
@@ -78,6 +90,27 @@ describe("classifySql", () => {
     expect(risk("delete from orders where id = 4").reasons).toEqual([]);
     // the word inside a comment or string does not count
     expect(risk("delete from orders -- where id = 4").reasons).toHaveLength(1);
+  });
+
+  it.each(["postgres", "mysql"] as const)("checks WHERE on the outer write in %s", (dialect) => {
+    const withFilteredCte = "with chosen as (select id from src where active = 1)";
+    expect(risk(`${withFilteredCte} delete from target`, dialect).reasons).toEqual([
+      expect.stringContaining("DELETE without WHERE"),
+    ]);
+    expect(risk("update target set a = (select a from src where id = 1)", dialect).reasons).toEqual([
+      expect.stringContaining("UPDATE without WHERE"),
+    ]);
+    expect(risk(`${withFilteredCte} update target set a = 1 where id in (select id from chosen)`, dialect).reasons).toEqual([]);
+    expect(risk("delete from target where (id > 1)", dialect).reasons).toEqual([]);
+    expect(risk("update target set a = ') where id = 1 ('", dialect).reasons).toEqual([
+      expect.stringContaining("UPDATE without WHERE"),
+    ]);
+  });
+
+  it("skips CTE names, optional columns, and materialized bodies before finding the main command", () => {
+    const sql = "with merge (id) as (select id from src), x as not materialized (select id from merge) delete from target";
+    expect(risk(sql).reasons).toEqual([expect.stringContaining("DELETE without WHERE")]);
+    expect(risk(`${sql} where id in (select id from x)`).reasons).toEqual([]);
   });
 
   it("asks for DROP, TRUNCATE, ALTER, GRANT / REVOKE", () => {
@@ -97,6 +130,15 @@ describe("classifySql", () => {
     expect(risk("alter table t add c int").mysqlDdl).toBe(false);
   });
 
+  it("distinguishes temporary table creation and removal from implicit commits in MySQL", () => {
+    const drop = risk("drop /* some comment */ temporary table if exists t", "mysql");
+    expect(drop.mysqlDdl).toBe(false);
+    expect(drop.reasons).toEqual([expect.stringContaining("DROP")]);
+    expect(risk("drop table t", "mysql").mysqlDdl).toBe(true);
+    expect(risk("create table t (temporary int)", "mysql").mysqlDdl).toBe(true);
+    expect(risk("alter table temporary add c int", "mysql").mysqlDdl).toBe(true);
+  });
+
   it("knows statement kinds", () => {
     const k = (sql: string) => kindOf(splitSql(sql, "postgres").statements[0]);
     expect(k("with d as (delete from t returning *) select * from d")).toBe("write");
@@ -114,4 +156,10 @@ describe("csv", () => {
     expect(toTsv([["a\tb", "line1\nline2", null]])).toBe("a b\tline1 line2\t");
     expect(numericColumns([false, false, true], [["1.5", "x", "a"], [null, "2", "b"], ["-3e2", "3", "c"]])).toEqual([true, false, true]);
   });
+});
+
+it("requires review of a write inside a CTE even when the outer query has a filter", () => {
+  expect(risk("with moved as (delete from t returning *) select * from moved where id=1").reasons).not.toEqual([]);
+  expect(risk("with moved as (update t set x=0 returning id) delete from u where id in (select id from moved)").reasons).not.toEqual([]);
+  expect(risk("with c as (select 'delete from t') select * from c").reasons).toEqual([]);
 });

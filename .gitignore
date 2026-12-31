@@ -1,11 +1,13 @@
 # Rust
 /target
+/.github/verify-update/target
 **/*.rs.bk
 
 # Node
 node_modules
 apps/desktop/dist
 apps/desktop/.vite
+/apps/desktop/tsconfig.tsbuildinfo
 
 # Tauri
 crates/rookery-tauri/gen/schemas

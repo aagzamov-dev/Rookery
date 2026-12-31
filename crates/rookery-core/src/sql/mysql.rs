@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use mysql_async::consts::StatusFlags;
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, Row, SslOpts, Value};
 
@@ -16,6 +17,7 @@ use crate::model::{DbEngine, SslMode};
 use crate::{Error, Result};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const TRANSACTION_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 /// ER_QUERY_INTERRUPTED (KILL QUERY).
 const QUERY_INTERRUPTED: u16 = 1317;
 
@@ -196,6 +198,17 @@ impl MyConn {
 
     pub async fn tx(&mut self, sql: &str) -> std::result::Result<(), StmtError> {
         self.conn.query_drop(sql).await.map_err(stmt_err)
+    }
+
+    /// Error packets carry no transaction flag. COM_PING reads it from the same session
+    /// without executing or replaying a SQL statement.
+    pub async fn transaction_open_after_error(&mut self) -> Result<bool> {
+        tokio::time::timeout(TRANSACTION_STATUS_TIMEOUT, self.conn.ping())
+            .await
+            .map_err(|_| Error::Other("Checking MySQL transaction status timed out".into()))?
+            .map_err(other)?;
+        let status = self.conn.last_ok_packet().ok_or_else(|| Error::Other("MySQL did not return transaction status".into()))?;
+        Ok(status.status_flags().contains(StatusFlags::SERVER_STATUS_IN_TRANS))
     }
 
     pub async fn update_cell(&mut self, plan: &super::table::CellUpdatePlan) -> Result<u64> {

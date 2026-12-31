@@ -268,15 +268,11 @@ pub fn mark_existing(db: &Db, list: &mut [ImportedHost]) -> Result<()> {
 }
 
 /// Create hosts (and the groups / logins they need). Returns how many hosts were added.
-/// Logins are shared: one per (user, key file); a key file means "key file" login, otherwise
-/// "password" (you type it once in the login, Rookery keeps it in the vault).
+/// Hosts in this import share new logins by user and key file. Existing logins can
+/// be selected later from Hosts & identities.
 pub fn apply(db: &Db, list: &[ImportedHost], group: Option<&str>) -> Result<u32> {
     let mut groups: HashMap<String, String> = db.list_groups()?.into_iter().map(|g| (g.name.to_lowercase(), g.id)).collect();
-    let mut idents: HashMap<(String, Option<String>), String> = db
-        .list_identities()?
-        .into_iter()
-        .map(|i| ((i.username.clone(), i.key_path.clone()), i.id))
-        .collect();
+    let mut imported_logins: HashMap<(String, Option<String>), String> = HashMap::new();
     let mut group_id = |name: &str| -> Result<String> {
         if let Some(id) = groups.get(&name.to_lowercase()) {
             return Ok(id.clone());
@@ -308,7 +304,7 @@ pub fn apply(db: &Db, list: &[ImportedHost], group: Option<&str>) -> Result<u32>
         let identity_id = match &e.user {
             Some(u) => {
                 let key = (u.clone(), e.key_path.clone());
-                match idents.get(&key) {
+                match imported_logins.get(&key) {
                     Some(id) => Some(id.clone()),
                     None => {
                         let i = db.save_identity(Identity {
@@ -323,7 +319,7 @@ pub fn apply(db: &Db, list: &[ImportedHost], group: Option<&str>) -> Result<u32>
                             has_sudo: false,
                             updated_at: 0,
                         })?;
-                        idents.insert(key, i.id.clone());
+                        imported_logins.insert(key, i.id.clone());
                         Some(i.id)
                     }
                 }
@@ -344,7 +340,9 @@ pub fn apply(db: &Db, list: &[ImportedHost], group: Option<&str>) -> Result<u32>
             start_view: StartView::default(),
             start_folder: None,
             auto_reconnect: true,
-            keepalive_s: 30,
+            keepalive_s: 15,
+            terminal_mode: crate::model::TerminalMode::Automatic,
+            restore_terminals: true,
             log_session: false,
             refresh: RefreshSetting::default(),
             sort: 0,
@@ -420,6 +418,47 @@ HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\serial\r\n    HostNam
         assert_eq!(list[0].address, "10.1.1.1");
         assert_eq!(list[0].port, 22);
         assert_eq!(list[0].key_path.as_deref(), Some("C:\\keys\\a.ppk"));
+    }
+
+    #[test]
+    fn import_does_not_attach_existing_logins_with_the_same_username() {
+        let db = Db::open_in_memory().unwrap();
+        for (name, auth, key_path) in [
+            ("Saved password", AuthKind::Password, None),
+            ("Saved vault key", AuthKind::KeyInVault, None),
+            ("Saved key file", AuthKind::KeyFile, Some("~/.ssh/team".into())),
+        ] {
+            db.save_identity(Identity {
+                id: name.into(),
+                name: name.into(),
+                username: "deploy".into(),
+                auth,
+                key_path,
+                has_password: false,
+                has_key: false,
+                has_passphrase: false,
+                has_sudo: false,
+                updated_at: 0,
+            })
+            .unwrap();
+        }
+        let parsed = parse_ssh_config(
+            "Host password-a password-b\n  User deploy\n\nHost key-a\n  User deploy\n  IdentityFile ~/.ssh/team\n",
+        );
+        assert_eq!(apply(&db, &parsed, None).unwrap(), 3);
+        let hosts = db.list_hosts().unwrap();
+        let login = |name| {
+            let host = hosts.iter().find(|h| h.name == name).unwrap();
+            db.get_identity(host.identity_id.as_deref().unwrap()).unwrap()
+        };
+        let password = login("password-a");
+        assert!(!password.id.starts_with("Saved "));
+        assert_eq!(password.auth, AuthKind::Password);
+        assert_eq!(login("password-b").id, password.id);
+        let key = login("key-a");
+        assert!(!key.id.starts_with("Saved "));
+        assert_eq!(key.auth, AuthKind::KeyFile);
+        assert_eq!(key.key_path.as_deref(), Some("~/.ssh/team"));
     }
 
     #[test]
