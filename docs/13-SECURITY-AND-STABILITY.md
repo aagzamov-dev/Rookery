@@ -141,6 +141,8 @@ The Linux verification covered 509 passing core tests across the main run and ta
 
 ### Phase 3 live verification
 
+**P1–P21 verification complete for the measured scope.** [CI on a6ac67b](https://github.com/aagzamov-dev/Rookery/actions/runs/52767061470) passed all four jobs. Each desktop platform passed 427 frontend tests. The core runs passed 510 tests on Linux, 487 on Windows and 508 on macOS. Linux also passed the five loopback recovery checks. SQL integration passed three database checks and two SSH forwarding and upload checks. The Windows and macOS probes below measure native timer behavior. Full-process CPU, memory and GPU comparisons cover Linux only.
+
 The follow-up Linux core run passed 510 tests with 11 ignored and seven external or environment-specific cases filtered out. After review, all five loopback SSH recovery checks and the live Docker test passed separately. Another focused run passed 34 tests with one ignored. Generated IPC bindings matched the repository.
 
 #### Native Dashboard on Linux
@@ -176,6 +178,14 @@ Both current runs resumed exactly one timer after restore. The measurements conf
 The optional `[desktop-probe]` marker in a push commit message runs an extra step on Windows and macOS in the main CI workflow. It builds a separate Tauri example and Vite page with the real Dashboard, window activity tracking and 40 synthetic snapshots. No server, vault or Rookery core is started. This probe measures timer behavior only. For full application CPU and memory, use the separate Linux comparison above.
 
 The native window stays open for 36 seconds after the Dashboard mounts, hides for 36 seconds and returns for four seconds. Read the `dashboard-result` line in the job log. Each entry gives milliseconds since navigation, event, document visibility and focus. Verify a focused tick, cancellation on hide or after the two-second blur grace period, no tick while hidden, and one live timer after restore. Job completion records a trace. Missing focus or visibility transitions make the affected interval inconclusive.
+
+| Platform | First focused tick | Inactive behavior | Restore |
+|---|---:|---|---|
+| WebKitGTK on private Xvfb | 30.003 s after scheduling | Hidden state cancelled the timer in 6 ms from blur. Zero hidden ticks. | One new timer 3 ms after focus |
+| [WebView2 on Windows](https://github.com/aagzamov-dev/Rookery/actions/runs/52767061470/job/163322021028) | 30.003 s after scheduling | The document reported visible after the native window hid. Blur cancelled the timer after 2.009 s. Zero hidden ticks. | One new timer 13 ms after focus |
+| [WKWebView on macOS](https://github.com/aagzamov-dev/Rookery/actions/runs/52767061470/job/163322021320) | 30.010 s after scheduling | Hidden state cancelled the timer 12 ms after blur. Zero hidden ticks. | One new timer 42 ms after focus |
+
+The initial Windows example stopped before startup with `STATUS_ENTRYPOINT_NOT_FOUND`. Tauri links the Common Controls v6 manifest into binary targets. Linking the same generated resource into MSVC examples fixed the hosted probe. The app binary's link settings are unchanged.
 
 #### Docker imports and statistics on Linux
 
