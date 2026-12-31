@@ -265,7 +265,16 @@ impl DatabaseFiles {
                 match &b.file {
                     DatabaseFile::Local { path } => {
                         let original = local_version(Path::new(path)).await?;
-                        let mut file = tokio::fs::File::open(path).await?;
+                        let file = tokio::fs::File::open(path).await?;
+                        #[cfg(windows)]
+                        let file = {
+                            let handle = file.into_std().await;
+                            if crate::computer::windows_file_id(&handle)? != original.identity {
+                                return Err(Error::Other("Backup changed before verification; deletion refused.".into()));
+                            }
+                            tokio::fs::File::from_std(handle)
+                        };
+                        let mut file = file;
                         self.verify_delete(&mut file, b, job, started).await?;
                         if local_version(Path::new(path)).await? != original {
                             return Err(Error::Other("Backup changed during verification; deletion refused.".into()));
@@ -859,12 +868,12 @@ struct LocalVersion {
     bytes: u64,
     modified: std::time::SystemTime,
     created: Option<std::time::SystemTime>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     identity: (u64, u64),
 }
 
 impl LocalVersion {
-    fn from_metadata(meta: &std::fs::Metadata) -> Result<Self> {
+    fn from_metadata(meta: &std::fs::Metadata, #[cfg(windows)] identity: (u64, u64)) -> Result<Self> {
         if !meta.is_file() { return Err(Error::Other("Expected a regular backup file".into())); }
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
@@ -874,19 +883,25 @@ impl LocalVersion {
             created: meta.created().ok(),
             #[cfg(unix)]
             identity: (meta.dev(), meta.ino()),
+            #[cfg(windows)]
+            identity,
         })
     }
 
     fn same_file(&self, other: &Self) -> bool {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         { self.identity == other.identity && self.created == other.created }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         { self.created.is_some() && self.created == other.created }
     }
 }
 
 async fn local_version(path: &Path) -> Result<LocalVersion> {
-    LocalVersion::from_metadata(&tokio::fs::symlink_metadata(path).await?)
+    LocalVersion::from_metadata(
+        &tokio::fs::symlink_metadata(path).await?,
+        #[cfg(windows)]
+        crate::computer::windows_path_id_async(path).await?,
+    )
 }
 
 struct LocalStage {
@@ -903,14 +918,24 @@ impl LocalStage {
             #[cfg(unix)]
             { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
             let file = options.open(&path)?;
-            let original = LocalVersion::from_metadata(&file.metadata()?)?;
+            let original = LocalVersion::from_metadata(
+                &file.metadata()?,
+                #[cfg(windows)]
+                crate::computer::windows_file_id(&file)?,
+            )?;
             Ok((Self { path, original }, tokio::fs::File::from_std(file)))
         }).await.map_err(|e| Error::Other(format!("Local staging failed: {e}")))?
     }
 }
 impl Drop for LocalStage {
     fn drop(&mut self) {
-        let current = std::fs::symlink_metadata(&self.path).ok().and_then(|meta| LocalVersion::from_metadata(&meta).ok());
+        let current = std::fs::symlink_metadata(&self.path).ok().and_then(|meta| {
+            LocalVersion::from_metadata(
+                &meta,
+                #[cfg(windows)]
+                crate::computer::windows_path_id(&self.path).ok()?,
+            ).ok()
+        });
         if current.is_some_and(|version| self.original.same_file(&version)) {
             let _ = std::fs::remove_file(&self.path);
         }

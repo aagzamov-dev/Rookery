@@ -301,6 +301,8 @@ To repeat the backup checks, use an empty disposable `rookery_backup_test` datab
 
 **Limits.** Verifying staged files adds reads and remote commands. The tested SSH host provides GNU coreutils, including `stat -c`, `ln -T` and `mv -T`. A final identity check and a rename or unlink are separate filesystem operations, so a competing writer can still race that interval. A change that preserves source size and modification time may escape download detection.
 
+**Windows file identity.** The first M6 CI run showed that a replacement could share the original file’s timestamps and be removed during backup cleanup or deletion. Windows now compares the volume serial number and file index from open handles for backups and SFTP downloads. The download regression also checks a replacement containing identical bytes.
+
 ### Remaining work
 
 - Verify native shutdown and M6 filesystem behavior on Linux and Windows.

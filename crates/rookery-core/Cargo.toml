@@ -61,3 +61,6 @@ portable-pty = "0.9"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.190"
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"

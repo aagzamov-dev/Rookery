@@ -4554,6 +4554,7 @@ dependencies = [
  "ts-rs",
  "url",
  "uuid",
+ "winapi-util",
  "zeroize",
 ]
 

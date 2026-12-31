@@ -14,7 +14,7 @@ pub(super) struct Snapshot {
     size: u64,
     modified: std::time::SystemTime,
     created: Option<std::time::SystemTime>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     identity: (u64, u64),
 }
 
@@ -35,6 +35,8 @@ pub(super) async fn snapshot(path: &Path) -> Result<Option<Snapshot>> {
         created: meta.created().ok(),
         #[cfg(unix)]
         identity: (meta.dev(), meta.ino()),
+        #[cfg(windows)]
+        identity: crate::computer::windows_path_id_async(path).await?,
     }))
 }
 
@@ -50,11 +52,15 @@ pub(super) async fn publish(
         let staged = snapshot(stage).await?;
         let meta = owned.metadata().await?;
         #[cfg(unix)]
-        {
+        let identity = {
             use std::os::unix::fs::MetadataExt;
-            if staged.as_ref().map(|s| s.identity) != Some((meta.dev(), meta.ino())) {
-                return Err(Error::Other("Download staging path was replaced".into()));
-            }
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(windows)]
+        let identity = crate::computer::windows_file_id(&owned.try_clone().await?.into_std().await)?;
+        #[cfg(any(unix, windows))]
+        if staged.as_ref().map(|s| s.identity) != Some(identity) {
+            return Err(Error::Other("Download staging path was replaced".into()));
         }
         if staged.as_ref().map(|s| s.size) != Some(meta.len()) {
             return Err(Error::Other("Download staging size changed".into()));
@@ -126,6 +132,9 @@ mod tests {
         fs::write(&target, b"changed").await.unwrap();
         assert!(publish(&stage, &target, original, &owned, digest, &running).await.is_err());
         fs::rename(&stage, dir.path().join("saved")).await.unwrap();
+        fs::write(&stage, b"download").await.unwrap();
+        let current = snapshot(&target).await.unwrap();
+        assert!(publish(&stage, &target, current, &owned, digest, &running).await.is_err());
         fs::write(&stage, b"impostor").await.unwrap();
         let current = snapshot(&target).await.unwrap();
         assert!(publish(&stage, &target, current, &owned, digest, &running).await.is_err());

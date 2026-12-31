@@ -9,6 +9,38 @@ use tokio::io::AsyncReadExt;
 pub const ID: &str = "__computer__";
 pub const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
+// Windows can reuse the creation time when a file is replaced at the same path.
+#[cfg(windows)]
+pub(crate) fn windows_file_id(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    let info = winapi_util::file::information(file)?;
+    Ok((info.volume_serial_number(), info.file_index()))
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_path_id(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::other("Expected a regular file"));
+    }
+    windows_file_id(&file)
+}
+
+#[cfg(windows)]
+pub(crate) async fn windows_path_id_async(path: &Path) -> std::io::Result<(u64, u64)> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || windows_path_id(&path))
+        .await.map_err(std::io::Error::other)?
+}
+
 pub fn display(path: &Path) -> String {
     let value = path.to_string_lossy();
     let value = value
