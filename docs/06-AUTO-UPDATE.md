@@ -82,11 +82,25 @@ The `workflow_run` publisher executes code from the default branch; merge these 
 ### Channels (P2)
 - [ ] `beta.json` endpoint; Settings toggle "Get beta versions".
 
-### Tests / checks
-- [ ] Unit: version comparison, skip-version logic.
-- [ ] Manual: 0.1.x → 0.2.0 on a clean Windows VM, with data present; check vault + PIN still unlock, snapshots kept.
-- [ ] Manual: tampered installer (changed byte) → must be refused.
-- [ ] Manual: offline start → no error popup.
+### Pre-release checklist
+
+Record the candidate commit, source and target versions, OS and architecture, installer format, test result and evidence for each item. Mark an unavailable check as pending. Use disposable machines, synthetic data and an isolated update source. Run the checks before creating a public tag. A tag starts the release workflows.
+
+**Build and recovery**
+
+- [ ] Confirm the version and changelog agree, and that CI passed on the candidate commit. Confirm the Windows and Linux last-window tests and the database backup tests actually ran.
+- [ ] Run the [offline release checks](#offline-release-checks). Verify that interrupted uploads can be retried, only verified installers receive download links, and a pending platform keeps its previous version and matching binary.
+- [ ] Prepare a disposable profile with a vault, PIN, saved connections, settings, editor drafts and snapshots. Record expected values without recording secrets. Save a private copy and prove it restores in a separate test profile before upgrading.
+
+**Install and upgrade**
+
+- [ ] Test clean installation and upgrade from the previous supported version on Windows (per-user NSIS), macOS (universal DMG and updater archive on both architectures) and Ubuntu (AppImage and Debian package). Record OS trust prompts, permissions, relaunch behavior and the reported version.
+- [ ] Check update detection, release notes, Later, Skip and offline startup. Verify that an altered package or mismatched signature is rejected and the installed version still opens.
+- [ ] Cancel installation with a pending transfer, active query and unsaved work. Verify the work survives and quitting does not install the update. Before approving installation, verify that pending vault writes finish and new work cannot enter during final shutdown. Keep release approval pending if these guarantees are missing.
+- [ ] After restart, unlock with the master password and PIN. Compare the saved profile with the recorded values. Open a snapshot, reconnect to a disposable server and verify a restored database row and a NULL value.
+- [ ] Rehearse recovery from a failed upgrade on a disposable machine. Reinstall the known-good build and restore its matching pre-upgrade profile copy. Preserve the failed profile for diagnosis. Never open a migrated profile with an older build unless compatibility is confirmed.
+
+Review failures and pending items before any release decision. The [publication recovery procedure](#recovering-an-interrupted-release) covers interrupted GitHub writes separately.
 
 ---
 

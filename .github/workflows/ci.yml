@@ -65,6 +65,19 @@ jobs:
           python3 -B scripts/test_desktop_cleanup.py
           cargo test --locked -p rookery-core --lib native_keychain_pin -- --ignored
           cargo test --locked -p rookery-tauri --lib last_window_close_drains -- --ignored
+      - name: Exercise Windows last-window shutdown with a pending upload
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $env:ROOKERY_NATIVE_TEST_DIR = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString()))).FullName
+          $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $env:ROOKERY_NATIVE_TEST_DIR 'webview'
+          $result = cargo test --locked -p rookery-tauri --lib tests::last_window_close_drains_a_pending_folder_upload -- --ignored --exact --format pretty
+          $status = $LASTEXITCODE
+          $result
+          if ($status -ne 0 -or !($result -match '^test result: ok\. 1 passed;')) {
+            throw 'Expected one successful Windows shutdown test'
+          }
       - name: Exercise a disposable PIN in the hosted runner's native credential store
         if: runner.os != 'Linux'
         env:
@@ -77,41 +90,12 @@ jobs:
           cargo test --locked -p rookery-tauri --test glib_backport
 
   sql-integration:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: rookery_test
-          POSTGRES_PASSWORD: rookery_test
-          POSTGRES_DB: rookery_test
-        ports: [5432:5432]
-        options: --health-cmd "pg_isready -U rookery_test" --health-interval 5s --health-timeout 5s --health-retries 20
-      mysql:
-        image: mysql:8.0
-        env:
-          MYSQL_ROOT_PASSWORD: rookery_test
-          MYSQL_DATABASE: rookery_test
-        ports: [3306:3306]
-        options: --health-cmd "mysqladmin ping -prookery_test" --health-interval 5s --health-timeout 5s --health-retries 30
-    env:
-      ROOKERY_TEST_PG_URL: postgres://rookery_test:rookery_test@127.0.0.1:5432/rookery_test
-      ROOKERY_TEST_MYSQL_URL: mysql://root:rookery_test@127.0.0.1:3306/rookery_test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
-      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config postgresql-client-16
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: Run the documented database test filter without SSH credentials
-        run: cargo test --locked -p rookery-core --lib real_ -- --ignored --test-threads=1
-      - run: docker build -t rookery-ssh-test -f scripts/fixtures/ssh.Dockerfile scripts/fixtures
-      - run: docker run -d --name rookery-ssh-test --network host rookery-ssh-test sh -c "ssh-keygen -A && exec /usr/sbin/sshd -D -e -o AllowTcpForwarding=yes -o PermitRootLogin=yes -o ListenAddress=127.0.0.1 -p 2222"
-      - name: SSH forwarding and staged SFTP uploads
-        env:
-          ROOKERY_TEST_SSH: root:rookery_test@127.0.0.1:2222
-          ROOKERY_TEST_SSH_DB: postgres://rookery_test:rookery_test@127.0.0.1:5432/rookery_test
-        run: |
-          for i in $(seq 1 30); do docker exec rookery-ssh-test sh -c 'test -s /var/run/sshd.pid' && break; sleep 1; done
-          cargo test --locked -p rookery-core --lib -- --ignored --test-threads=1 through_a_server_end_to_end ssh_publication_reply_loss
-      - if: always()
-        run: docker rm -f rookery-ssh-test || true
+      - name: Direct SQL, native backup and restore, cancellation, SSH forwarding and SFTP
+        run: bash scripts/test-sql-integration.sh --disposable

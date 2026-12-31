@@ -323,14 +323,16 @@ pub fn run() {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
-    #[ignore = "requires the isolated Linux desktop fixture"]
+    #[ignore = "requires an isolated Linux or Windows desktop fixture"]
     fn last_window_close_drains_a_pending_folder_upload() {
         use rookery_core::model::TransferState;
         use tauri::RunEvent;
 
         let root = std::path::PathBuf::from(std::env::var_os("ROOKERY_NATIVE_TEST_DIR").unwrap());
+        #[cfg(windows)]
+        assert_eq!(std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").unwrap(), root.join("webview").into_os_string());
         let core = Core::init(root.join("profile")).unwrap();
         core.vault.lock().create("test password").unwrap();
         let folder = root.join("upload");

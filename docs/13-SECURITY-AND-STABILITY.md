@@ -325,9 +325,24 @@ Both live OpenSSH tests passed, including interrupted SFTP transfers, staging-fi
 
 **Local verification.** All 60 tests passed on macOS. The 49 mock release tests cover partial uploads, lost replies, invalid metadata, competing writes, platform fallbacks and recovery. Four tests exercised the locked Rust verifier with disposable signing keys. Seven tests covered website downloads and the download page. No GitHub release, production signing key or real installer was used.
 
+### Phase 4 verification follow-up
+
+**Assessment.** M1–M8 are implemented. [CI on 372566a](https://github.com/aagzamov-dev/Rookery/actions/runs/52944150478) passed on Windows, macOS and Ubuntu, plus SQL integration. That run predates the two CI changes below. The strongest evidence comes from the tests that interrupt real transfers, restore database rows and reject inconsistent release assets. Release approval still depends on the [pre-release checklist](06-AUTO-UPDATE.md#pre-release-checklist).
+
+**Disposable SQL and SSH checks.** The SQL job now runs the existing database and SSH tests with PostgreSQL 16, MySQL 8.0, MariaDB 11.4 and OpenSSH. It also runs native backup and restore, including plain and gzip SQL, PostgreSQL archives, a PostgreSQL server backup over SSH and partial import cancellation. Each round trip refuses a duplicate export, downloads the backup, drops the generated table, restores the data, checks a text value and a NULL, and deletes the backup. This exercises synthetic data only.
+
+Run `bash scripts/test-sql-integration.sh --disposable` from the repository root with a local Docker engine, Cargo, OpenSSL, `psql`, and PostgreSQL 16 `pg_dump` and `pg_restore` on PATH. The script creates its own credentials, databases and loopback ports. It requires cgroup v2 with swap disabled for PostgreSQL and a private 512 MiB RAM filesystem covering the data, WAL and temporary tablespace. The MySQL and MariaDB clients run in containers matching the server versions. The script removes its containers on exit.
+
+**Windows shutdown.** A Windows CI step runs the same last-window test as Linux with a separate temporary profile and WebView2 directory. It closes a hidden Tauri window with a pending folder upload, checks cancellation, and expects one deferred exit followed by a successful exit. A skipped test or a five-minute timeout fails the Windows step.
+
+**Local evidence on macOS.** Two disposable runs each passed nine direct SQL tests, four backup and restore runs, partial import cancellation and both SSH/SFTP tests. After independent review, the script clears inherited `ROOKERY_TEST_*` settings. The second run passed with invalid settings for a Docker archive, SSH restart, agent key and backup URL. Simulated results with eight direct tests, zero backup tests or a missing named test failed as expected.
+
+The locked suite passed 534 core tests, passwordless integration, five SSH recovery checks and four Tauri tests. All 434 desktop tests, five Linux fixture cleanup tests and 60 offline release and download checks passed. Typechecking, command and binding checks, source-map checks, actionlint, ShellCheck and both builds passed. Vite still reports large chunks.
+
 ### Remaining verification
 
-- Confirm native last-window shutdown on Windows. The hosted Windows job covers core and command tests.
+- Confirm the new Windows shutdown step and Ubuntu SQL job on hosted runners. The native Windows event has not run locally.
+- Verify signed installation, update cancellation, pending vault writes and profile recovery on disposable machines before release. A cancelled import can leave committed statements. Check the destination before retrying.
 - GitHub release operations are separate requests. An outage or terminated runner can still require a retry. The mock tests cannot confirm live service timing or installation on each target system.
 
 ## Phase 5 — UI and UX
