@@ -122,9 +122,7 @@
     <button type="button" role="tab" id="tour-docker-tab" aria-controls="tour-docker" aria-selected="false" tabindex="-1">Docker</button>
     <button type="button" role="tab" id="tour-sql-table-tab" aria-controls="tour-sql-table" aria-selected="false" tabindex="-1">Databases</button>
     <button type="button" role="tab" id="tour-services-tab" aria-controls="tour-services" aria-selected="false" tabindex="-1">Services</button>
-    <button type="button" role="tab" id="tour-processes-tab" aria-controls="tour-processes" aria-selected="false" tabindex="-1">Processes</button>
     <button type="button" role="tab" id="tour-logs-tab" aria-controls="tour-logs" aria-selected="false" tabindex="-1">Logs</button>
-    <button type="button" role="tab" id="tour-snippets-tab" aria-controls="tour-snippets" aria-selected="false" tabindex="-1">Snippets</button>
     <button type="button" role="tab" id="tour-server-login-tab" aria-controls="tour-server-login" aria-selected="false" tabindex="-1">Server login</button>
     <button type="button" role="tab" id="tour-settings-tab" aria-controls="tour-settings" aria-selected="false" tabindex="-1">Settings</button>
   </div>
@@ -184,22 +182,10 @@
           <figcaption><b>Services</b> <span>Check service status and read the journal to see why a service failed.</span></figcaption>
         </figure>
       </div>
-      <div class="slide" role="tabpanel" id="tour-processes" aria-labelledby="tour-processes-tab" aria-hidden="true">
-        <figure>
-          <img src="screenshots/processes.png" width="2880" height="1770" alt="Processes with IDs, users, CPU and memory usage, and uptime" loading="lazy">
-          <figcaption><b>Processes</b> <span>Sort processes by CPU or memory to find what’s using server resources.</span></figcaption>
-        </figure>
-      </div>
       <div class="slide" role="tabpanel" id="tour-logs" aria-labelledby="tour-logs-tab" aria-hidden="true">
         <figure>
           <img src="screenshots/logs.png" width="2880" height="1770" alt="Live order log with a queue warning and a failed retry highlighted" loading="lazy">
           <figcaption><b>Logs</b> <span>Follow a log file, filter errors and download matching lines.</span></figcaption>
-        </figure>
-      </div>
-      <div class="slide" role="tabpanel" id="tour-snippets" aria-labelledby="tour-snippets-tab" aria-hidden="true">
-        <figure>
-          <img src="screenshots/snippets.png" width="1440" height="900" alt="Rookery snippets page with saved commands, aliases, and scopes" loading="lazy">
-          <figcaption><b>Snippets</b> <span>Save commands with variables and preview them before running them.</span></figcaption>
         </figure>
       </div>
       <div class="slide" role="tabpanel" id="tour-server-login" aria-labelledby="tour-server-login-tab" aria-hidden="true">
@@ -268,13 +254,28 @@
     </article>
     <article class="card">
       <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10M7 15h6"/></svg>
-      <h3>Services, processes, and logs</h3>
-      <p>Inspect services and processes, filter live logs, and copy or download matching lines.</p>
+      <h3>Services</h3>
+      <p>Check service status and read the journal to find out why a service failed.</p>
     </article>
     <article class="card">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8m-3 3 3 3m-5-1 2 2"/></svg>
       <h3>Server logins</h3>
       <p>Keep passwords and SSH keys in the encrypted vault. Save a login for one server or reuse it as an identity.</p>
+    </article>
+    <article class="card">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14v18H5zM9 8h6M9 12h6M9 16h4"/></svg>
+      <h3>Logs</h3>
+      <p>Filter live logs by error or warning, then copy or download matching lines.</p>
+    </article>
+    <article class="card">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>
+      <h3>Processes</h3>
+      <p>Sort running processes by CPU or memory use to see what’s slowing down a server.</p>
+    </article>
+    <article class="card">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m13 2-10 12h8l-1 8 11-13h-9z"/></svg>
+      <h3>Snippets</h3>
+      <p>Save frequently used commands, fill in variables, and preview each command before running it.</p>
     </article>
   </div>
 </section>
