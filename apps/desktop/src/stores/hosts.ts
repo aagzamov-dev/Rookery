@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { api, type IdentitySecrets } from "../ipc/api";
+import { api, asCoreError, type IdentitySecrets } from "../ipc/api";
 import type { Group } from "../ipc/bindings/Group";
 import type { Host } from "../ipc/bindings/Host";
 import type { Identity } from "../ipc/bindings/Identity";
@@ -9,6 +9,7 @@ interface HostsState {
   groups: Group[];
   identities: Identity[];
   loaded: boolean;
+  loadError: string | null;
   load: () => Promise<void>;
   saveHost: (h: Host) => Promise<Host>;
   deleteHost: (id: string) => Promise<void>;
@@ -23,9 +24,15 @@ export const useHosts = create<HostsState>((set, get) => ({
   groups: [],
   identities: [],
   loaded: false,
+  loadError: null,
   load: async () => {
-    const [hosts, groups, identities] = await Promise.all([api.hostsList(), api.groupsList(), api.identitiesList()]);
-    set({ hosts, groups, identities, loaded: true });
+    try {
+      const [hosts, groups, identities] = await Promise.all([api.hostsList(), api.groupsList(), api.identitiesList()]);
+      set({ hosts, groups, identities, loaded: true, loadError: null });
+    } catch (error) {
+      if (!get().loaded) set({ loadError: asCoreError(error).message });
+      throw error;
+    }
   },
   saveHost: async (h) => {
     const saved = await api.hostSave(h);

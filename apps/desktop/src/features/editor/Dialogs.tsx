@@ -28,9 +28,9 @@ const mergeTheme = EditorView.theme(
     "&.cm-merge-b .cm-changedLine, .cm-inlineChangedLine": { backgroundColor: "rgba(87, 201, 148, 0.09)" },
     "&.cm-merge-a .cm-changedText, .cm-deletedChunk .cm-deletedText": { background: "rgba(255, 122, 122, 0.32)" },
     "&.cm-merge-b .cm-changedText": { background: "rgba(87, 201, 148, 0.32)" },
-    "&.cm-merge-a .cm-changeGutter": { borderLeft: "3px solid #FF7A7A" },
-    "&.cm-merge-b .cm-changeGutter": { borderLeft: "3px solid #57C994" },
-    ".cm-collapsedLines": { background: "#222A3A", color: "#A3ADC2", padding: "4px 10px", cursor: "pointer" },
+    "&.cm-merge-a .cm-changeGutter": { borderLeft: "3px solid var(--code-bad,#FF7A7A)" },
+    "&.cm-merge-b .cm-changeGutter": { borderLeft: "3px solid var(--code-ok,#57C994)" },
+    ".cm-collapsedLines": { background: "var(--code-panel,#222A3A)", color: "var(--code-muted,#A3ADC2)", padding: "4px 10px", cursor: "pointer" },
     ".cm-collapsedLines:before": { content: "none" },
     ".cm-collapsedLines:after": { content: "none" },
   },
@@ -104,7 +104,7 @@ export function DiffView({ left, right, lang, onRight, rightVersion = 0, autoHei
     try { view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: right } }); }
     finally { applyingRight.current = false; }
   }, [right, rightVersion]);
-  const editors = <div ref={host} className={clsx("ed-diff overflow-auto rounded-lg border border-line bg-[#171D29]", autoHeight ? "min-h-[20vh] max-h-[50vh]" : "min-h-0 flex-1")} />;
+  const editors = <div ref={host} className={clsx("ed-diff overflow-auto rounded-lg border border-line bg-[var(--code-term,#171D29)]", autoHeight ? "min-h-[20vh] max-h-[50vh]" : "min-h-0 flex-1")} />;
   if (!resizeId) return editors;
   return <div className="relative flex min-h-0 flex-1 flex-col gap-1">
     {labels && <div className="grid shrink-0 text-[11px] text-muted" style={{ gridTemplateColumns: `${ratio}fr ${1 - ratio}fr` }}><span className="truncate px-2" title={labels.left}>{labels.left}</span><span className="truncate px-2" title={labels.right}>{labels.right}</span></div>}

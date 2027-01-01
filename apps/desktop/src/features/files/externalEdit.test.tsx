@@ -12,6 +12,7 @@ vi.mock("../../ipc/api", () => ({
 vi.mock("@tauri-apps/plugin-opener", () => ({ openPath: ipc.openPath }));
 vi.mock("@tanstack/react-virtual", () => ({
   useVirtualizer: ({ count }: { count: number }) => ({
+    measure: () => {},
     getTotalSize: () => 32 * count,
     getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, start: 32 * index })),
   }),

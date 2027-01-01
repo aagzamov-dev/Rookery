@@ -66,7 +66,7 @@ export const DEFAULT_TERMINAL_PREFS: TerminalPrefs = {
 
 export interface AppPrefs {
   showThisComputer: boolean;
-  density: "compact" | "comfortable";
+  density: "compact" | "standard" | "spacious";
   metricsIntervalMs: number;
   /** Reopen last session's tabs on start (server tabs wait for a click to connect). */
   restoreTabs: boolean;
@@ -93,6 +93,12 @@ export const DEFAULT_APP_PREFS: AppPrefs = {
   logRetentionDays: 30,
   globalHotkey: null,
 };
+
+export function normalizeSpacing(value: unknown): AppPrefs["density"] {
+  if (value === "comfortable") return "spacious";
+  if (value === "standard" || value === "spacious") return value;
+  return DEFAULT_APP_PREFS.density;
+}
 
 /** A key that types text into the active terminal (macros like MobaXterm). `\n`, `\t`, `\e`, `\xNN` are decoded. */
 export interface CustomKey {
@@ -152,7 +158,7 @@ export const useKeys = create<KeysState>((set, get) => ({
     const [ov, term, app, themes, custom, showComputer] = await Promise.all([
       get_<Overrides>("ui.keybindings"),
       get_<Partial<TerminalPrefs>>("ui.terminal"),
-      get_<Partial<AppPrefs>>("ui.app"),
+      get_<Omit<Partial<AppPrefs>, "density"> & { density?: unknown }>("ui.app"),
       get_<Record<string, ITheme>>("ui.customThemes"),
       get_<CustomKey[]>("ui.customKeys"),
       get_<boolean>("ui.computer.enabled"),
@@ -162,7 +168,7 @@ export const useKeys = create<KeysState>((set, get) => ({
       overrides,
       bindings: resolveBindings(overrides),
       terminal: { ...DEFAULT_TERMINAL_PREFS, ...(term ?? {}) },
-      app: { ...DEFAULT_APP_PREFS, ...(app ?? {}), showThisComputer: showComputer ?? true },
+      app: { ...DEFAULT_APP_PREFS, ...app, density: normalizeSpacing(app?.density), showThisComputer: showComputer ?? true },
       customThemes: themes ?? {},
       customKeys: (custom ?? []).map((k) => ({ ...k, chord: normalizeChord(k.chord) })),
       loaded: true,

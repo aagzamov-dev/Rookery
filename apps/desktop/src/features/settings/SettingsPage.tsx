@@ -1,3 +1,5 @@
+import { WorkspaceColors } from "../appearance/Appearance";
+import { usePalette } from "../appearance/palette";
 import { DesktopNotificationPermission } from "../../ui/NotificationCenter";
 import { Diagnostics } from "./Diagnostics";
 import { useState } from "react";
@@ -25,6 +27,7 @@ export function SettingsPage() {
           <Keyboard size={14} /> Keyboard shortcuts
         </Button>
       </div>
+      <WorkspaceColors />
       <Appearance />
       <TerminalClipboard />
       <Notifications />
@@ -107,6 +110,8 @@ function Row({ label, hint, children }: { label: string; hint?: string; children
 }
 
 function Appearance() {
+  const matchWorkspace = usePalette((s) => s.match);
+  const appearanceLoaded = usePalette((s) => s.loaded);
   const density = useKeys((s) => s.app.density);
   const t = useKeys((s) => s.terminal);
   const custom = useKeys((s) => s.customThemes);
@@ -127,6 +132,7 @@ function Appearance() {
       const name = picked.split(/[\\/]/).pop()!.replace(/\.itermcolors$/i, "");
       await saveTheme(name, theme);
       await set({ theme: name });
+      usePalette.setState({ match: false });
       setMsg(`Imported “${name}”.`);
     } catch (e) {
       setMsg(e instanceof Error ? e.message : asCoreError(e).message);
@@ -134,20 +140,34 @@ function Appearance() {
   };
 
   return (
-    <Section title="Appearance">
-      <Row label="Control density" hint="Comfortable adds space to buttons without changing editor text.">
-        <Select aria-label="Control density" value={density} onChange={(event) => void useKeys.getState().setApp({ density: event.target.value === "comfortable" ? "comfortable" : "compact" })}>
-          <option value="compact">Compact</option><option value="comfortable">Comfortable</option>
-        </Select>
+    <Section title="Interface and terminal">
+      <Row label="Interface spacing" hint={{
+        compact: "Smaller controls and closer rows fit more on screen.",
+        standard: "Moderate spacing around controls and rows.",
+        spacious: "Larger click targets and more room between rows.",
+      }[density]}>
+        <div className="spacingOptions" role="group" aria-label="Interface spacing">
+          {(["compact", "standard", "spacious"] as const).map((value) => (
+            <button key={value} type="button" aria-pressed={density === value}
+              onClick={() => void useKeys.getState().setApp({ density: value })}>
+              <span aria-hidden><i/><i/><i/></span>
+              {value[0].toUpperCase() + value.slice(1)}
+            </button>
+          ))}
+        </div>
       </Row>
       <div className="grid grid-cols-[repeat(auto-fill,minmax(150px,1fr))] gap-2 p-2">
         {names.map((n) => {
           const th = resolveTheme(n, custom);
-          const sel = t.theme === n;
+          const sel = !matchWorkspace && t.theme === n;
           return (
             <div key={n} className="group/t relative">
               <button
-                onClick={() => void set({ theme: n })}
+                disabled={!appearanceLoaded}
+                onClick={() => {
+                  usePalette.setState({ match: false });
+                  void set({ theme: n });
+                }}
                 className={clsx("flex w-full flex-col gap-1.5 rounded-lg border p-2 text-left", sel ? "border-accent" : "border-line hover:border-accent-line")}
               >
                 <span className="flex h-12 flex-col justify-center gap-1 rounded-md px-2 font-mono text-[10px]" style={{ background: th.background, color: th.foreground }}>
@@ -172,7 +192,7 @@ function Appearance() {
         })}
       </div>
       <div className="flex items-center gap-2 px-3 pb-2">
-        <Button onClick={() => void importIterm()}>
+        <Button disabled={!appearanceLoaded} onClick={() => void importIterm()}>
           <Upload size={13} /> Import .itermcolors
         </Button>
         <span className="text-xs text-muted">{msg ?? "Each server can also have its own theme (host editor), e.g. a red one for PROD."}</span>

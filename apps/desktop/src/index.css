@@ -41,7 +41,7 @@ body,
 
 * {
   scrollbar-width: thin;
-  scrollbar-color: #45506a transparent;
+  scrollbar-color: var(--color-line) transparent;
 }
 
 button {
@@ -68,9 +68,6 @@ textarea {
   padding: 10px 12px;
   height: 100%;
 }
-.xterm-viewport {
-  background-color: var(--color-term) !important;
-}
 
 @keyframes shake {
   10%, 90% { transform: translateX(-2px); }
@@ -82,5 +79,52 @@ textarea {
   animation: shake 0.4s;
 }
 
-[data-density="comfortable"] .density-control { min-height: 38px; padding-inline: 14px; }
-[data-density="comfortable"] .density-icon { min-height: 38px; min-width: 38px; }
+nav[aria-label="App sections"] {
+  overflow-y: auto;
+  padding: 8px 4px;
+  gap: 4px;
+}
+.railItem {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 48px;
+  flex-shrink: 0;
+  font-size: 10px;
+  width: 100%;
+  border-radius: 6px;
+  font-weight: 500;
+}
+.railItem:hover { color: var(--color-text); }
+nav[aria-label="Hosts"] { padding: 8px; gap: 8px; }
+nav[aria-label="Hosts"] [class~="group/h"] { height: 32px; }
+nav[aria-label="Hosts"] [class~="group/h"] > button:first-of-type { font-size: 12px; }
+.serverViewTab {
+  font-size: 13.5px;
+  height: 32px;
+  padding-inline: 8px;
+}
+.serverViewTab[aria-selected="true"] {
+  color: var(--color-accent);
+  background: transparent;
+  box-shadow: inset 0 -2px var(--color-accent);
+  border-radius: 0;
+}
+.serverViewTab:focus-visible, .railItem:focus-visible { outline-offset: -2px; }
+.buttonHint {
+  position: fixed;
+  z-index: 2147483647;
+  pointer-events: none;
+  max-width: min(320px, 95vw);
+  overflow-wrap: anywhere;
+  padding: 5px 9px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--color-text);
+  background: var(--color-panel2);
+  border: 1px solid var(--color-accent-line);
+  border-radius: 5px;
+  box-shadow: 0 3px 10px #0006;
+}

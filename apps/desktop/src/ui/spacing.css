@@ -1,0 +1,198 @@
+.spacingOptions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--color-line);
+  border-radius: 7px;
+  background: var(--color-bg);
+}
+
+.spacingOptions button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 29px;
+  padding: 0 11px;
+  border-radius: 4px;
+  color: var(--color-muted);
+  font-size: 12px;
+}
+
+.spacingOptions button:hover {
+  background: var(--color-panel2);
+}
+
+.spacingOptions button[aria-pressed="true"] {
+  background: var(--color-accent-bg);
+  color: var(--color-accent);
+}
+
+.spacingOptions span {
+  display: grid;
+  gap: 2px;
+}
+
+.spacingOptions button:nth-child(2) span {
+  gap: 4px;
+}
+
+.spacingOptions button:nth-child(3) span {
+  gap: 6px;
+}
+
+.spacingOptions i {
+  width: 12px;
+  height: 1px;
+  background: currentColor;
+}
+
+html[data-spacing="standard"] {
+  --interface-spacing-extra: 4px;
+}
+
+html[data-spacing="spacious"] {
+  --interface-spacing-extra: 8px;
+}
+
+html:is([data-spacing="standard"], [data-spacing="spacious"]) {
+  --interface-spacing-half: calc(var(--interface-spacing-extra) / 2);
+
+  & header:has([aria-label="Quick connect"]) {
+    min-height: calc(38px + var(--interface-spacing-extra));
+  }
+
+  & header label:has([aria-label="Quick connect"]),
+  & nav[aria-label="Hosts"] [class~="group/g"] {
+    height: calc(26px + var(--interface-spacing-extra));
+  }
+
+  & nav[aria-label="Hosts"] [class~="h-[30px]"] {
+    height: calc(30px + var(--interface-spacing-extra));
+  }
+
+  & nav[aria-label="Hosts"] [class~="group/h"],
+  & [aria-label="Open tabs"] {
+    height: calc(32px + var(--interface-spacing-extra));
+  }
+
+  & .railItem {
+    min-height: calc(48px + var(--interface-spacing-extra));
+  }
+
+  & nav[aria-label="Hosts"] [role="tab"] {
+    height: calc(22px + var(--interface-spacing-extra));
+  }
+
+  & [aria-label="Open tabs"] > [role="tab"] {
+    padding-inline: calc(10px + var(--interface-spacing-half));
+  }
+
+  & .serverNavigation {
+    height: calc(36px + var(--interface-spacing-extra));
+  }
+
+  /* Keep the hidden sizing copy and the visible server tabs in step. */
+  & .serverViewTab {
+    height: calc(32px + var(--interface-spacing-extra));
+    padding-inline: calc(8px + var(--interface-spacing-half));
+  }
+
+  & .density-control {
+    min-height: calc(2rem + var(--interface-spacing-extra));
+    padding-inline: calc(0.75rem + var(--interface-spacing-half));
+  }
+
+  & .density-icon {
+    min-height: calc(2rem + var(--interface-spacing-extra));
+    min-width: calc(2rem + var(--interface-spacing-extra));
+  }
+
+  & nav[aria-label="Hosts"] .density-icon {
+    min-width: 24px;
+  }
+
+  & :is(summary, button.w-full, [class~="group/p"], [class~="group/t"] button).h-6,
+  & :is(.logFilters, [aria-label="Containers"]) :is(button, label).h-6,
+  & .flex.h-7:has(> button.h-7[aria-expanded], > button.h-7[aria-label*=" diff "]) > button.h-6 {
+    height: calc(1.5rem + var(--interface-spacing-extra));
+  }
+
+  & :is(
+    button, select, input, label, .grid.border-b, .flex.border-b, [role="tablist"],
+    .flex:has(> button.h-7[aria-expanded], > button.h-7[aria-label*=" diff "])
+  ).h-7,
+  & [aria-label="Folder path"].h-7 {
+    height: calc(1.75rem + var(--interface-spacing-extra));
+  }
+
+  & :is(button, select, input, label, .grid.border-b, .flex.border-b, [role="tablist"], [class~="group/t"]).h-8 {
+    height: calc(2rem + var(--interface-spacing-extra));
+  }
+
+  & :is(button, select, input, label, .grid.border-b, .flex.border-b, [role="tablist"]).h-9 {
+    height: calc(2.25rem + var(--interface-spacing-extra));
+  }
+
+  & :is(button, select, input, label, .grid.border-b, .flex.border-b, [role="tablist"]).h-10 {
+    height: calc(2.5rem + var(--interface-spacing-extra));
+  }
+
+  & button.h-7.w-7 {
+    width: calc(1.75rem + var(--interface-spacing-extra));
+  }
+
+  & :is([aria-label="Containers"], [aria-label="Docker images"]) .grid[class~="h-[42px]"] {
+    height: calc(42px + var(--interface-spacing-extra));
+  }
+
+  & :is(.grid.border-b, .flex.border-b, button, label).py-2 {
+    padding-block: calc(0.5rem + var(--interface-spacing-half));
+  }
+
+  & :is(.grid.border-b, .flex.border-b, button, label)[class~="py-2.5"] {
+    padding-block: calc(0.625rem + var(--interface-spacing-half));
+  }
+
+  & :is(.flex.border-b, button)[class~="py-1.5"] {
+    padding-block: calc(0.375rem + var(--interface-spacing-half));
+  }
+
+  & button[role="tab"].py-1 {
+    padding-block: calc(0.25rem + var(--interface-spacing-half));
+  }
+
+  & :is(.themeBar button, .themeBar input, .colorField > span:last-child) {
+    height: calc(29px + var(--interface-spacing-extra));
+  }
+
+  & .fleetTools label {
+    height: calc(30px + var(--interface-spacing-extra));
+  }
+
+  & .fleetTools button {
+    height: calc(28px + var(--interface-spacing-extra));
+  }
+
+  & .fleetActions button {
+    height: calc(26px + var(--interface-spacing-extra));
+  }
+
+  & .fleetLine,
+  & .themeLinks {
+    padding-block: var(--interface-spacing-half);
+  }
+
+  & :is(.quickThemes button, button[role="menuitem"], button[role="option"]) {
+    padding-block: calc(6px + var(--interface-spacing-half));
+  }
+
+  & .themeTiles button {
+    padding: calc(5px + var(--interface-spacing-half));
+  }
+
+  & [role="dialog"] label.flex.flex-col {
+    row-gap: calc(0.375rem + var(--interface-spacing-half));
+  }
+}

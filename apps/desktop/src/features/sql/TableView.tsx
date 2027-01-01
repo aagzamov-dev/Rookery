@@ -697,7 +697,7 @@ function StructurePane({
               </thead>
               <tbody>
                 {detail.columns.map((c, i) => (
-                  <tr key={c.name} className="border-b border-[#232b3b] hover:bg-[#1F2737]">
+                  <tr key={c.name} className="border-b border-[#232b3b] hover:bg-panel2">
                     <td className={clsx(td, "text-[#6B7690]")}>{i + 1}</td>
                     <td className={clsx(td, "font-medium")}>
                       <span className="flex items-center gap-1.5">

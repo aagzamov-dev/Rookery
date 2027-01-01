@@ -23,7 +23,7 @@ export function App() {
   useEffect(() => {
     if (status?.unlocked && !everUnlocked) {
       setEverUnlocked(true);
-      void loadHosts();
+      void loadHosts().catch(() => {});
     }
   }, [status?.unlocked, everUnlocked, loadHosts]);
 

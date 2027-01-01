@@ -1,19 +1,25 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState, type KeyboardEvent } from "react";
 import clsx from "clsx";
 import {
   AlertTriangle,
   Box,
   Cpu,
   ExternalLink,
+  Folder,
+  GitBranch,
   HardDrive,
   LayoutGrid,
+  List,
   Lock,
   Pause,
   Pencil,
   Play,
   Plus,
   RefreshCw,
+  Search,
+  Server,
   ServerOff,
+  SquareTerminal,
   Wrench,
   X,
 } from "lucide-react";
@@ -39,9 +45,50 @@ import {
   type Attention,
   type DashTab,
 } from "../../stores/sync";
-import { useTabs } from "../../stores/tabs";
+import { useTabs, type View } from "../../stores/tabs";
 import { useContextMenu, type MenuItem } from "../../ui/ContextMenu";
 import { Button, EnvTag } from "../../ui/primitives";
+import "./dashboard.css";
+
+const fleetColumns = ["Server", "CPU", "Memory", "Disk", "Containers", "Last sync"] as const;
+type FleetColumn = (typeof fleetColumns)[number];
+
+const workspaceActions = [
+  { view: "terminal", icon: SquareTerminal, label: "Terminal" },
+  { view: "files", icon: Folder, label: "Files" },
+  { view: "git", icon: GitBranch, label: "Git" },
+  { view: "docker", icon: Box, label: "Docker" },
+] as const;
+
+function openWorkspace(hostId: string, view: View) {
+  const { openServer, setView, views } = useTabs.getState();
+  if (views[hostId] && views[hostId].active !== view) setView(hostId, view);
+  openServer(hostId, view);
+}
+
+function keyboardContextMenu(event: KeyboardEvent<HTMLElement>) {
+  if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+  event.preventDefault();
+  const { left, bottom } = event.target instanceof HTMLElement
+    ? event.target.getBoundingClientRect()
+    : event.currentTarget.getBoundingClientRect();
+  event.currentTarget.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: left, clientY: bottom }));
+}
+
+function ramPercent(snapshot: Snapshot | undefined) {
+  const metrics = snapshot?.metrics;
+  return metrics?.ram_total_bytes ? (100 * metrics.ram_used_bytes) / metrics.ram_total_bytes : null;
+}
+
+function fleetSortValue(column: Exclude<FleetColumn, "Server">, snapshot: Snapshot | undefined) {
+  switch (column) {
+    case "CPU": return snapshot?.metrics?.cpu_pct ?? null;
+    case "Memory": return ramPercent(snapshot);
+    case "Disk": return snapshot?.metrics?.disk_pct ?? null;
+    case "Containers": return snapshot?.docker?.error ? null : (snapshot?.docker?.running ?? null);
+    case "Last sync": return snapshot?.taken_at ?? null;
+  }
+}
 
 const topLevel = (groups: Group[]) => {
   const ids = new Set(groups.map((g) => g.id));
@@ -55,7 +102,13 @@ const topLevel = (groups: Group[]) => {
 export function DashboardPage({ active }: { active: boolean }) {
   const hosts = useHosts((s) => s.hosts);
   const groups = useHosts((s) => s.groups);
+  const hostsLoaded = useHosts((s) => s.loaded);
+  const hostsLoadError = useHosts((s) => s.loadError);
   const sync = useSync();
+  const [layout, setLayout] = useState<"list" | "grid">("list");
+  const [filter, setFilter] = useState("");
+  const [showAttention, setShowAttention] = useState(false);
+  const [sort, setSort] = useState<{ column: FleetColumn; descending: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmAll, setConfirmAll] = useState<boolean | null>(null);
   const menu = useContextMenu();
@@ -88,6 +141,20 @@ export function DashboardPage({ active }: { active: boolean }) {
     { ok: 0, failed: 0, locked: 0, never: 0 },
   );
   const attention = needsAttention(inScope, sync.snapshots, sync.thresholds, now);
+  const syncSettingsReady = hostsLoaded && sync.loaded;
+  const query = filter.trim().toLowerCase();
+  const matching = query
+    ? inScope.filter((h) => [h.name, h.address, ...h.tags].some((value) => value.toLowerCase().includes(query)))
+    : inScope;
+  const visibleHosts = sort ? [...matching].sort((a, b) => {
+    const direction = sort.descending ? -1 : 1;
+    if (sort.column === "Server") return direction * a.name.localeCompare(b.name);
+    const left = fleetSortValue(sort.column, sync.snapshots[a.id]);
+    const right = fleetSortValue(sort.column, sync.snapshots[b.id]);
+    if (left === null) return right === null ? 0 : 1;
+    if (right === null) return -1;
+    return direction * (left - right);
+  }) : matching;
 
   const guard = (p: Promise<unknown>) => p.then(() => setError(null)).catch((e) => setError(asCoreError(e).message));
   const syncScope = (t: DashTab) => guard(sync.run(t === "all" ? { kind: "all" } : { kind: "group", id: t }));
@@ -101,8 +168,8 @@ export function DashboardPage({ active }: { active: boolean }) {
     const ts = switchTargets(t, groups, hasUngrouped);
     const allOn = ts.length > 0 && ts.every(isOn);
     const items: MenuItem[] = [
-      { label: t === "all" ? "Sync all" : `Sync ${g?.name ?? "ungrouped"}`, icon: <RefreshCw size={13} />, onClick: () => void syncScope(t) },
-      { label: allOn ? "Turn auto-sync off" : "Turn auto-sync on", icon: allOn ? <Pause size={13} /> : <Play size={13} />, onClick: () => (t === "all" ? setConfirmAll(!allOn) : void setSwitch(t, !allOn)) },
+      { label: t === "all" ? "Sync all" : `Sync ${g?.name ?? "ungrouped"}`, icon: <RefreshCw size={13} />, disabled: !hostsLoaded, onClick: () => void syncScope(t) },
+      { label: allOn ? "Turn auto-sync off" : "Turn auto-sync on", icon: allOn ? <Pause size={13} /> : <Play size={13} />, disabled: !syncSettingsReady || ts.length === 0, onClick: () => (t === "all" ? setConfirmAll(!allOn) : void setSwitch(t, !allOn)) },
     ];
     if (g) {
       items.push({ kind: "separator" }, { kind: "label", label: "Interval" });
@@ -125,6 +192,7 @@ export function DashboardPage({ active }: { active: boolean }) {
         aria-selected={tab === id}
         onClick={() => sync.setTab(id)}
         onContextMenu={menu.open(() => tabMenu(id))}
+        onKeyDown={keyboardContextMenu}
         className={clsx(
           "flex h-8 flex-none items-center gap-2 rounded-lg px-3 text-[13px]",
           tab === id ? "bg-accent-bg text-text" : "text-muted hover:bg-panel2 hover:text-text",
@@ -141,9 +209,9 @@ export function DashboardPage({ active }: { active: boolean }) {
   const group = groups.find((g) => g.id === tab);
 
   return (
-    <div className="flex min-h-full flex-col">
+    <div className="fleet flex min-h-full min-w-0 flex-col">
       {/* group tabs */}
-      <div className="flex items-center gap-3 border-b border-line bg-panel px-5 pt-3 pb-2">
+      <div className="flex items-center gap-3 border-b border-line bg-panel px-4 py-1.5">
         <LayoutGrid size={16} className="flex-none text-accent" />
         <div role="tablist" aria-label="Dashboard scope" className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
           {tabBtn("all", "All", "#6B7690", hosts.length)}
@@ -153,36 +221,36 @@ export function DashboardPage({ active }: { active: boolean }) {
       </div>
 
       {/* scope bar */}
-      <div className="flex flex-wrap items-center gap-3 px-5 py-3">
+      <div className="flex flex-wrap items-center gap-3 px-4 py-3">
         <div className="mr-auto flex min-w-0 flex-col">
-          <h1 className="m-0 text-lg font-semibold">{scopeName}</h1>
+          <h1 className="m-0 break-words text-[19px] font-semibold">{scopeName}</h1>
           <span className="text-xs text-muted">
-            {inScope.length} server{inScope.length === 1 ? "" : "s"}
-            {stats.ok > 0 && ` · ${stats.ok} ok`}
+            {hostsLoaded && `${inScope.length} server${inScope.length === 1 ? "" : "s"}`}
+            {stats.ok > 0 && ` · ${stats.ok} synced`}
             {stats.failed > 0 && ` · ${stats.failed} failed`}
             {stats.locked > 0 && ` · ${stats.locked} locked`}
-            {stats.never > 0 && ` · ${stats.never} never synced`}
+            {sync.loaded && stats.never > 0 && ` · ${stats.never} never synced`}
             {sync.lastDone && ` · last run ${ago(sync.lastDone.at, now)}${sync.lastDone.auto ? " (auto)" : ""}`}
           </span>
         </div>
 
         {sync.settings.paused && (
-          <button onClick={() => void guard(sync.setSettings({ paused: false }))} className="flex h-8 items-center gap-1.5 rounded-full bg-[#44391A] px-3 text-xs text-[#F7CB6A]" title="Auto-sync is paused everywhere">
+          <button disabled={!syncSettingsReady} onClick={() => void guard(sync.setSettings({ paused: false }))} className="flex h-8 items-center gap-1.5 rounded-full bg-[#44391A] px-3 text-xs text-[#F7CB6A]" title="Auto-sync is paused everywhere">
             <Pause size={12} /> Auto-sync paused · Resume
           </button>
         )}
 
         {running > 0 ? (
           <span className="flex items-center gap-2">
-            <span className="flex h-8 items-center gap-2 rounded-md bg-accent-bg px-3 text-[13px]">
-              <RefreshCw size={13} className="animate-spin text-accent" /> Syncing {inScope.length - running} of {inScope.length}…
+            <span role="status" className="flex h-8 items-center gap-2 rounded-md bg-accent-bg px-3 text-[13px]">
+              <RefreshCw size={13} className="motion-safe:animate-spin text-accent" /> Syncing {inScope.length - running} of {inScope.length}…
             </span>
-            <Button variant="ghost" className="px-2" title="Stop the queued servers" onClick={() => sync.cancelAll()}>
+            <Button variant="ghost" className="px-2" aria-label="Stop the queued servers" title="Stop the queued servers" onClick={() => sync.cancelAll()}>
               <X size={14} />
             </Button>
           </span>
         ) : (
-          <Button variant="primary" disabled={inScope.length === 0} onClick={() => void syncScope(tab)} title="One short connection per server; servers set to Never are skipped">
+          <Button variant="primary" disabled={!hostsLoaded || inScope.length === 0} onClick={() => void syncScope(tab)} title="One short connection per server; servers set to Never are skipped">
             <RefreshCw size={13} /> {tab === "all" ? "Sync all" : `Sync ${scopeName}`}
           </Button>
         )}
@@ -191,13 +259,14 @@ export function DashboardPage({ active }: { active: boolean }) {
           state={switchState}
           onCount={onCount}
           total={targets.length}
-          disabled={targets.length === 0}
+          disabled={!syncSettingsReady || targets.length === 0}
           onToggle={() => (tab === "all" ? setConfirmAll(switchState !== "on") : void setSwitch(tab, switchState !== "on"))}
         />
 
         {(group || tab === UNGROUPED) && (
           <select
             aria-label="Auto-sync interval"
+            disabled={!syncSettingsReady}
             className="h-8 rounded-md border border-line bg-bg px-2 text-[13px]"
             value={group ? String(group.refresh.interval_s ?? "") : String(sync.global.interval_s ?? 300)}
             onChange={(e) => {
@@ -217,9 +286,9 @@ export function DashboardPage({ active }: { active: boolean }) {
       </div>
 
       {confirmAll !== null && (
-        <div className="mx-5 mb-3 flex flex-wrap items-center gap-3 rounded-lg border border-accent-line bg-accent-bg px-3 py-2 text-[13px]">
+        <div className="mx-4 mb-3 flex flex-wrap items-center gap-3 rounded-lg border border-accent-line bg-accent-bg px-3 py-2 text-[13px]">
           <span className="flex-1">
-            Turn auto-sync <b>{confirmAll ? "on" : "off"}</b> for every group ({targets.length})? Servers set to Never stay skipped. Intervals are kept.
+            Turn auto-sync <b>{confirmAll ? "on" : "off"}</b> for every group ({switchTargets("all", groups, hasUngrouped).length})? Servers set to Never stay skipped. Intervals are kept.
           </span>
           <Button
             variant="primary"
@@ -238,7 +307,7 @@ export function DashboardPage({ active }: { active: boolean }) {
       )}
 
       {error && (
-        <div className="mx-5 mb-3 flex items-center gap-2 rounded-lg border border-[#5A2D33] bg-[#33232A] px-3 py-2 text-xs text-prod-fg">
+        <div role="alert" className="mx-4 mb-3 flex items-center gap-2 rounded-lg border border-[#5A2D33] bg-[#33232A] px-3 py-2 text-xs text-prod-fg">
           <span className="flex-1">{error}</span>
           <button aria-label="Dismiss" onClick={() => setError(null)}>
             <X size={12} />
@@ -246,31 +315,85 @@ export function DashboardPage({ active }: { active: boolean }) {
         </div>
       )}
 
-      <div className="flex min-h-0 flex-1 flex-wrap items-start gap-4 px-5 pb-6">
-        <div className="flex min-w-[300px] flex-[3] flex-col gap-3">
-          {hosts.length === 0 ? (
-            <Empty />
-          ) : inScope.length === 0 ? (
-            <p className="text-muted">No servers in this group.</p>
-          ) : (
-            <>
-              {stats.never === inScope.length && running === 0 && (
-                <p className="m-0 rounded-lg border border-line bg-panel px-3 py-2.5 text-xs leading-relaxed text-muted">
-                  Nothing synced yet. <b className="text-text">Sync</b> fetches CPU, memory, disk and containers — one short connection per server, closed right after.
-                  Turn <b className="text-text">Auto-sync</b> on to repeat it on an interval.
-                </p>
-              )}
-              <div className="grid grid-cols-[repeat(auto-fill,minmax(250px,1fr))] gap-3">
-                {inScope.map((h) => (
-                  <ServerCard key={h.id} host={h} now={now} onSync={() => void syncHost(h.id)} onMenu={menu.open} />
+      <div className="flex min-h-0 flex-1 flex-col gap-3 px-4 pb-4">
+        {sync.loadError !== null && (
+          <LoadFailure label="snapshots" error={sync.loadError} load={sync.load} />
+        )}
+        {hostsLoadError !== null ? (
+          <LoadFailure label="servers" error={hostsLoadError} load={useHosts.getState().load} />
+        ) : !hostsLoaded ? (
+          <p role="status" className="m-0 rounded-lg border border-line bg-panel p-4 text-muted">Loading dashboard…</p>
+        ) : hosts.length === 0 ? (
+          <Empty />
+        ) : inScope.length === 0 ? (
+          <p className="text-muted">No servers in this group.</p>
+        ) : (
+          <>
+            {!sync.loaded && sync.loadError === null && (
+              <p role="status" className="m-0 text-xs text-muted">Loading saved snapshots…</p>
+            )}
+            {sync.loaded && stats.never === inScope.length && running === 0 && (
+              <p className="m-0 rounded-lg border border-line bg-panel px-3 py-2.5 text-xs leading-relaxed text-muted">
+                Nothing synced yet. <b className="text-text">Sync</b> fetches CPU, memory, disk and containers — one short connection per server, closed right after.
+                Turn <b className="text-text">Auto-sync</b> on to repeat it on an interval.
+              </p>
+            )}
+            <div className="fleetTools">
+              <label>
+                <Search size={14} />
+                <input aria-label="Search servers" placeholder="Search servers or tags" value={filter} onChange={(e) => setFilter(e.target.value)} />
+              </label>
+              <button className="attentionToggle" aria-expanded={showAttention} aria-controls="fleet-attention" disabled={!sync.loaded} onClick={() => setShowAttention(!showAttention)}>
+                <AlertTriangle size={14} /> Needs attention · {attention.length}
+              </button>
+              <div className="grow" />
+              <button aria-pressed={layout === "list"} onClick={() => setLayout("list")}><List size={15} /> List</button>
+              <button aria-pressed={layout === "grid"} onClick={() => setLayout("grid")}><LayoutGrid size={14} /> Grid</button>
+            </div>
+            <div id="fleet-attention" hidden={!showAttention}>
+              {showAttention && <AttentionPanel items={attention} />}
+            </div>
+            {visibleHosts.length === 0 ? (
+              <button className="rounded-lg border border-line p-6 text-accent" onClick={() => setFilter("")}>No servers found. Clear search</button>
+            ) : (
+              <div className={layout === "grid" ? "cardGrid" : "fleetTable"} role={layout === "list" ? "table" : undefined} aria-label="Servers" tabIndex={layout === "list" ? 0 : undefined}>
+                {layout === "list" && (
+                  <div className="fleetLine fleetHead" role="row">
+                    {fleetColumns.map((column) => (
+                      <div role="columnheader" key={column} aria-sort={sort?.column === column ? (sort.descending ? "descending" : "ascending") : undefined}>
+                        <button onClick={() => setSort({ column, descending: sort?.column === column ? !sort.descending : column !== "Server" })}>
+                          {column}
+                          {sort?.column === column && <span aria-hidden>{sort.descending ? " ↓" : " ↑"}</span>}
+                        </button>
+                      </div>
+                    ))}
+                    <span role="columnheader">Open workspace</span>
+                  </div>
+                )}
+                {visibleHosts.map((h) => (
+                    <ServerCard key={h.id} host={h} now={now} row={layout === "list"} snapshotsLoaded={sync.loaded} onSync={() => void syncHost(h.id)} onMenu={menu.open} />
                 ))}
               </div>
-            </>
-          )}
-        </div>
-        {inScope.length > 0 && <AttentionPanel items={attention} />}
+            )}
+          </>
+        )}
       </div>
       {menu.node}
+    </div>
+  );
+}
+
+function LoadFailure({ label, error, load }: { label: "servers" | "snapshots"; error: string; load: () => Promise<void> }) {
+  const [retrying, setRetrying] = useState(false);
+  return (
+    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-panel px-3 py-2 text-xs">
+      <span role="alert" className="min-w-0 flex-1 wrap-anywhere text-bad">Could not load {label}. {error}</span>
+      <Button variant="ghost" disabled={retrying} onClick={() => {
+        setRetrying(true);
+        void load().catch(() => {}).finally(() => setRetrying(false));
+      }}>
+        {retrying ? `Loading ${label}…` : `Retry loading ${label}`}
+      </Button>
     </div>
   );
 }
@@ -289,8 +412,8 @@ function AutoSwitch({ state, onCount, total, disabled, onToggle }: { state: "on"
       <span aria-hidden className={clsx("relative h-[18px] w-8 rounded-full transition-colors", state === "on" ? "bg-ok" : state === "mixed" ? "bg-warn" : "bg-line")}>
         <span
           className={clsx(
-            "absolute top-[2px] h-[14px] w-[14px] rounded-full bg-white transition-all",
-            state === "on" ? "left-[16px]" : state === "mixed" ? "left-[9px]" : "left-[2px]",
+            "absolute top-[2px] left-[2px] h-[14px] w-[14px] rounded-full bg-white motion-safe:transition-transform",
+            state === "on" ? "translate-x-[14px]" : state === "mixed" ? "translate-x-[7px]" : "",
           )}
         />
       </span>
@@ -300,15 +423,36 @@ function AutoSwitch({ state, onCount, total, disabled, onToggle }: { state: "on"
 }
 
 function Bar({ label, value }: { label: string; value: number | null }) {
-  const v = value == null ? null : Math.max(0, Math.min(100, value));
-  const color = v == null ? "bg-line" : v > 85 ? "bg-bad" : v > 70 ? "bg-warn" : "bg-accent";
+  const v = normalizeUsage(value);
   return (
     <div className="grid grid-cols-[34px_1fr_38px] items-center gap-2 text-xs">
       <span className="text-muted">{label}</span>
       <div className="h-1.5 rounded bg-line">
-        <div className={clsx("h-1.5 rounded", color)} style={{ width: `${v ?? 0}%` }} />
+        <div className={clsx("h-1.5 rounded", usageColor(v))} style={{ width: `${v ?? 0}%` }} />
       </div>
       <span className="text-right font-mono">{v == null ? "—" : `${Math.round(v)}%`}</span>
+    </div>
+  );
+}
+
+function normalizeUsage(value: number | null) {
+  return value == null ? null : Math.max(0, Math.min(100, value));
+}
+
+function usageColor(value: number | null) {
+  return value == null ? "bg-line" : value > 85 ? "bg-bad" : value > 70 ? "bg-warn" : "bg-accent";
+}
+
+function UsageCell({ value }: { value: number | null }) {
+  const usage = normalizeUsage(value);
+  return (
+    <div className="usage" role="cell">
+      {usage == null ? "—" : (
+        <>
+          <span>{Math.round(usage)}%</span>
+          <div aria-hidden><div className={usageColor(usage)} style={{ width: `${usage}%` }} /></div>
+        </>
+      )}
     </div>
   );
 }
@@ -316,11 +460,15 @@ function Bar({ label, value }: { label: string; value: number | null }) {
 function ServerCard({
   host,
   now,
+  row,
+  snapshotsLoaded,
   onSync,
   onMenu,
 }: {
   host: Host;
   now: number;
+  row: boolean;
+  snapshotsLoaded: boolean;
   onSync: () => void;
   onMenu: (items: MenuItem[] | (() => MenuItem[])) => (e: React.MouseEvent) => void;
 }) {
@@ -330,21 +478,25 @@ function ServerCard({
   const global = useSync((s) => s.global);
   const groups = useHosts((s) => s.groups);
   const openServer = useTabs((s) => s.openServer);
+  const statusId = useId();
 
   const eff = effectiveRefresh(host, groups, global);
   const auto = eff.mode === "auto" && switchOn(host, groups, settings);
   const m = snap?.metrics ?? null;
-  const ram = m && m.ram_total_bytes ? (100 * m.ram_used_bytes) / m.ram_total_bytes : null;
+  const ram = ramPercent(snap);
   const age = ageClass(snap?.last_ok_at ?? null, now);
   const d = snap?.docker;
+  const failedServiceCount = snap?.failed_services?.length ?? 0;
 
   const modePill =
     eff.mode === "never" ? "Never" : eff.mode === "manual" ? "Manual" : !auto ? "On demand" : `${eff.source === "host" ? "Own" : "Auto"} ${intervalShort(eff.interval_s)}`;
+  const syncTitle = eff.mode === "never" ? "Sync now (this server is set to Never for group syncs)" : "Sync now";
+  const modeTitle = `Mode from ${eff.source === "host" ? "this server" : eff.source === "group" ? "its group" : "Settings"}`;
 
   let status: React.ReactNode;
-  if (live === "running") status = <span className="flex items-center gap-1.5 text-accent"><RefreshCw size={11} className="animate-spin" /> Syncing…</span>;
+  if (live === "running") status = <span className="text-accent">Syncing…</span>;
   else if (live === "queued") status = <span className="text-muted">Queued…</span>;
-  else if (!snap) status = <span className="text-muted">Never synced</span>;
+  else if (!snap) status = <span className="text-muted">{snapshotsLoaded ? "Never synced" : "—"}</span>;
   else if (snap.state === "locked") status = <span className="flex items-center gap-1.5 text-[#F7CB6A]" title={snap.error ?? ""}><Lock size={11} /> {snap.error ?? "Locked"}</span>;
   else if (snap.state === "failed")
     status = (
@@ -358,20 +510,78 @@ function ServerCard({
   const items: MenuItem[] = [
     { label: "Open", icon: <ExternalLink size={13} />, onClick: () => openServer(host.id) },
     { label: "Sync now", icon: <RefreshCw size={13} />, onClick: onSync, disabled: !!live },
-    { label: "Open Docker", icon: <Box size={13} />, onClick: () => openServer(host.id, "docker") },
+    { label: "Open Docker", icon: <Box size={13} />, onClick: () => openWorkspace(host.id, "docker") },
     { kind: "separator" },
     { label: "Edit server…", icon: <Pencil size={13} />, onClick: () => shellHooks.editHost(host) },
   ];
 
+  const quickActions = (
+    <div className="fleetActions" role={row ? "cell" : undefined}>
+      {workspaceActions.map(({ view, icon: Icon, label }) => (
+        <button key={view} title={`${label} · ${host.name}`} aria-label={`${label} · ${host.name}`} onClick={() => openWorkspace(host.id, view)}>
+          <Icon size={14} /> {label}
+        </button>
+      ))}
+    </div>
+  );
+  const containerHealth = d && !d.error && (
+    <>
+      {d.restarting.length > 0 && <span className="text-bad"> · {d.restarting.length} restarting</span>}
+      {d.unhealthy.length > 0 && <span className="text-warn"> · {d.unhealthy.length} unhealthy</span>}
+    </>
+  );
+  const failedServices = failedServiceCount > 0 && (
+    <span className="flex items-start gap-1.5 text-xs text-bad">
+      <Wrench size={12} className="mt-0.5 shrink-0" />
+      {failedServiceCount} failed service{failedServiceCount === 1 ? "" : "s"}
+    </span>
+  );
+
+  if (row) return (
+    <div role="row" className="fleetLine serverLine" onContextMenu={onMenu(items)} onKeyDown={keyboardContextMenu}>
+      <div className="min-w-0" role="cell">
+        <button className="serverLink" onClick={() => openWorkspace(host.id, "overview")} title={`${host.name} · ${host.address}`}>
+          <span className={clsx("serverIcon", snap?.state, age !== "fresh" && "aged")} aria-hidden><Server size={16} /></span>
+          <span className="min-w-0">
+            <span className="flex flex-wrap items-center gap-x-2">
+              <b>{host.name}</b>
+              <EnvTag env={host.env_label} />
+            </span>
+            <small>{host.address}{snap?.os ? ` · ${snap.os}` : ""}</small>
+          </span>
+        </button>
+        {failedServices}
+      </div>
+      <UsageCell value={m?.cpu_pct ?? null} />
+      <UsageCell value={ram} />
+      <UsageCell value={m?.disk_pct ?? null} />
+      <div className="min-w-0" role="cell">
+        <button className="containerCell" onClick={() => openWorkspace(host.id, "docker")} title={d?.error ?? "Open Docker"} aria-label={`Open containers · ${host.name}${d ? ` · ${d.error ?? `${d.running} of ${d.total} running`}` : ""}`}>
+          <Box size={13} className="shrink-0" />
+          <span className="truncate">{d?.error ?? (d ? `${d.running} / ${d.total}` : "—")}</span>
+        </button>
+        {containerHealth && <span className="text-xs">{containerHealth}</span>}
+      </div>
+      <div className="min-w-0" role="cell">
+        <button className="syncCell" aria-label={`Sync ${host.name}`} aria-describedby={statusId} title={syncTitle} disabled={!!live} onClick={onSync}>
+          <RefreshCw size={12} className={clsx("shrink-0", live === "running" && "motion-safe:animate-spin")} />
+          <span id={statusId} className="min-w-0 truncate">{status}</span>
+        </button>
+        <span className="text-[11px] text-muted" title={modeTitle}>{modePill}</span>
+      </div>
+      {quickActions}
+    </div>
+  );
+
   return (
-    <div
-      role="button"
-      tabIndex={0}
-      onClick={() => openServer(host.id)}
-      onKeyDown={(e) => e.key === "Enter" && openServer(host.id)}
+    <article
+      onClick={(e) => {
+        if (e.target instanceof Element && !e.target.closest("button")) openServer(host.id);
+      }}
+      onKeyDown={keyboardContextMenu}
       onContextMenu={onMenu(items)}
       className={clsx(
-        "group flex cursor-pointer flex-col gap-2.5 rounded-xl border bg-panel p-4 text-left transition-opacity hover:border-accent-line",
+        "group flex min-w-0 cursor-pointer flex-col gap-2 rounded-lg border bg-panel p-3 text-left hover:border-accent-line",
         snap?.state === "failed" ? "border-[#5A2D33]" : "border-line",
         !live && (age === "stale" ? "opacity-85" : age === "old" ? "opacity-60 grayscale-[40%]" : ""),
       )}
@@ -384,19 +594,16 @@ function ServerCard({
             !snap ? "bg-[#6B7690]" : snap.state === "ok" ? (age === "fresh" ? "bg-ok" : "bg-[#4E8F72]") : snap.state === "locked" ? "bg-warn" : "bg-bad",
           )}
         />
-        <span className="truncate font-semibold">{host.name}</span>
+        <button className="truncate text-left font-semibold hover:text-accent" onClick={() => openServer(host.id)}>{host.name}</button>
         <EnvTag env={host.env_label} />
         <button
           aria-label={`Sync ${host.name}`}
-          title={eff.mode === "never" ? "Sync now (this server is set to Never for group syncs)" : "Sync now"}
+          title={syncTitle}
           disabled={!!live}
-          onClick={(e) => {
-            e.stopPropagation();
-            onSync();
-          }}
+          onClick={onSync}
           className="ml-auto grid h-7 w-7 flex-none place-items-center rounded-md text-muted hover:bg-panel2 hover:text-text disabled:opacity-40"
         >
-          <RefreshCw size={13} className={clsx(live === "running" && "animate-spin")} />
+          <RefreshCw size={13} className={clsx(live === "running" && "motion-safe:animate-spin")} />
         </button>
       </div>
       <span className="-mt-1.5 truncate font-mono text-xs text-muted">
@@ -416,37 +623,32 @@ function ServerCard({
           ) : (
             <>
               {d.running}/{d.total} running
-              {d.restarting.length > 0 && <span className="text-[#FF9C9C]">· {d.restarting.length} restarting</span>}
-              {d.unhealthy.length > 0 && <span className="text-[#F7CB6A]">· {d.unhealthy.length} unhealthy</span>}
+              {containerHealth}
             </>
           )}
         </span>
       )}
-      {snap?.failed_services && snap.failed_services.length > 0 && (
-        <span className="flex items-center gap-1.5 text-xs text-[#FF9C9C]">
-          <Wrench size={12} /> {snap.failed_services.length} failed service{snap.failed_services.length === 1 ? "" : "s"}
-        </span>
-      )}
+      {failedServices}
+      {quickActions}
       <div className="mt-auto flex items-center gap-2 border-t border-[#303A4E] pt-2 text-xs">
         <span className="min-w-0 flex-1 truncate">{status}</span>
         <span
           className={clsx("flex-none rounded-full px-2 py-0.5 text-[11px]", auto ? "bg-[#1e3d33] text-[#86E0B6]" : "bg-panel2 text-muted")}
-          title={`Mode from ${eff.source === "host" ? "this server" : eff.source === "group" ? "its group" : "Settings"}`}
+          title={modeTitle}
         >
           {modePill}
         </span>
       </div>
-    </div>
+    </article>
   );
 }
 
 function AttentionPanel({ items }: { items: Attention[] }) {
-  const openServer = useTabs((s) => s.openServer);
   const hosts = useHosts((s) => s.hosts);
   const icon = (a: Attention) =>
     a.kind === "offline" ? <ServerOff size={14} /> : a.kind === "locked" ? <Lock size={14} /> : a.kind === "container" ? <Box size={14} /> : a.kind === "disk" ? <HardDrive size={14} /> : a.kind === "service" ? <Wrench size={14} /> : <Cpu size={14} />;
   return (
-    <aside className="flex min-w-[260px] flex-1 flex-col rounded-xl border border-line bg-panel">
+    <aside className="flex flex-col rounded-xl border border-line bg-panel">
       <div className="flex items-center gap-2 border-b border-line px-4 py-2.5 text-xs font-semibold text-muted">
         <AlertTriangle size={13} /> Needs attention <span className="font-normal">· from last sync</span>
         <span className="ml-auto rounded-full bg-panel2 px-2 font-normal">{items.length}</span>
@@ -458,7 +660,7 @@ function AttentionPanel({ items }: { items: Attention[] }) {
           {items.map((a, i) => (
             <li key={`${a.hostId}-${a.kind}-${i}`}>
               <button
-                onClick={() => hosts.some((h) => h.id === a.hostId) && openServer(a.hostId, a.view)}
+                onClick={() => hosts.some((h) => h.id === a.hostId) && openWorkspace(a.hostId, a.view)}
                 className="flex w-full items-start gap-2.5 rounded-lg px-3 py-2 text-left hover:bg-panel2"
               >
                 <span className={clsx("mt-0.5", a.severity === "bad" ? "text-bad" : "text-warn")}>{icon(a)}</span>

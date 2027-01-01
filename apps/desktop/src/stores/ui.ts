@@ -19,7 +19,7 @@ interface UiState {
 export const useUi = create<UiState>((set) => ({
   windowActive: true,
   hostListOpen: true,
-  hostListWidth: clampPanelWidth(storedNumber("ui.panel.hosts", 252), HOST_LIST_MIN, HOST_LIST_MAX),
+  hostListWidth: clampPanelWidth(storedNumber("ui.panel.hosts", 208), HOST_LIST_MIN, HOST_LIST_MAX),
   sidebar: "ssh",
   paletteOpen: false,
   setSidebar: (sidebar) => set({ sidebar }),

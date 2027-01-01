@@ -1,6 +1,7 @@
 // Backup files and device sync. Passwords and secrets stay in Rust; this store only
 // mirrors status and triggers actions.
 import { create } from "zustand";
+import { refreshAppearance } from "../features/appearance/palette";
 import { api } from "../ipc/api";
 import type { BackupStatus } from "../ipc/bindings/BackupStatus";
 import type { MergeSummary } from "../ipc/bindings/MergeSummary";
@@ -43,6 +44,7 @@ export async function onDataChanged(summary: MergeSummary) {
     useHosts.getState().load(),
     useSnippets.getState().load(),
     useKeys.getState().load(),
+    refreshAppearance(),
     useSync.getState().load(),
     useSql.getState().loadConns().catch(() => {}),
   ]);

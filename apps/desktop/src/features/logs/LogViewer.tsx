@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import clsx from "clsx";
 import { ArrowDownToLine, Copy, Eraser, Search, WrapText } from "lucide-react";
 import { copyText } from "../../ipc/clipboard";
 import { levelOf, splitTs, type Level } from "../../stores/logs";
+import { useSpacingExtra } from "../../ui/spacing";
 
 
 export interface Props {
@@ -52,9 +53,17 @@ export function LogViewer({ title, lines, ended, live, onClear, actions, dropped
     return f;
   }, [parsed, filter, needle]);
 
-  const virtual = useVirtualizer({ count: shown.length, getScrollElement: () => boxRef.current, estimateSize: () => 21, overscan: 12 });
+  const spacingExtra = useSpacingExtra();
+  const virtual = useVirtualizer({ count: shown.length, getScrollElement: () => boxRef.current, estimateSize: () => 21 + spacingExtra, overscan: 12 });
   const totalSize = virtual.getTotalSize();
-  useEffect(() => { virtual.measure(); }, [wrap, virtual]);
+  useLayoutEffect(() => {
+    virtual.measure();
+    // ResizeObserver only reports changed boxes, so refill the cache for all rendered lines.
+    boxRef.current?.querySelectorAll<HTMLElement>("[data-index]").forEach((row) => {
+      const height = row.offsetHeight;
+      if (height > 0) virtual.resizeItem(Number(row.dataset.index), height);
+    });
+  }, [wrap, virtual, spacingExtra]);
 
   // Auto-scroll to the newest line unless the user scrolled up to read.
   useEffect(() => {
@@ -94,7 +103,7 @@ export function LogViewer({ title, lines, ended, live, onClear, actions, dropped
           )}
         </div>
       </div>
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-line px-3 py-1.5">
+      <div className="logFilters flex flex-wrap items-center gap-1.5 border-b border-line px-3 py-1.5">
         <Chip active={filter === "all"} onClick={() => setFilter("all")}>
           All
         </Chip>
@@ -119,7 +128,7 @@ export function LogViewer({ title, lines, ended, live, onClear, actions, dropped
             key={item.key}
             data-index={item.index}
             ref={virtual.measureElement}
-            style={{ position: "absolute", top: 0, left: 0, minWidth: "100%", width: wrap ? "100%" : undefined, transform: `translateY(${item.start}px)` }}
+            style={{ position: "absolute", top: 0, left: 0, paddingBlock: spacingExtra / 2 || undefined, minWidth: "100%", width: wrap ? "100%" : undefined, transform: `translateY(${item.start}px)` }}
             className={clsx(
               "flex gap-2.5 rounded px-1.5",
               wrap ? "whitespace-pre-wrap break-all" : "whitespace-pre",

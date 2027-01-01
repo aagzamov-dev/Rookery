@@ -1,0 +1,238 @@
+.fleet {
+  container-type: inline-size;
+}
+
+.fleetTools,
+.fleetTools label,
+.fleetTools button,
+.fleetActions,
+.fleetActions button,
+.fleet .containerCell,
+.fleet .syncCell,
+.fleet .serverLink {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.fleetTools {
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.fleetTools label {
+  min-width: 0;
+  max-width: 100%;
+  height: 30px;
+  padding-inline: 10px;
+  border: 1px solid var(--color-line);
+  border-radius: 6px;
+  background: var(--color-panel);
+  color: var(--color-muted);
+}
+
+.fleetTools label:focus-within {
+  border-color: var(--color-accent);
+}
+
+.fleetTools input {
+  width: 185px;
+  min-width: 0;
+  outline: none;
+}
+
+.fleetTools label svg {
+  flex: none;
+}
+
+.fleetTools button,
+.fleetActions button {
+  height: 28px;
+  padding-inline: 9px;
+  border-radius: 5px;
+  color: var(--color-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.fleetTools .attentionToggle {
+  margin-inline-start: 6px;
+  color: var(--color-warn);
+}
+
+.fleetTools button:hover,
+.fleetActions button:hover {
+  background: var(--color-panel2);
+  color: var(--color-text);
+}
+
+.fleetTools button[aria-pressed="true"] {
+  background: var(--color-accent-bg);
+  color: var(--color-accent);
+}
+
+.fleetTable {
+  max-width: 100%;
+  overflow: auto;
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+  background: var(--color-panel);
+  font-variant-numeric: tabular-nums;
+}
+
+.fleetLine {
+  display: grid;
+  grid-template-columns: minmax(180px, 1.6fr) repeat(3, minmax(64px, 0.72fr)) minmax(88px, 0.84fr) minmax(100px, 0.9fr) 242px;
+  align-items: center;
+  gap: 12px;
+  min-width: 1004px;
+  padding-inline: 14px;
+}
+
+.fleetHead {
+  min-height: calc(34px + var(--interface-spacing-extra, 0px));
+  background: color-mix(in srgb, var(--color-panel2) 55%, var(--color-panel));
+  color: var(--color-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.fleetHead button {
+  text-align: left;
+}
+
+.fleetHead button:hover,
+.fleet .syncCell:enabled:hover,
+.fleet .containerCell:hover,
+.fleet .serverLink:hover {
+  color: var(--color-accent);
+}
+
+.fleet .serverLine {
+  min-height: calc(54px + var(--interface-spacing-extra, 0px) * 1.5);
+  padding-block: 4px;
+  border-top: 1px solid var(--color-line);
+}
+
+.fleet .serverLine:hover,
+.fleet .serverLine:focus-within {
+  background: color-mix(in srgb, var(--color-panel2) 45%, var(--color-panel));
+}
+
+.fleet .serverLink {
+  min-width: 0;
+  max-width: 100%;
+  gap: 10px;
+  text-align: left;
+}
+
+.serverLink b {
+  font-weight: 550;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.serverLink small {
+  display: block;
+  margin-top: 1px;
+  color: var(--color-muted);
+  font-size: 11px;
+  line-height: 14px;
+  overflow-wrap: anywhere;
+}
+
+.serverIcon {
+  position: relative;
+  flex: none;
+  color: var(--color-muted);
+}
+
+.serverIcon::after {
+  position: absolute;
+  right: -3px;
+  bottom: -2px;
+  width: 8px;
+  height: 8px;
+  border: 1px solid var(--color-panel);
+  border-radius: 50%;
+  background: currentColor;
+  content: "";
+}
+
+.serverIcon.ok::after { color: var(--color-ok); }
+.serverIcon.ok.aged::after { color: color-mix(in srgb, var(--color-ok) 60%, var(--color-muted)); }
+.serverIcon.failed::after { color: var(--color-bad); }
+.serverIcon.locked::after { color: var(--color-warn); }
+
+.fleet .usage {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.fleet .usage > div {
+  width: 84%;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--color-line);
+}
+
+.fleet .usage > div > div {
+  height: 100%;
+  border-radius: 2px;
+}
+
+.fleet .containerCell,
+.fleet .syncCell {
+  min-width: 0;
+  max-width: 100%;
+  color: var(--color-muted);
+  font-size: 12px;
+  text-align: left;
+}
+
+.fleetActions {
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.fleetActions button {
+  height: 26px;
+  gap: 4px;
+  padding-inline: 5px;
+  font-size: 11px;
+}
+
+.fleetActions button:first-child {
+  color: var(--color-accent);
+}
+
+.cardGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(264px, 100%), 1fr));
+  gap: 10px;
+}
+
+@container (max-width: 1040px) {
+  .fleetLine {
+    grid-template-columns: minmax(150px, 1.8fr) repeat(3, minmax(45px, 0.7fr)) 75px 86px 142px;
+    min-width: 680px;
+    gap: 8px;
+    padding-inline: 10px;
+  }
+
+  .fleet .serverLine {
+    min-height: calc(62px + var(--interface-spacing-extra, 0px) * 1.5);
+  }
+
+  .serverLine .fleetActions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .serverLine .fleetActions button {
+    padding-inline: 3px;
+  }
+}

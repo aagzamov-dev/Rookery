@@ -1,3 +1,4 @@
+import { terminalPalette } from "../../appearance/palette";
 // xterm instances live here, outside React, so switching tabs/views never
 // destroys a terminal or its scrollback (docs/01-ARCHITECTURE.md §5.2).
 // Handles SSH terminals and local terminal tabs the same way.
@@ -166,6 +167,15 @@ class TerminalRegistry {
       )
         this.applyOptions();
     });
+    if (typeof window !== "undefined") window.addEventListener("workspace-theme", () => {
+      for (const entry of this.byKey.values()) {
+        if (!useHosts.getState().hostById(entry.hostId)?.theme) {
+          const theme = this.themeFor(entry.hostId);
+          entry.term.options.theme = theme;
+          entry.el.style.background = theme.background ?? "";
+        }
+      }
+    });
     // A host's own theme may change in the host editor.
     useHosts.subscribe((s, prev) => {
       if (s.hosts !== prev.hosts) this.applyOptions();
@@ -206,7 +216,8 @@ class TerminalRegistry {
   private themeFor(hostId: string): ITheme {
     const { terminal, customThemes } = useKeys.getState();
     const host = useHosts.getState().hostById(hostId);
-    return resolveTheme(host?.theme || terminal.theme, customThemes);
+    if (host?.theme) return resolveTheme(host.theme, customThemes);
+    return terminalPalette() ?? resolveTheme(terminal.theme, customThemes);
   }
 
   private applyOptions() {

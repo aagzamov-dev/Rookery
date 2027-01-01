@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import clsx from "clsx";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, ArrowUp, Copy, Eye, Link2, MoreHorizontal, Pencil } from "lucide-react";
@@ -12,8 +12,8 @@ import { CellValueDialog } from "./CellValueDialog";
 import { useKeys } from "../../stores/keys";
 import { formatChord } from "../../keys/chord";
 import { useVault } from "../../stores/vault";
+import { useSpacingExtra } from "../../ui/spacing";
 
-const ROW_H = 24;
 const NUM_W = 52;
 const SHOW_MAX = 200; // longer values are cut with "…" (full value on hover / copy)
 const MIN_W = 48;
@@ -97,7 +97,11 @@ export function DataGrid(p: DataGridProps) {
   const width = (i: number) => (live?.name === cols[i].name ? live.w : (p.widths?.[cols[i].name] ?? auto[i]));
   const total = NUM_W + order.reduce((a, i) => a + width(i), 0);
 
-  const v = useVirtualizer({ count: rows.length, getScrollElement: () => scroller.current, estimateSize: () => ROW_H, overscan: 20 });
+  const spacingExtra = useSpacingExtra();
+  const rowHeight = 24 + spacingExtra;
+  const lineHeight = spacingExtra ? `calc(1.5rem + ${spacingExtra}px)` : undefined;
+  const v = useVirtualizer({ count: rows.length, getScrollElement: () => scroller.current, estimateSize: () => rowHeight, overscan: 20 });
+  useLayoutEffect(() => v.measure(), [v, rowHeight]);
 
   const copy = (text: string) => { void api.clipboardWrite(text); scroller.current?.focus({ preventScroll: true }); };
   const names = cols.map((c) => c.name);
@@ -168,7 +172,7 @@ export function DataGrid(p: DataGridProps) {
       copy(rows[sel.r]?.[sel.c] ?? "");
     }}>
       <div style={{ width: total, minWidth: "100%" }}>
-        <div className="sticky top-0 z-10 flex border-b border-line bg-panel text-xs text-muted" style={{ height: ROW_H + 2 }}>
+        <div className="sticky top-0 z-10 flex border-b border-line bg-panel text-xs text-muted" style={{ height: rowHeight + 2 }}>
           <div className="flex-none border-r border-line" style={{ width: NUM_W }} />
           {order.map((i, pos) => {
             const c = cols[i];
@@ -222,8 +226,8 @@ export function DataGrid(p: DataGridProps) {
           {v.getVirtualItems().map((it) => {
             const row = rows[it.index];
             return (
-              <div key={it.key} className="absolute left-0 flex w-full border-b border-[#232b3b] hover:bg-[#1F2737]" style={{ top: 0, height: ROW_H, transform: `translateY(${it.start}px)` }}>
-                <div className="flex-none border-r border-line px-2 text-right text-[11px] leading-6 text-[#6B7690]" style={{ width: NUM_W }}>
+              <div key={it.key} className="absolute left-0 flex w-full border-b border-[#232b3b] hover:bg-panel2" style={{ top: 0, height: rowHeight, transform: `translateY(${it.start}px)` }}>
+                <div className="flex-none border-r border-line px-2 text-right text-[11px] leading-6 text-[#6B7690]" style={{ width: NUM_W, lineHeight }}>
                   {it.index + 1}
                 </div>
                 {order.map((c) => {
@@ -245,7 +249,7 @@ export function DataGrid(p: DataGridProps) {
                         val == null && "text-[#6B7690] italic",
                         selected && "bg-accent-bg outline outline-1 -outline-offset-1 outline-accent-line",
                       )}
-                      style={{ width: width(c) }}
+                      style={{ width: width(c), lineHeight }}
                     >
                       {val == null ? "NULL" : val.length > SHOW_MAX ? `${val.slice(0, SHOW_MAX)}…` : val}
                       <button

@@ -1,7 +1,7 @@
 // Dashboard sync: snapshots mirror (from SQLite), live progress, switches and settings.
 // Opening the Dashboard reads the DB only — no network until Sync or auto-sync.
 import { create } from "zustand";
-import { api } from "../ipc/api";
+import { api, asCoreError } from "../ipc/api";
 import type { Collect } from "../ipc/bindings/Collect";
 import type { Group } from "../ipc/bindings/Group";
 import type { Host } from "../ipc/bindings/Host";
@@ -37,6 +37,7 @@ export const intervalShort = (s: number) => INTERVALS.find((i) => i.s === s)?.sh
 
 interface SyncStore {
   loaded: boolean;
+  loadError: string | null;
   snapshots: Record<string, Snapshot>;
   /** Live per-host state while a run is in flight (queued / running). */
   live: Record<string, SyncState>;
@@ -66,6 +67,7 @@ let tabRevision = 0;
 
 export const useSync = create<SyncStore>((set, get) => ({
   loaded: false,
+  loadError: null,
   snapshots: {},
   live: {},
   jobs: [],
@@ -104,6 +106,7 @@ export const useSync = create<SyncStore>((set, get) => ({
         }
         return {
           loaded: true,
+          loadError: null,
           snapshots,
           live,
           settings: current.settings === before.settings ? status.settings : current.settings,
@@ -112,6 +115,9 @@ export const useSync = create<SyncStore>((set, get) => ({
           thresholds: current.thresholds === before.thresholds ? { ...DEFAULT_THRESHOLDS, ...(thresholds ?? {}) } : current.thresholds,
         };
       });
+    } catch (error) {
+      if (hostsUpdatedDuringLoad === updatedHosts) set({ loadError: asCoreError(error).message });
+      throw error;
     } finally {
       if (hostsUpdatedDuringLoad === updatedHosts) hostsUpdatedDuringLoad = undefined;
     }

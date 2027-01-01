@@ -347,7 +347,24 @@ The locked suite passed 534 core tests, passwordless integration, five SSH recov
 
 ## Phase 5 — UI and UX
 
-Review the dashboard, terminals, file transfer, Docker, SQL, editor and settings in that order. Use existing components, keyboard behavior and visible progress feedback. Verify accessibility, layout and safe recovery on the supported desktop platforms.
+Keep the existing commands, session state, shortcuts and safety checks as each screen adopts the prototype. Verify the real desktop workflows before marking a milestone complete.
+
+### M1 and M2 — Complete locally
+
+- **M1 · Audit and prototype.** Captured the existing workflows and built the interactive HTML reference. Archived the editable source and generated HTML in `Rookery-M1-source.tar.gz` before M2. The archive is kept outside the repository.
+- **M2 · Shared workspace and dashboard.** Added labelled navigation, icon hints, eight workspace themes including Rookery Classic, custom color preview and JSON import/export. Rookery Default and Compact are the defaults. Standard and Spacious adjust controls and row heights. Previous Comfortable settings map to Spacious. Server terminal overrides retain priority. The dashboard supports list and grid views, search, attention details, sync and direct workspace actions.
+
+All 467 desktop tests, TypeScript checks and the desktop production build passed. Vite still warns about large chunks. Native macOS checks used seven sample records and stored metrics in an isolated profile. Screenshots cover the default list, Classic settings, Light grid and a custom preview. Verified all three spacing modes, preference reload, preview cancellation and accessible rail labels. Independent review identified Light theme contrast and accessible name issues. Both were corrected and rechecked.
+
+### Remaining milestones — Not started
+
+- **M3** — Terminal, tmux, snippets and selective copy with Markdown download.
+- **M4** — Files, selection actions and transfers.
+- **M5** — Git and Docker, including right-side container logs.
+- **M6** — SQL tables, filters and error recovery.
+- **M7** — Editor, search, services, processes and logs.
+- **M8** — Server login, saved identities and key selection.
+- **M9** — Cross-platform layout, accessibility, live workflow regression checks and final acceptance. The M2 macOS fixture run did not exercise remote servers or Windows and Linux desktops.
 
 ## Phase 6 — Feature expansion
 

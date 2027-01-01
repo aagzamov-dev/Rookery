@@ -232,10 +232,10 @@ function ViewBar({ hostId, current, disconnected, onSelect }: { hostId: string; 
       {v.id === "docker" && dockerProblem && <span aria-label="problems" className="h-1.5 w-1.5 rounded-full bg-warn" />}
     </>
   );
-  const tabClass = "flex h-7 flex-none items-center gap-1.5 rounded-md px-3 whitespace-nowrap";
+  const tabClass = "serverViewTab flex flex-none items-center gap-1 rounded whitespace-nowrap";
 
   return (
-    <div className="flex h-[46px] flex-none items-center gap-2 border-b border-line bg-term px-2.5 pt-1">
+    <div className="serverNavigation flex h-[36px] flex-none items-center gap-2 border-b border-line bg-term px-2">
       <div ref={box} className="relative flex min-w-0 flex-1 items-center overflow-hidden">
         {/* Hidden copy for measuring (not a tab, not focusable); in a zero-size box so it never makes the bar scroll. */}
         <div aria-hidden className="pointer-events-none invisible absolute top-0 left-0 h-0 w-0 overflow-hidden">

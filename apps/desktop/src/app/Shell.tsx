@@ -1,6 +1,10 @@
+import { ThemeMenu } from "../features/appearance/Appearance";
+import { loadAppearance } from "../features/appearance/palette";
+import { useButtonHints } from "../ui/useButtonHints";
+import "../ui/spacing.css";
 import { GitHistoryHost } from "../features/git/history";
 import { PermissionsHost } from "../features/files/Permissions";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import clsx from "clsx";
 import {
   AlertTriangle,
@@ -75,13 +79,20 @@ import type { Host } from "../ipc/bindings/Host";
 
 export function Shell() {
   const density = useKeys((s) => s.app.density);
+  useLayoutEffect(() => {
+    document.documentElement.dataset.spacing = density;
+  }, [density]);
+  useButtonHints();
   useSubscriptionEngine();
   useAutoLock();
 
   useEffect(() => {
-    void useKeys.getState().load().then(() => restoreSession());
+    void loadAppearance();
+    void useKeys.getState().load().then(restoreSession).catch((error: unknown) => {
+      notify("Could not restore workspace", asCoreError(error).message);
+    });
     void useSnippets.getState().load();
-    void useSync.getState().load();
+    void useSync.getState().load().catch(() => {}); // Dashboard shows a retry action.
     void useBackup.getState().load();
     void useSql.getState().loadConns().catch(() => {});
     void useUpdate.getState().init().catch(() => {});
@@ -126,7 +137,7 @@ export function Shell() {
   }, []);
 
   return (
-    <div className="flex h-full flex-col" data-density={density}>
+    <div className="flex h-full flex-col">
       <TitleBar onQuickConnect={(d) => setHostEditor(d)} />
       <NetworkBanner />
       <UpdateBanner />
@@ -222,14 +233,14 @@ function TitleBar({ onQuickConnect }: { onQuickConnect: (d: HostDraft) => void }
     setQ("");
   };
   return (
-    <header className="flex min-h-11 items-center gap-4 border-b border-line bg-panel px-3.5">
+    <header className="flex min-h-[38px] items-center gap-4 border-b border-line bg-panel px-3.5">
       <div className="flex items-center gap-2 text-sm font-semibold">
         <span aria-hidden className="grid h-[22px] w-[22px] place-items-center rounded-md bg-accent font-mono text-[11px] font-bold text-bg">
           &gt;_
         </span>
         Rookery
       </div>
-      <label className="mx-auto flex h-[30px] w-full max-w-[560px] items-center gap-2 rounded-lg border border-line bg-bg px-2.5 text-muted">
+      <label className="mx-auto flex h-[26px] w-full max-w-[560px] items-center gap-2 rounded-lg border border-line bg-bg px-2.5 text-muted">
         <Search size={14} />
         <input
           aria-label="Quick connect"
@@ -241,6 +252,7 @@ function TitleBar({ onQuickConnect }: { onQuickConnect: (d: HostDraft) => void }
         />
       </label>
       <BackupChip />
+      <ThemeMenu />
       <NotificationCenter />
     </header>
   );
@@ -291,6 +303,14 @@ function BackupChip() {
 
 // --------------------------------------------------------------------------- icon rail
 
+const railLabels: Record<string, string> = {
+  Hosts: "Servers",
+  "Hosts & identities": "Logins",
+  "Keyboard shortcuts": "Shortcuts",
+  "Backup & sync": "Backup",
+  "Lock (Ctrl+L)": "Lock",
+};
+
 function IconRail() {
   const toggle = useUi((s) => s.toggleHostList);
   const hostListOpen = useUi((s) => s.hostListOpen);
@@ -299,21 +319,21 @@ function IconRail() {
 
   const item = (label: string, icon: ReactNode, onClick: () => void, active: boolean) => (
     <button
-      aria-label={label}
       title={label}
       onClick={onClick}
       className={clsx(
-        "grid h-10 w-10 place-items-center rounded-lg",
+        "railItem",
         active ? "bg-accent-bg text-accent" : "text-muted hover:bg-panel2 hover:text-text",
       )}
     >
       {icon}
+      <span>{railLabels[label] ?? label}</span>
     </button>
   );
   const page = (p: PageKind, label: string, icon: ReactNode) => item(label, icon, () => openPage(p), activeTabId === pageTabId(p));
 
   return (
-    <nav aria-label="App sections" className="flex w-14 flex-none flex-col items-center gap-1.5 border-r border-line bg-panel py-2.5">
+    <nav aria-label="App sections" className="flex w-[68px] flex-none flex-col items-center gap-1.5 border-r border-line bg-panel py-2.5">
       {item("Hosts", <Server size={18} />, toggle, hostListOpen)}
       {page("dashboard", "Dashboard", <LayoutGrid size={18} />)}
       {page("snippets", "Snippets", <Zap size={18} />)}
@@ -372,7 +392,7 @@ function HostList({
     const isCollapsed = collapsed[g.id] && !f;
     return (
       <div key={g.id} className="flex flex-col gap-px">
-        <div className="group/g flex h-[26px] min-w-0 items-center gap-1 pr-1 text-[11px] font-semibold tracking-wider text-muted uppercase" style={{ paddingLeft: compact ? Math.min(6 + depth * 8, 22) : 6 + depth * 12 }}>
+        <div className="group/g flex h-[26px] min-w-0 items-center gap-1 pr-1 text-[11px] font-semibold text-muted" style={{ paddingLeft: compact ? Math.min(6 + depth * 8, 22) : 6 + depth * 12 }}>
           <button aria-label={isCollapsed ? "Expand" : "Collapse"} onClick={() => setCollapsed((c) => ({ ...c, [g.id]: !c[g.id] }))} className="grid h-5 w-5 shrink-0 place-items-center">
             {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
           </button>
@@ -489,7 +509,7 @@ function HostList({
         {groups.filter((g) => !g.parent_id || !groups.some((p) => p.id === g.parent_id)).map((g) => renderGroup(g, 0))}
         {ungrouped.length > 0 && (
           <div className="flex flex-col gap-px">
-            {groups.length > 0 && <div className="px-1.5 py-1 text-[11px] font-semibold tracking-wider text-muted uppercase">No group</div>}
+            {groups.length > 0 && <div className="px-1.5 py-1 text-[11px] font-semibold text-muted">No group</div>}
             {ungrouped.map((h) => (
               <HostRow key={h.id} host={h} depth={groups.length > 0 ? 1 : 0} compact={compact} onEdit={() => onEditHost(h)} />
             ))}
@@ -539,7 +559,7 @@ function HostRow({ host, depth, compact, onEdit }: { host: Host; depth: number; 
         <span className={clsx("min-w-0 flex-1 truncate", isOpen && "font-semibold")}>{host.name}</span>
         {host.env_label === "prod" && (compact ? <span title="Production" aria-label="Production" className="h-2 w-2 shrink-0 rounded-sm bg-prod-fg" /> : <EnvTag env="prod" />)}
       </button>
-      <button aria-label={`Edit ${host.name}`} onClick={onEdit} className="hidden h-6 w-6 place-items-center rounded text-muted hover:text-text group-hover/h:grid">
+      <button aria-label={`Edit ${host.name}`} onClick={onEdit} className="grid h-6 w-6 place-items-center rounded text-muted hover:text-text opacity-60 hover:opacity-100">
         <Pencil size={12} />
       </button>
       {menu.node}
@@ -574,7 +594,7 @@ function TabBar() {
       </div>
     );
   return (
-    <div role="tablist" aria-label="Open tabs" className="flex h-10 flex-none items-stretch overflow-x-auto border-b border-line bg-panel">
+    <div role="tablist" aria-label="Open tabs" className="flex h-[32px] flex-none items-stretch overflow-x-auto border-b border-line bg-panel">
       {tabs.map((t) => {
         const active = t.id === activeTabId;
         const host = t.kind === "server" ? hosts.find((h) => h.id === t.hostId) : undefined;
@@ -589,7 +609,7 @@ function TabBar() {
             tabIndex={0}
             onClick={() => activate(t.id)}
             onAuxClick={(e) => e.button === 1 && void closeTab(t)}
-            onKeyDown={(e) => e.key === "Enter" && activate(t.id)}
+            onKeyDown={(e) => e.target === e.currentTarget && e.key === "Enter" && activate(t.id)}
             className={clsx(
               "group/t flex cursor-pointer items-center gap-2 border-r border-t-2 border-r-line pr-2 pl-3.5 whitespace-nowrap",
               active ? (prod ? "border-t-bad" : "border-t-accent") : "border-t-transparent",
@@ -652,7 +672,7 @@ function NewTabButton() {
         <>
           <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
           <div role="menu" className="absolute top-full left-0 z-50 mt-1 flex min-w-[220px] flex-col rounded-lg border border-line bg-panel p-1 shadow-xl">
-            <span className="px-2.5 pt-1.5 pb-1 text-[11px] tracking-wider text-muted uppercase">Local terminal</span>
+            <span className="px-2.5 pt-1.5 pb-1 text-[11px] text-muted">Local terminal</span>
             {(shells ?? []).map((s) => (
               <button
                 key={s.id}

@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useSpacingExtra } from "../../ui/spacing";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import clsx from "clsx";
 import {
@@ -149,7 +150,12 @@ export function FileBrowser({ hostId, visible, disconnected = false, variant }: 
 
   const entries = useMemo(() => (listing?.entries ?? []).filter((e) => showHidden || !e.name.startsWith(".")), [listing, showHidden]);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const virtual = useVirtualizer({ count: entries.length, getScrollElement: () => scrollRef.current, estimateSize: () => panel ? 28 : 32, overscan: 10 });
+  const panel = variant === "panel";
+  const spacingExtra = useSpacingExtra();
+  const rowStep = (panel ? 28 : 32) + spacingExtra;
+  const rowHeight = spacingExtra ? `calc(${panel ? "1.75rem" : "2rem"} + ${spacingExtra}px)` : undefined;
+  const virtual = useVirtualizer({ count: entries.length, getScrollElement: () => scrollRef.current, estimateSize: () => rowStep, overscan: 10 });
+  useLayoutEffect(() => virtual.measure(), [virtual, rowStep]);
   const picked = selection?.directory === path ? entries.filter((e) => selection.paths.includes(e.path)) : [];
   const selected = picked.length === 1 ? picked[0] : undefined;
   const isPicked = (p: string) => picked.some((e) => e.path === p);
@@ -293,8 +299,6 @@ export function FileBrowser({ hostId, visible, disconnected = false, variant }: 
     return pathCrumbs(path).map(([name, path]) => ({ name, path }));
   }, [path]);
 
-  const panel = variant === "panel";
-
   return (
     <div ref={rootRef} aria-disabled={!visible && !disconnected} style={{ pointerEvents: visible || disconnected ? undefined : "none" }} className={clsx("relative flex h-full min-h-0 flex-col", panel ? "bg-panel" : "bg-bg")}>
       {/* toolbar */}
@@ -414,7 +418,7 @@ export function FileBrowser({ hostId, visible, disconnected = false, variant }: 
             return (
             <div
               key={e.path}
-              style={{ position: "absolute", top: 0, left: 0, width: "100%", transform: `translateY(${item.start}px)` }}
+              style={{ position: "absolute", top: 0, left: 0, width: "100%", height: rowHeight, transform: `translateY(${item.start}px)` }}
               role="row"
               aria-rowindex={item.index + 1}
               aria-selected={isPicked(e.path)}
