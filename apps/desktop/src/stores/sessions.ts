@@ -1,3 +1,5 @@
+import { useHosts } from "./hosts";
+import type { Host } from "../ipc/bindings/Host";
 import { create } from "zustand";
 import { api, asCoreError, type CoreError } from "../ipc/api";
 import type { SessionInfo } from "../ipc/bindings/SessionInfo";
@@ -5,6 +7,7 @@ import type { SessionInfo } from "../ipc/bindings/SessionInfo";
 interface SessionsState {
   byHost: Record<string, SessionInfo>;
   attachIds: Record<string, string>;
+  attachedTargets: Record<string, Pick<Host, "address" | "port" | "jump_host_id">>;
   attaching: Record<string, boolean>;
   errors: Record<string, CoreError | null>;
   setInfo: (info: SessionInfo) => void;
@@ -22,6 +25,7 @@ const attempts = new Map<string, symbol>();
 export const useSessions = create<SessionsState>((set, get) => ({
   byHost: {},
   attachIds: {},
+  attachedTargets: {},
   attaching: {},
   errors: {},
 
@@ -46,12 +50,19 @@ export const useSessions = create<SessionsState>((set, get) => ({
         await api.sessionDetach(previous);
         if (!current()) return;
       }
+      // A saved host can change while the tab still holds its original SSH lease.
+      const host = useHosts.getState().hostById(hostId);
       const id = await api.sessionAttach(hostId);
       if (!current()) {
         await api.sessionDetach(id);
         return;
       }
-      set((st) => ({ attachIds: { ...st.attachIds, [hostId]: id } }));
+      set((st) => {
+        const attachedTargets = { ...st.attachedTargets };
+        if (host) attachedTargets[hostId] = { address: host.address, port: host.port, jump_host_id: host.jump_host_id };
+        else delete attachedTargets[hostId];
+        return { attachIds: { ...st.attachIds, [hostId]: id }, attachedTargets };
+      });
       const before = get().byHost[hostId];
       const info = await api.sessionInfo(hostId);
       if (current() && get().byHost[hostId] === before) get().setInfo(info);
@@ -71,7 +82,9 @@ export const useSessions = create<SessionsState>((set, get) => ({
     set((st) => {
       const attachIds = { ...st.attachIds };
       delete attachIds[hostId];
-      return { attachIds, attaching: { ...st.attaching, [hostId]: false } };
+      const attachedTargets = { ...st.attachedTargets };
+      delete attachedTargets[hostId];
+      return { attachIds, attachedTargets, attaching: { ...st.attaching, [hostId]: false } };
     });
     if (id) await api.sessionDetach(id);
   },

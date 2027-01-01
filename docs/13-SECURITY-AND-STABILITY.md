@@ -368,9 +368,20 @@ The native snippet preview left a single-line command at the prompt without exec
 
 The second review corrected broadcast recovery after input overflow and command detection above a tmux status bar. Replaying two real SSH streams through xterm confirmed that command-based Markdown omits both single-line and wrapped drafts. Raw output still includes text visible at the prompt. Event tests cover native copy while locked, before unlock status loads and with concealed text. All 512 desktop tests, 11 terminal and tmux checks, typecheck, production build and whitespace checks passed. Vite still reports large chunks. Windows and Linux desktop checks remain in M9.
 
+### M4 — Files and transfers complete locally
+
+The Files toolbar separates folder navigation from New and Upload. The bordered selection controls stay below the list so the second click of a double-click lands on the same row, including in the terminal panel. The full view supports keyboard navigation, multiple selection and resizable, sortable columns. Folders remain first. Sort and widths reset on remount.
+
+Transfers show the local and server paths when available, progress, rate, estimated time and session history. Retrying a file upload asks the user to select the original file again. Downloads ask for a new destination. A failed folder upload requires manual review because some files may already have arrived. Pending external edits and conflicts remain visible after errors. Dismissing a notice keeps its local path for the next save.
+
+After independent review, folder changes close stale menus and file operations validate the SSH connection against the saved address, port, login, host key and route. This includes recursive deletion and installing shell integration for Follow terminal. A live regression reproduced wrong-target deletion on a reused connection before the fix. The corrected version rejected the stale connection and an unsupported inherited jump host. Deletion preserves trailing spaces in filenames.
+
+Native macOS screenshots cover the Files view, transfer history and compact terminal panel using the development frontend in an isolated Tauri profile. Verified a native upload and download byte for byte and double-clicked into a nested folder in the panel. Separate OpenSSH checks round-tripped a 32 MiB file and nested paths. The rebuilt core passed three live checks covering connection reuse, interrupted uploads, external drafts, conflicts and lost publication replies. The earlier desktop executable was used for screenshots. Windows and Linux UI checks remain in M9.
+
+All 539 desktop, 534 default core and four Tauri tests passed. Of 27 opt-in core checks, the three live file tests above and five terminal recovery tests ran separately and passed. The passwordless SSH integration test, two archive tests, IPC binding comparison, typecheck, production frontend build and whitespace checks passed. Vite still warns about large chunks.
+
 ### Remaining milestones — Not started
 
-- **M4** — Files, selection actions and transfers.
 - **M5** — Git and Docker, including right-side container logs.
 - **M6** — SQL tables, filters and error recovery.
 - **M7** — Editor, search, services, processes and logs.

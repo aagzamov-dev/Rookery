@@ -41,3 +41,11 @@ it("does not report a declined confirmation as a failure", async () => {
   await uploadToCurrentFolder("host");
   expect(notify).not.toHaveBeenCalled();
 });
+
+it("does not upload to a stale folder after a native picker returns", async () => {
+  const upload = vi.spyOn(api, "sftpUpload").mockResolvedValue([]);
+  const choosing = uploadToCurrentFolder("host");
+  useFiles.getState().patch("host", { path: "/other" });
+  await choosing;
+  expect(upload).not.toHaveBeenCalled();
+});

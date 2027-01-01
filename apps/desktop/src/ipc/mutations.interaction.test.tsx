@@ -48,3 +48,36 @@ it.each([
   expect(mutations).toHaveLength(1);
   expect(mutations[0][1]).toMatchObject({ hostId: "host", confirmed: true });
 });
+
+it("rechecks the external draft after showing both paths and the production endpoint", async () => {
+  ipc.invoke.mockResolvedValue([{ id: "host", name: "Lab", address: "example.test", port: 2222, env_label: "prod" }]);
+  let current = true;
+  let pending!: Promise<unknown>;
+  await act(async () => {
+    pending = api.editUpload("host", "/remote/file", false, { local: "/draft/file", isCurrent: () => current }).catch((error: unknown) => error);
+  });
+  for (const value of ["PRODUCTION", "example.test:2222", "/draft/file", "/remote/file"]) expect(document.body.textContent).toContain(value);
+  current = false;
+  await click("Apply change");
+  expect(await pending).toEqual(new Error("Change cancelled."));
+  expect(ipc.invoke).toHaveBeenCalledTimes(1);
+});
+
+it("blocks even a confirmed delete when the saved address changes under a live session", async () => {
+  const { emptyHost, useHosts } = await import("../stores/hosts");
+  const { useSessions } = await import("../stores/sessions");
+  const host = { ...emptyHost(), id: "lab", address: "original.test" };
+  useHosts.setState({ hosts: [host] });
+  ipc.invoke.mockResolvedValueOnce("lease").mockResolvedValueOnce({ host_id: "lab", state: "connected" });
+  await useSessions.getState().attach("lab");
+  try {
+    const changed = { ...host, address: "replacement.test" };
+    useHosts.setState({ hosts: [changed] });
+    ipc.invoke.mockResolvedValue([changed]);
+    await expect(api.sftpDelete("lab", "/report", false, false, true)).rejects.toThrow(/reconnect/i);
+    expect(ipc.invoke.mock.calls.map(([cmd]) => cmd)).not.toContain("sftp_delete");
+  } finally {
+    await useSessions.getState().detach("lab");
+    useHosts.setState({ hosts: [] });
+  }
+});

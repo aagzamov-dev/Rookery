@@ -249,7 +249,7 @@ impl ConnectionManager {
                 .ok_or_else(|| Error::Other("Open this server and verify its host fingerprint first.".into()))?;
         let check = || -> Result<Host> {
             let current = c.db.get_host(host_id)?;
-            c.check_route(&current)?;
+            super::Connector::check_route(&c.db, &current)?;
             let login = c.db.get_identity(identity_id)?;
             if host.updated_at != updated_at
                 || current.updated_at != updated_at

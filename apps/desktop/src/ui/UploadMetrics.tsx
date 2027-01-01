@@ -36,7 +36,13 @@ function uploadDuration(seconds: number): string {
   return `${Math.floor(hours / 24)}d ${hours % 24}h`;
 }
 
-export function UploadMetrics({ hostId, sent, total, sample }: { hostId: string; sent: number; total: number; sample?: UploadSample }) {
+export function UploadMetrics({ hostId, sent, total, sample, direction = "upload" }: {
+  hostId: string;
+  sent: number;
+  total: number;
+  sample?: UploadSample;
+  direction?: "upload" | "download";
+}) {
   const session = useSessions((s) => s.byHost[hostId]?.state);
   const [expired, setExpired] = useState<UploadSample>();
   const measuredRate = sample?.bytesPerSecond;
@@ -53,7 +59,7 @@ export function UploadMetrics({ hostId, sent, total, sample }: { hostId: string;
   return (
     <span className="block min-w-0 tabular-nums text-muted">
       {uploadPercent(sent, total)}% · {bytes(sent)} / {bytes(total)}
-      {showEstimate && ` · ${rate(measuredRate)} · About ${uploadDuration((total - sent) / measuredRate)} left to upload`}
+      {showEstimate && ` · ${rate(measuredRate)} · About ${uploadDuration((total - sent) / measuredRate)} left to ${direction}`}
     </span>
   );
 }

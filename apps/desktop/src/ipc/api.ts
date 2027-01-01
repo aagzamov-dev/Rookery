@@ -4,7 +4,10 @@ import { askConfirm } from "../stores/dialogs";
 import { COMPUTER_ID } from "../features/local/target";
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { useFinalShutdown } from "../app/finalShutdown";
-import { fileRecovery, imageRecovery } from "./uploadRecovery";
+import { useSessions } from "../stores/sessions";
+import { useFiles } from "../stores/files";
+import { useVault } from "../stores/vault";
+import { fileRecovery, imageRecovery, isPartialUploadError } from "./uploadRecovery";
 import type { CoreEvent } from "./bindings/CoreEvent";
 import type { Transfer } from "./bindings/Transfer";
 import type { BackupInfo } from "./bindings/BackupInfo";
@@ -143,14 +146,28 @@ function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> 
   return args ? tauriInvoke<T>(command, args) : tauriInvoke<T>(command);
 }
 
-async function remoteChange<T>(command: string, args: Record<string, unknown>, preview: string, confirmed = false, alwaysConfirm = false): Promise<T> {
+async function remoteChange<T>(command: string, args: Record<string, unknown>, preview: string, confirmed = false, alwaysConfirm = false, isCurrent?: () => boolean): Promise<T> {
   if (useFinalShutdown.getState().active) throw new Error("Rookery is shutting down.");
+  const fileHost = typeof args.hostId === "string" && args.hostId !== COMPUTER_ID &&
+    (command.startsWith("sftp_") || command === "edit_upload" || command === "shell_integration_install") ? args.hostId : null;
+  const target = fileHost ? useSessions.getState().attachedTargets[fileHost] : undefined;
   const hosts = args.hostId === COMPUTER_ID ? [] : await invoke<Host[]>("hosts_list");
   const host = hosts.find((h) => h.id === args.hostId);
-  if ((host?.env_label === "prod" || alwaysConfirm) && !confirmed) {
-    confirmed = await askConfirm({ title: host?.env_label === "prod" ? `Change PRODUCTION server ${host.name}?` : "Overwrite server copy?", body: "Review this change before applying it to the server.", preview, confirmLabel: "Apply change", danger: true });
+  if (target && (!host || target.address !== host.address || target.port !== host.port || target.jump_host_id !== host.jump_host_id)) {
+    throw new Error("The saved server address changed. Reconnect before changing files.");
+  }
+  const prod = host?.env_label === "prod";
+  if ((prod || alwaysConfirm) && !confirmed) {
+    const upload = command === "edit_upload" && !args.force;
+    confirmed = await askConfirm({
+      title: prod ? `Change PRODUCTION server ${host.name}?` : upload ? "Upload local changes?" : "Overwrite server copy?",
+      body: isCurrent && host ? `${host.name} (${host.address}:${host.port})` : "Review this change before applying it to the server.",
+      preview, confirmLabel: "Apply change", danger: true,
+    });
     if (!confirmed) throw new Error("Change cancelled.");
   }
+  if (fileHost && useSessions.getState().attachedTargets[fileHost] !== target) throw new Error("Connection changed. Review the file operation again.");
+  if (isCurrent && (!host || !isCurrent())) throw new Error("Change cancelled.");
   return invokeWork<T>(command, { ...args, confirmed });
 }
 
@@ -318,13 +335,32 @@ export const api = {
   sftpRename: (hostId: string, from: string, to: string) => remoteChange<void>("sftp_rename", { hostId, from, to }, `Rename ${from} → ${to}`),
   sftpDelete: (hostId: string, path: string, isDir: boolean, recursive: boolean, confirmed = false) =>
     remoteChange<void>("sftp_delete", { hostId, path, isDir, recursive }, `Delete ${path}`, confirmed),
-  sftpUpload: (hostId: string, localPaths: string[], remoteDir: string) =>
-    fileRecovery.track(remoteChange<string[]>("sftp_upload", { hostId, localPaths, remoteDir }, `Upload ${localPaths.join(", ")} → ${remoteDir}`), localPaths.length),
-  sftpDownload: (hostId: string, remote: string, local: string) => invoke<string>("sftp_download", { hostId, remote, local }),
+  sftpUpload: async (hostId: string, localPaths: string[], remoteDir: string, isCurrent?: () => boolean) => {
+    const workspace = useVault.getState().status;
+    const remember = (ids: string[]) => {
+      if (!workspace?.unlocked || workspace !== useVault.getState().status) return;
+      ids.forEach((id, i) => useFiles.getState().setTransferLocalPath(hostId, id, localPaths[i]));
+    };
+    try {
+      const ids = await fileRecovery.track(remoteChange<string[]>("sftp_upload", { hostId, localPaths, remoteDir }, `Upload ${localPaths.join(", ")} → ${remoteDir}`, false, false, isCurrent), localPaths.length);
+      remember(ids);
+      return ids;
+    } catch (error) {
+      if (isPartialUploadError(error)) remember(error.started_ids);
+      throw error;
+    }
+  },
+  sftpDownload: async (hostId: string, remote: string, local: string) => {
+    const workspace = useVault.getState().status;
+    const id = await fileRecovery.track(invoke<string>("sftp_download", { hostId, remote, local }));
+    if (workspace?.unlocked && workspace === useVault.getState().status) useFiles.getState().setTransferLocalPath(hostId, id, local);
+    return id;
+  },
   sftpClose: (hostId: string) => invoke<void>("sftp_close", { hostId }),
   transferCancel: (id: string) => invoke<void>("transfer_cancel", { id }),
   editOpen: (hostId: string, remote: string) => invoke<string>("edit_open", { hostId, remote }),
-  editUpload: (hostId: string, remote: string, force: boolean) => remoteChange<void>("edit_upload", { hostId, remote, force }, `${force ? "Overwrite" : "Upload local changes to"} ${remote}`, false, force),
+  editUpload: (hostId: string, remote: string, force: boolean, review?: { local: string; isCurrent: () => boolean }) =>
+    remoteChange<void>("edit_upload", { hostId, remote, force }, `${review ? `Local copy: ${review.local}\n` : ""}${force ? "Overwrite" : "Upload local changes to"} ${remote}`, false, force || !!review, review?.isCurrent),
   editStop: (hostId: string, remote: string) => invoke<void>("edit_stop", { hostId, remote }),
 
   // docker, services, shell

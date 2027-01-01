@@ -5,8 +5,21 @@ import { api, asCoreError } from "../ipc/api";
 import type { FileEntry } from "../ipc/bindings/FileEntry";
 import type { Transfer } from "../ipc/bindings/Transfer";
 import { sampleUpload, type UploadSample } from "./uploadProgress";
+import { useVault } from "./vault";
 
-export type FileTransfer = Transfer & { uploadSample?: UploadSample };
+export type FileTransfer = Transfer & {
+  progressSample?: UploadSample;
+  localPath?: string;
+  finishedAt?: number;
+  retry?: "starting" | "started";
+};
+
+export function isActiveTransfer(transfer: Transfer): boolean {
+  return transfer.state === "running" || transfer.state === "paused" || transfer.state === "verifying";
+}
+
+const pendingTransferPaths = new Map<string, { hostId: string; path: string }>();
+let watchingTransferPaths = false;
 
 export const FRESH_MS = 60_000;
 
@@ -68,6 +81,8 @@ interface FilesState {
   refresh: (hostId: string) => Promise<void>;
   setTerminalCwd: (hostId: string, cwd: string) => void;
   setTransfer: (t: Transfer) => void;
+  setTransferLocalPath: (hostId: string, id: string, path: string) => void;
+  setTransferRetry: (id: string, retry: FileTransfer["retry"]) => void;
   dismissTransfer: (id: string) => void;
   setEdit: (e: EditState) => void;
   dismissEdit: (key: string) => void;
@@ -125,12 +140,51 @@ export const useFiles = create<FilesState>((set, get) => ({
   },
 
   setTransfer: (t) => set((s) => {
-    const uploading = t.upload && t.state === "running" && (t.upload_phase == null || t.upload_phase === "uploading");
-    const transfer = uploading ? { ...t, uploadSample: sampleUpload(t.bytes, s.transfers[t.id]?.uploadSample) } : t;
+    const previous = s.transfers[t.id];
+    const pending = pendingTransferPaths.get(t.id);
+    pendingTransferPaths.delete(t.id);
+    const moving = t.state === "running" && (!t.upload || t.upload_phase == null || t.upload_phase === "uploading");
+    const transfer: FileTransfer = {
+      ...t,
+      progressSample: moving ? sampleUpload(t.bytes, previous?.progressSample) : undefined,
+      localPath: previous?.localPath ?? (pending?.hostId === t.host_id ? pending.path : undefined),
+      finishedAt: isActiveTransfer(t) ? undefined : previous?.finishedAt ?? Date.now(),
+      retry: previous?.retry,
+    };
     return { transfers: { ...s.transfers, [t.id]: transfer } };
+  }),
+  setTransferLocalPath: (hostId, id, path) => {
+    if (!useVault.getState().status?.unlocked) return;
+    if (!watchingTransferPaths) {
+      watchingTransferPaths = true;
+      useVault.subscribe((vault, previous) => {
+        if (vault.status?.unlocked || !previous.status?.unlocked) return;
+        pendingTransferPaths.clear();
+        set((s) => ({
+          transfers: Object.fromEntries(Object.entries(s.transfers).map(([id, transfer]) =>
+            [id, transfer.localPath == null ? transfer : { ...transfer, localPath: undefined }])),
+        }));
+      });
+    }
+    const transfer = get().transfers[id];
+    if (!transfer) {
+      pendingTransferPaths.set(id, { hostId, path });
+      // A start response can precede its first event. Bound metadata for missing events.
+      if (pendingTransferPaths.size > 100) {
+        const oldest = pendingTransferPaths.keys().next();
+        if (!oldest.done) pendingTransferPaths.delete(oldest.value);
+      }
+    } else if (transfer.host_id === hostId) {
+      set((s) => ({ transfers: { ...s.transfers, [id]: { ...transfer, localPath: path } } }));
+    }
+  },
+  setTransferRetry: (id, retry) => set((s) => {
+    const transfer = s.transfers[id];
+    return transfer ? { transfers: { ...s.transfers, [id]: { ...transfer, retry } } } : s;
   }),
   dismissTransfer: (id) =>
     set((s) => {
+      pendingTransferPaths.delete(id);
       const transfers = { ...s.transfers };
       delete transfers[id];
       return { transfers };
@@ -138,13 +192,17 @@ export const useFiles = create<FilesState>((set, get) => ({
   setEdit: (e) => set((s) => ({ edits: { ...s.edits, [editKey(e.hostId, e.remote)]: e } })),
   dismissEdit: (key) =>
     set((s) => {
-      const edits = { ...s.edits };
-      delete edits[key];
-      return { edits };
+      const edit = s.edits[key];
+      if (!edit) return s;
+      // The native watcher can report another save after the notice is dismissed.
+      return { edits: { ...s.edits, [key]: { ...edit, state: "open", message: null } } };
     }),
   forget: (hostId) =>
     set((s) => {
       requests.set(hostId, (requests.get(hostId) ?? 0) + 1);
+      for (const [id, pending] of pendingTransferPaths) {
+        if (pending.hostId === hostId) pendingTransferPaths.delete(id);
+      }
       const byHost = { ...s.byHost };
       delete byHost[hostId];
       return {

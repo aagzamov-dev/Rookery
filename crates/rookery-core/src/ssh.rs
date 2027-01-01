@@ -34,6 +34,25 @@ pub(crate) struct SshTarget {
     pub(crate) fingerprint: String,
 }
 
+impl SshTarget {
+    pub(crate) fn configured(db: &Db, host_id: &str) -> Result<Option<Self>> {
+        let host = db.get_host(host_id)?;
+        Connector::check_route(db, &host)?;
+        let Some(known) = db.get_known_host(host_id)? else { return Ok(None) };
+        let Some(identity) = db.resolve_identity_id(&host)? else { return Ok(None) };
+        let username = db.get_identity(&identity)?.username;
+        Ok(Some(Self { address: host.address, port: host.port, username, fingerprint: known.fingerprint }))
+    }
+
+    // A new tab can reuse a transport opened before the host was edited.
+    pub(crate) fn check(&self, db: &Db, host_id: &str) -> Result<()> {
+        if Self::configured(db, host_id)?.as_ref() != Some(self) {
+            return Err(Error::Other("The SSH connection no longer matches the saved server. Disconnect and reconnect before using Files.".into()));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ConnectedSsh {
     pub(crate) handle: Arc<SshHandle>,
@@ -129,14 +148,14 @@ impl Connector {
             .map_err(|_| Error::Ssh("Connection or authentication timed out; check the network and retry".into()))?
     }
 
-    fn check_route(&self, host: &Host) -> Result<()> {
+    fn check_route(db: &Db, host: &Host) -> Result<()> {
         if host.jump_host_id.is_some() {
             return Err(Error::Other("Jump hosts are not supported yet; this connection was not attempted directly".into()));
         }
         let mut group_id = host.group_id.clone();
         for _ in 0..32 {
             let Some(id) = group_id.take() else { break };
-            let Some(group) = self.db.get_group(&id)? else { break };
+            let Some(group) = db.get_group(&id)? else { break };
             if group.jump_host_id.is_some() {
                 return Err(Error::Other("This group requires an unsupported jump host; no direct connection was attempted".into()));
             }
@@ -204,7 +223,7 @@ impl Connector {
             if !v.is_unlocked() { return Err(Error::VaultLocked); }
             let _profile = v.lock_current_file()?;
             let host = self.db.get_host(host_id)?;
-            self.check_route(&host)?;
+            Self::check_route(&self.db, &host)?;
             let identity_id = self
                 .db
                 .resolve_identity_id(&host)?
@@ -548,14 +567,16 @@ impl Lease {
         result.await.map_err(|_| Error::Ssh("Search setup stopped.".into()))?
     }
 
-    pub(crate) async fn connected(&self) -> Result<ConnectedSsh> {
-        self.entry
+    pub(crate) async fn file_connection(&self) -> Result<ConnectedSsh> {
+        let connection = self.entry
             .handle
             .lock()
             .await
             .clone()
             .filter(|connection| !connection.handle.is_closed())
-            .ok_or_else(|| Error::Ssh("not connected".into()))
+            .ok_or_else(|| Error::Ssh("not connected".into()))?;
+        connection.target.check(&self.entry.connector.db, self.host_id())?;
+        Ok(connection)
     }
 }
 

@@ -101,11 +101,17 @@ export function filesChanged(hostId: string, dirs: string[], moved?: Moved) {
 const docsUnder = (hostId: string, path: string) =>
   (useEditor.getState().byHost[hostId]?.docs ?? []).filter((d) => within(d.path, path) || within(d.realPath, path));
 
-/** Refuse when an affected editor tab has unsaved changes (they would be lost or point nowhere). */
-function blockedByUnsaved(ctx: FileCtx, path: string, what: string): boolean {
+/** Keep editor changes and private local drafts attached to their current path. */
+function blockedByEdits(ctx: FileCtx, path: string, what: string): boolean {
   const dirty = docsUnder(ctx.hostId, path).filter((d) => d.dirty);
-  if (!dirty.length) return false;
-  ctx.note(`${dirty.map((d) => d.name).join(", ")} ${dirty.length === 1 ? "has" : "have"} unsaved changes in the editor. Save or close ${dirty.length === 1 ? "it" : "them"} before you ${what}.`);
+  if (dirty.length) {
+    ctx.note(`${dirty.map((d) => d.name).join(", ")} ${dirty.length === 1 ? "has" : "have"} unsaved changes in the editor. Save or close ${dirty.length === 1 ? "it" : "them"} before you ${what}.`);
+    return true;
+  }
+  const draft = Object.values(useFiles.getState().edits).find((e) =>
+    e.hostId === ctx.hostId && within(e.remote, path) && (e.state === "pending" || e.state === "conflict" || e.state === "error"));
+  if (!draft) return false;
+  ctx.note(`${draft.remote} has local edits. Review its local copy in Files before you ${what}.`);
   return true;
 }
 
@@ -130,8 +136,14 @@ async function moveDocs(hostId: string, from: string, to: string) {
 
 // ----------------------------------------------------------------- actions
 
-const hostOf = (hostId: string) => useHosts.getState().hosts.find((h) => h.id === hostId);
-const where = (hostId: string) => (hostId === COMPUTER_ID ? "this computer" : (hostOf(hostId)?.name ?? "the server"));
+const hostOf = (hostId: string) => useHosts.getState().hostById(hostId);
+const where = (hostId: string) => {
+  if (hostId === COMPUTER_ID) return "this computer";
+  const host = hostOf(hostId);
+  if (!host) return `server ${hostId}`;
+  const address = host.address.includes(":") && !host.address.startsWith("[") ? `[${host.address}]` : host.address;
+  return `${host.name} (${address}:${host.port})`;
+};
 const cancelled = (e: unknown) => asCoreError(e).message === "Change cancelled.";
 
 /** New empty file or folder inside `dir`. Returns the new path. */
@@ -156,9 +168,9 @@ export async function createIn(ctx: FileCtx, dir: string, kind: "file" | "folder
 }
 
 export async function renameEntry(ctx: FileCtx, e: FileEntry): Promise<string | null> {
-  if (blockedByUnsaved(ctx, e.path, "rename it")) return null;
+  if (blockedByEdits(ctx, e.path, "rename it")) return null;
   const dot = e.kind === "file" ? e.name.lastIndexOf(".") : -1;
-  const name = await askText({ title: `Rename ${e.name}`, label: "New name", value: e.name, confirmLabel: "Rename", selectUntil: dot > 0 ? dot : undefined });
+  const name = await askText({ title: `Rename ${e.name}`, label: `New name for ${e.path} on ${where(ctx.hostId)}`, value: e.name, confirmLabel: "Rename", selectUntil: dot > 0 ? dot : undefined });
   if (name === null || name === e.name) return null;
   const error = nameError(name);
   if (error) {
@@ -166,7 +178,7 @@ export async function renameEntry(ctx: FileCtx, e: FileEntry): Promise<string | 
     return null;
   }
   // Checked again: a tab may have been edited while the dialog was open.
-  if (blockedByUnsaved(ctx, e.path, "rename it")) return null;
+  if (blockedByEdits(ctx, e.path, "rename it")) return null;
   const dir = parentPath(e.path);
   const to = joinPath(dir, name);
   try {
@@ -204,7 +216,7 @@ export async function duplicateEntry(ctx: FileCtx, e: FileEntry): Promise<string
 }
 
 export async function deleteEntry(ctx: FileCtx, e: FileEntry): Promise<boolean> {
-  if (blockedByUnsaved(ctx, e.path, "delete it")) return false;
+  if (blockedByEdits(ctx, e.path, "delete it")) return false;
   const dir = e.kind === "dir";
   const prod = hostOf(ctx.hostId)?.env_label === "prod";
   const ok = await askConfirm({
@@ -216,7 +228,7 @@ export async function deleteEntry(ctx: FileCtx, e: FileEntry): Promise<boolean> 
     typeToConfirm: prod ? e.name : undefined,
   });
   if (!ok) return false;
-  if (blockedByUnsaved(ctx, e.path, "delete it")) return false;
+  if (blockedByEdits(ctx, e.path, "delete it")) return false;
   try {
     await api.sftpDelete(ctx.hostId, e.path, dir, dir, true);
   } catch (x) {
@@ -235,7 +247,7 @@ export async function deleteEntry(ctx: FileCtx, e: FileEntry): Promise<boolean> 
 export async function deleteMany(ctx: FileCtx, entries: FileEntry[]): Promise<boolean> {
   if (entries.length === 0) return false;
   if (entries.length === 1) return deleteEntry(ctx, entries[0]);
-  for (const e of entries) if (blockedByUnsaved(ctx, e.path, "delete it")) return false;
+  for (const e of entries) if (blockedByEdits(ctx, e.path, "delete it")) return false;
   const prod = hostOf(ctx.hostId)?.env_label === "prod";
   const folders = entries.filter((e) => e.kind === "dir").length;
   const label = `${entries.length} items`;
@@ -248,9 +260,10 @@ export async function deleteMany(ctx: FileCtx, entries: FileEntry[]): Promise<bo
     typeToConfirm: prod ? label : undefined,
   });
   if (!ok) return false;
+  for (const e of entries) if (blockedByEdits(ctx, e.path, "delete it")) return false;
   const failed: string[] = [];
   for (const e of entries) {
-    if (blockedByUnsaved(ctx, e.path, "delete it")) {
+    if (blockedByEdits(ctx, e.path, "delete it")) {
       failed.push(e.name);
       continue;
     }

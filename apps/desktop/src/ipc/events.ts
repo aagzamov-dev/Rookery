@@ -74,11 +74,13 @@ export function dispatch(ev: CoreEvent) {
     case "edit_sync": {
       const f = useFiles.getState();
       const prev = f.edits[editKey(ev.host_id, ev.remote)];
+      // An upload failure leaves the draft and any recorded server conflict in place.
+      const keepState = ev.state === "error" && (prev?.state === "pending" || prev?.state === "conflict");
       f.setEdit({
         hostId: ev.host_id,
         remote: ev.remote,
         local: prev?.local ?? "",
-        state: ev.state as "uploaded" | "conflict" | "error",
+        state: keepState ? prev.state : ev.state as "pending" | "uploaded" | "conflict" | "error",
         message: ev.message,
         at: Date.now(),
       });

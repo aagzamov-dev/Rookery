@@ -1,3 +1,4 @@
+import { captureTransferTarget } from "../features/files/transferTarget";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { api, asCoreError } from "../ipc/api";
 import { isPartialUploadError } from "../ipc/uploadRecovery";
@@ -11,10 +12,11 @@ export async function uploadToCurrentFolder(hostId: string) {
   if (hostId === COMPUTER_ID || useSessions.getState().byHost[hostId]?.state !== "connected") return;
   const dir = useFiles.getState().byHost[hostId]?.path;
   if (!dir) return;
+  const isCurrent = captureTransferTarget(hostId);
   const picked = await openDialog({ multiple: true, title: `Upload to ${dir}` });
   const list = Array.isArray(picked) ? picked : picked ? [picked] : [];
-  if (list.length && useSessions.getState().byHost[hostId]?.state === "connected") {
-    await api.sftpUpload(hostId, list, dir).catch((error: unknown) => {
+  if (list.length && isCurrent()) {
+    await api.sftpUpload(hostId, list, dir, isCurrent).catch((error: unknown) => {
       if (isPartialUploadError(error)) {
         notify("Some uploads could not start", `Started ${error.started_ids.length} of ${list.length} uploads. Check Files for details.`);
       } else {

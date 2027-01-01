@@ -162,6 +162,7 @@ impl Sftp {
         let mut map = self.sessions.lock().await;
         if let Some(c) = map.get(host_id) {
             if c.lease.handle().await.is_ok_and(|handle| Arc::ptr_eq(&handle, &c.handle)) {
+                c.target.check(&self.db, host_id)?;
                 return Ok(c.clone());
             }
         }
@@ -171,7 +172,7 @@ impl Sftp {
                 Some(lease) => lease.clone(),
                 None => Arc::new(self.conns.acquire(host_id).await?),
             };
-            let crate::ssh::ConnectedSsh { handle, target } = lease.connected().await?;
+            let crate::ssh::ConnectedSsh { handle, target } = lease.file_connection().await?;
             let ch = handle.channel_open_session().await?;
             ch.request_subsystem(true, "sftp").await?;
             let s = SftpSession::new(ch.into_stream()).await.map_err(sftp_err)?;
@@ -270,7 +271,7 @@ impl Sftp {
             return Err(Error::Other("Select a file.".into()));
         }
         let lease = self.conns.acquire(host_id).await?;
-        let h = lease.handle().await?;
+        let h = lease.file_connection().await?.handle;
         let (src, dst) = (shell_quote(from), shell_quote(to));
         let command = format!(
             "if [ ! -f {src} ] || [ -L {src} ]; then echo 'Only regular files can be duplicated.'; exit 1; fi; \
@@ -302,7 +303,7 @@ impl Sftp {
             return Err(Error::Other("Select a file or folder.".into()));
         }
         let lease = self.conns.acquire(host_id).await?;
-        let h = lease.handle().await?;
+        let h = lease.file_connection().await?.handle;
         let out = exec(&h, &format!("LC_ALL=C stat -c '%U %G' -- {} 2>&1", shell_quote(path)), Duration::from_secs(10)).await?;
         let mut it = out.stdout.split_whitespace();
         match (out.exit, it.next(), it.next()) {
@@ -329,7 +330,7 @@ impl Sftp {
             Some((p, _)) => p,
         };
         let lease = self.conns.acquire(host_id).await?;
-        let h = lease.handle().await?;
+        let h = lease.file_connection().await?.handle;
         let command = format!(
             "export LC_ALL=C; if command -v timeout >/dev/null 2>&1; then T='timeout 20'; else T=; fi; $T du -sk -- {} 2>/dev/null | tail -n 1 | cut -f1; echo @@; df -Pk -- {} 2>/dev/null | awk 'NR==2{{print $4}}'",
             shell_quote(path),
@@ -376,7 +377,7 @@ impl Sftp {
         }
         let _job = ArchiveJob(&self.archives, job.to_string());
         let lease = self.conns.acquire(host_id).await?;
-        let h = lease.handle().await?;
+        let h = lease.file_connection().await?.handle;
         let command = format!(
             "command -v python3 >/dev/null 2>&1 || {{ echo 'ZIP, tar.gz and extracting need Python 3 on this server.'; exit 1; }}; exec python3 -c {} {} {} {} 2>&1",
             shell_quote(include_str!("archive.py")), shell_quote(path), shell_quote(name), mode,
@@ -419,13 +420,14 @@ impl Sftp {
 
     /// Delete a file or empty folder; `recursive` uses `rm -rf` on the server.
     pub async fn delete(&self, host_id: &str, path: &str, is_dir: bool, recursive: bool) -> Result<()> {
-        let p = path.trim();
-        if p.is_empty() || p == "/" || p == "~" || p == "." || p == ".." {
+        // Trimming a valid filename can delete a different sibling.
+        let p = path;
+        if !p.starts_with('/') || p.contains('\0') || p.split('/').any(|part| matches!(part, "." | "..")) || p.trim_matches('/').is_empty() {
             return Err(Error::Other("refusing to delete this path".into()));
         }
         if recursive {
             let lease = self.conns.acquire(host_id).await?;
-            let h = lease.handle().await?;
+            let h = lease.file_connection().await?.handle;
             let out = crate::ssh::action_reply(exec(&h, &format!("rm -rf -- {} 2>&1", shell_quote(p)), Duration::from_secs(120)).await)?;
             if out.exit != Some(0) {
                 return Err(Error::Other(out.stdout.trim().to_string()));
@@ -483,7 +485,7 @@ impl Sftp {
             _ => self.forget_session(host_id).await,
         }
         let lease = self.conns.acquire(host_id).await?;
-        let h = lease.handle().await?;
+        let h = lease.file_connection().await?.handle;
         let out = crate::ssh::action_reply(exec(&h, &format!("rm -f -- {} 2>&1", shell_quote(remote)), Duration::from_secs(30)).await)?;
         if out.exit == Some(0) { Ok(()) } else { Err(Error::Other(out.stdout.trim().chars().take(200).collect())) }
     }
@@ -782,16 +784,8 @@ impl Sftp {
         if !remote.starts_with('/') || remote.ends_with('/') || remote.contains('\0') {
             return Err(Error::Other("Enter an absolute file path".into()));
         }
-        let target = self.configured_edit_target(host_id)?;
+        let target = SshTarget::configured(&self.db, host_id)?;
         self.open_edit_with(host_id, remote, target.as_ref(), || self.read_edit_source(host_id, remote)).await
-    }
-
-    fn configured_edit_target(&self, host_id: &str) -> Result<Option<SshTarget>> {
-        let host = self.db.get_host(host_id)?;
-        let Some(known) = self.db.get_known_host(host_id)? else { return Ok(None) };
-        let Some(identity) = self.db.resolve_identity_id(&host)? else { return Ok(None) };
-        let username = self.db.get_identity(&identity)?.username;
-        Ok(Some(SshTarget { address: host.address, port: host.port, username, fingerprint: known.fingerprint }))
     }
 
     async fn read_edit_source(&self, host_id: &str, remote: &str) -> Result<EditSource> {
@@ -907,7 +901,7 @@ impl Sftp {
             if !self.vault.lock().is_unlocked() { return Err(Error::VaultLocked); }
             crate::git::require_confirmation(&self.db, host_id, confirmed)?;
             let mut meta = draft.metadata.lock().await;
-            if self.configured_edit_target(host_id)?.as_ref() != Some(&meta.target) {
+            if SshTarget::configured(&self.db, host_id)?.as_ref() != Some(&meta.target) {
                 return Err(edit_target_changed(draft));
             }
             if Draft::recover(&self.cache_dir, host_id, remote).await?.is_some_and(|other| other.local != draft.local) {

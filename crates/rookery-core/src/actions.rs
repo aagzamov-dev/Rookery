@@ -96,7 +96,7 @@ echo "rook-ok $n""#;
 
 pub async fn install_shell_integration(conns: &ConnectionManager, host_id: &str) -> Result<u32> {
     let lease = conns.acquire(host_id).await?;
-    let h = lease.handle().await?;
+    let h = lease.file_connection().await?.handle;
     let out = crate::ssh::action_reply(exec(&h, SHELL_INTEGRATION, Duration::from_secs(15)).await)?;
     if out.exit != Some(0) {
         return Err(Error::Other("Could not update the remote shell configuration.".into()));

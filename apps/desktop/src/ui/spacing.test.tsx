@@ -42,28 +42,30 @@ const setSpacing = (density: typeof DEFAULT_APP_PREFS.density) => act(async () =
 });
 
 it.each([
-  { variant: "panel" as const, baseStep: 28, baseHeight: "1.75rem" },
-  { variant: "full" as const, baseStep: 32, baseHeight: "2rem" },
-])("updates virtual row positions in the $variant file browser", async ({ variant, baseStep, baseHeight }) => {
+  { variant: "panel" as const, baseStep: 28, secondRowIndex: 2 },
+  { variant: "full" as const, baseStep: 32, secondRowIndex: 3 },
+])("updates virtual row positions in the $variant file browser", async ({ variant, baseStep, secondRowIndex }) => {
   const entries: FileEntry[] = ["first.txt", "second.txt"].map((name) => ({
     name, path: `/dir/${name}`, kind: "file", size: 1, mtime: 0, mode: null,
   }));
   useFiles.getState().patch("host", { path: "/dir", listings: { "/dir": { at: Date.now(), entries } } });
   await render(<FileBrowser hostId="host" visible={false} variant={variant} />);
 
-  const secondRow = () => container.querySelector<HTMLElement>('[role="row"][aria-rowindex="2"]')!;
+  const secondRow = () => container.querySelector<HTMLElement>(`[role="row"][aria-rowindex="${secondRowIndex}"]`)!;
   expect(secondRow().style.transform).toBe(`translateY(${baseStep}px)`);
+  expect(secondRow().style.height).toBe(`${baseStep}px`);
 
   await setSpacing("standard");
   expect(secondRow().style.transform).toBe(`translateY(${baseStep + 4}px)`);
-  expect(secondRow().style.height).toBe(`calc(${baseHeight} + 4px)`);
+  expect(secondRow().style.height).toBe(`${baseStep + 4}px`);
 
   await setSpacing("spacious");
   expect(secondRow().style.transform).toBe(`translateY(${baseStep + 8}px)`);
+  expect(secondRow().style.height).toBe(`${baseStep + 8}px`);
 
   await setSpacing("compact");
   expect(secondRow().style.transform).toBe(`translateY(${baseStep}px)`);
-  expect(secondRow().style.height).toBe("");
+  expect(secondRow().style.height).toBe(`${baseStep}px`);
 });
 
 it("updates SQL row positions and the grid height together", async () => {

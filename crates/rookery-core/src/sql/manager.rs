@@ -2140,6 +2140,50 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires disposable OpenSSH with ROOKERY_TEST_SSH"]
+    async fn ssh_files_round_trip() {
+        let (tmp, core, host) = ssh_fixture(&std::env::var("ROOKERY_TEST_SSH").unwrap()).await;
+        crate::sftp::exercise_staged_uploads(&core, &host.id).await;
+        crate::recovery_checks::exercise_files(&core, tmp.path(), &host.id).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires disposable OpenSSH with ROOKERY_TEST_SSH"]
+    async fn ssh_files_reject_reused_transport_after_host_change() {
+        let (_tmp, core, host) = ssh_fixture(&std::env::var("ROOKERY_TEST_SSH").unwrap()).await;
+        let dir = format!("/tmp/rookery-target-{}", crate::new_id());
+        let path = format!("{dir}/keep");
+        let lease = core.connections.acquire(&host.id).await.unwrap();
+        core.sftp.mkdir(&host.id, &dir).await.unwrap();
+        core.sftp.create_file(&host.id, &path).await.unwrap();
+        drop(lease);
+        let mut changed = host.clone();
+        changed.port = if host.port == 22 { 2222 } else { 22 };
+        core.db.save_host(changed).unwrap();
+        let _reopened = core.connections.acquire(&host.id).await.unwrap();
+        let integration = crate::actions::install_shell_integration(&core.connections, &host.id).await;
+        assert!(integration.unwrap_err().to_string().contains("no longer matches"));
+        let file = core.sftp.delete(&host.id, &path, false, false).await;
+        let folder = core.sftp.delete(&host.id, &dir, true, true).await;
+        core.db.save_host(host.clone()).unwrap();
+        assert!(file.is_err() && folder.is_err(), "a stale SSH lease allowed file deletion");
+        let group = core.db.save_group(crate::model::Group {
+            id: String::new(), parent_id: None, name: "Restricted".into(), color: String::new(), sort: 0,
+            identity_id: None, jump_host_id: Some(host.id.clone()), theme: None, start_folder: None,
+            refresh: Default::default(), auto_sync_enabled: false, updated_at: 0,
+        }).unwrap();
+        core.db.save_host(crate::model::Host { group_id: Some(group.id), ..host.clone() }).unwrap();
+        let blocked = core.sftp.delete(&host.id, &path, false, false).await.unwrap_err();
+        assert!(blocked.to_string().contains("jump host"));
+        core.db.save_host(host.clone()).unwrap();
+        let spaced = format!("{path} ");
+        drop(core.sftp.conn(&host.id).await.unwrap().s.create(&spaced).await.unwrap());
+        core.sftp.delete(&host.id, &spaced, false, false).await.unwrap();
+        assert_eq!(core.sftp.read_small(&host.id, &path, 1).await.unwrap(), b"");
+        core.sftp.delete(&host.id, &dir, true, true).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn ssh_publication_reply_loss() {
         let ssh = std::env::var("ROOKERY_TEST_SSH").expect("requires a disposable SSH server");
