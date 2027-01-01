@@ -7,7 +7,7 @@ import type { Host } from "../../ipc/bindings/Host";
 import type { ImageImportJob } from "../../ipc/bindings/ImageImportJob";
 import type { ImageExportJob } from "../../ipc/bindings/ImageExportJob";
 
-const ipc = vi.hoisted(() => ({ open: vi.fn(), inspect: vi.fn(), check: vi.fn(), start: vi.fn(), cancel: vi.fn(), exportCancel: vi.fn(), images: vi.fn(), sudoState: vi.fn(), sudoSet: vi.fn() }));
+const ipc = vi.hoisted(() => ({ open: vi.fn(), inspect: vi.fn(), check: vi.fn(), start: vi.fn(), cancel: vi.fn(), exportCancel: vi.fn(), images: vi.fn(), sudoState: vi.fn(), sudoSet: vi.fn(), identitiesList: vi.fn() }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: ipc.open, save: vi.fn() }));
 vi.mock("../../ipc/api", () => ({
   api: {
@@ -19,19 +19,21 @@ vi.mock("../../ipc/api", () => ({
     dockerImages: ipc.images,
     sudoState: ipc.sudoState,
     sudoSet: ipc.sudoSet,
+    identitiesList: ipc.identitiesList,
   },
   asCoreError: (error: unknown) => ({ message: error instanceof Error ? error.message : String(error) }),
 }));
 
 import { useDialogs } from "../../stores/dialogs";
 import { useDockerImages, useImageExports, useImageImports } from "../../stores/docker";
-import { useHosts } from "../../stores/hosts";
+import { emptyIdentity, useHosts } from "../../stores/hosts";
 import { useSessions } from "../../stores/sessions";
 import { DialogHost } from "../../ui/DialogHost";
 import { ImagesView } from "./ImagesView";
 
+const identity = { ...emptyIdentity(), id: "private-production", name: "Production test login", username: "deploy", has_password: true };
 const host: Host = {
-  id: "host", name: "Production test", address: "localhost", port: 22, env_label: "prod", group_id: null, tags: [], identity_id: null, jump_host_id: null,
+  id: "host", name: "Production test", address: "localhost", port: 22, env_label: "prod", group_id: null, tags: [], identity_id: identity.id, jump_host_id: null,
   theme: null, start_view: "docker", start_folder: "/", auto_reconnect: true, keepalive_s: 30, terminal_mode: "standard", restore_terminals: true, log_session: false,
   refresh: { mode: "inherit", interval_s: null, collect: null, desktop: null, mobile: null, wifi_only: null }, sort: 0, created_at: 0, updated_at: 0,
 };
@@ -80,7 +82,8 @@ beforeEach(() => {
   ipc.images.mockReset().mockResolvedValue([used, unused]);
   ipc.sudoState.mockReset().mockResolvedValue({ enabled: false, has_password: false, error: null });
   ipc.sudoSet.mockReset().mockResolvedValue({ enabled: true, has_password: true, error: null });
-  useHosts.setState({ hosts: [host] });
+  ipc.identitiesList.mockReset().mockResolvedValue([{ ...identity, has_sudo: true, updated_at: 1 }]);
+  useHosts.setState({ hosts: [host], groups: [], identities: [identity] });
   useSessions.setState({ byHost: { [host.id]: { host_id: host.id, state: "connected", latency_ms: 1, error: null, leases: 1 } } });
   useDialogs.setState({ current: null, queue: [] });
   useDockerImages.setState({ byHost: { [host.id]: { images: [used, unused], error: null, at: 1, loading: false } } });
@@ -94,15 +97,16 @@ it("reuses the saved sudo login from Images without asking for a password", asyn
   await click("sudo");
   expect(document.querySelector('[role="dialog"] input[type="password"]')).toBeNull();
   await click("Use sudo");
-  expect(ipc.sudoSet).toHaveBeenCalledWith(host.id, true, undefined, false);
+  expect(ipc.sudoSet).toHaveBeenCalledWith(host.id, true, undefined, undefined);
 });
 
-it("saves a newly entered sudo password by default from Images", async () => {
+it("saves a newly entered sudo password by default for a private login from Images", async () => {
   await render();
   await click("sudo");
   await act(async () => setInput('[role="dialog"] input[type="password"]', "test password"));
   await click("Use sudo");
-  expect(ipc.sudoSet).toHaveBeenCalledWith(host.id, true, "test password", true);
+  expect(ipc.sudoSet).toHaveBeenCalledWith(host.id, true, "test password", identity.id);
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
 });
 
 afterEach(async () => {

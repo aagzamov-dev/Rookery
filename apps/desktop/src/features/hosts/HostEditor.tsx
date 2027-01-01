@@ -1,20 +1,22 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { Check, Copy, KeyRound } from "lucide-react";
 import { api, asCoreError } from "../../ipc/api";
-import { copyText, readClipboard } from "../../ipc/clipboard";
-import { askText } from "../../stores/dialogs";
-import { CLEAR_AFTER_MS, connectionCommand, credentialsText } from "./credentials";
-import type { AuthKind } from "../../ipc/bindings/AuthKind";
 import type { EnvLabel } from "../../ipc/bindings/EnvLabel";
+import type { Group } from "../../ipc/bindings/Group";
 import type { Host } from "../../ipc/bindings/Host";
+import type { Identity } from "../../ipc/bindings/Identity";
+import { copyText, readClipboard } from "../../ipc/clipboard";
+import { askConfirm, askText } from "../../stores/dialogs";
 import { emptyHost, emptyIdentity, useHosts } from "../../stores/hosts";
 import { useTabs } from "../../stores/tabs";
 import { closeTab } from "../../app/tabActions";
 import { Button, Field, Modal, Select, TextInput } from "../../ui/primitives";
-import { useKeys } from "../../stores/keys";
+import { CLEAR_AFTER_MS, connectionCommand, credentialsText } from "./credentials";
+import { HostEditorOptions } from "./HostEditorOptions";
+import { draftSecrets, isPrivateLogin, loginDraft, LoginFields, LoginTabs, SavedIdentityPicker, type LoginMode } from "./HostLoginFields";
+import { effectiveIdentityId, hostsUsingIdentity } from "./identityUsage";
 import { PasswordlessSetup } from "./PasswordlessSetup";
-import { RefreshFields } from "./RefreshFields";
-import { BUILTIN_THEMES } from "../server-tab/terminal/themes";
+import "./HostEditor.css";
 
 export interface HostDraft {
   host?: Host;
@@ -22,71 +24,117 @@ export interface HostDraft {
   quick?: { user: string; address: string; port: number };
 }
 
-const INHERIT = "";
-const NEW = "__new__";
+type LoginChoice =
+  | { mode: "server"; source: Identity | null; copy: boolean }
+  | { mode: "saved"; source: Identity | null }
+  | { mode: "group" };
+
+function dedicatedIdentity(host: Host, candidate: Identity | null, hosts: Host[], groups: Group[]): Identity | null {
+  if (!candidate || host.identity_id !== candidate.id) return null;
+  if (groups.some((group) => group.identity_id === candidate.id)) return null;
+  if (hosts.some((other) => other.id !== host.id && other.identity_id === candidate.id)) return null;
+  return candidate;
+}
+
+function identityName(username: string, server: string, identities: Identity[]): string {
+  const base = `${username}@${server}`;
+  const names = new Set(identities.map((identity) => identity.name.toLowerCase()));
+  let name = base;
+  for (let n = 2; names.has(name.toLowerCase()); n++) name = `${base} (${n})`;
+  return name;
+}
 
 export function HostEditor({ draft, onClose }: { draft: HostDraft; onClose: () => void }) {
+  const hosts = useHosts((s) => s.hosts);
   const groups = useHosts((s) => s.groups);
   const identities = useHosts((s) => s.identities);
   const saveHost = useHosts((s) => s.saveHost);
+  const saveHostLogin = useHosts((s) => s.saveHostLogin);
   const deleteHost = useHosts((s) => s.deleteHost);
-  const saveIdentity = useHosts((s) => s.saveIdentity);
   const openServer = useTabs((s) => s.openServer);
 
-  const initial = useMemo<Host>(() => {
+  const [initial, setInitial] = useState<Host>(() => {
     if (draft.host) return draft.host;
-    const h = emptyHost(draft.groupId ?? null);
-    if (draft.quick) {
-      h.name = draft.quick.address;
-      h.address = draft.quick.address;
-      h.port = draft.quick.port;
-    }
-    return h;
-  }, [draft]);
-
-  const [h, setH] = useState<Host>(initial);
+    const host = emptyHost(draft.groupId ?? null);
+    if (!draft.quick) return host;
+    return { ...host, name: draft.quick.address, address: draft.quick.address, port: draft.quick.port };
+  });
+  const [h, setH] = useState(initial);
   const [tags, setTags] = useState(initial.tags.join(", "));
-  const groupIdentity = useMemo(() => {
-    let gid = h.group_id;
-    for (let i = 0; gid && i < 32; i++) {
-      const g = groups.find((x) => x.id === gid);
-      if (!g) break;
-      if (g.identity_id) return identities.find((x) => x.id === g.identity_id) ?? null;
-      gid = g.parent_id;
-    }
-    return null;
-  }, [h.group_id, groups, identities]);
-
-  // A new host starts with a new login; an existing one shows what it uses (its own or the group's).
-  const [identSel, setIdentSel] = useState<string>(initial.identity_id ?? (draft.host ? INHERIT : NEW));
-  const [newUser, setNewUser] = useState(draft.quick?.user ?? "");
-  const [auth, setAuth] = useState<AuthKind>("key_file");
-  const [secret, setSecret] = useState("");
-  const [keyPath, setKeyPath] = useState("~/.ssh/id_ed25519");
-  const [passphrase, setPassphrase] = useState("");
-  const [sudo, setSudo] = useState("");
-  const customThemes = useKeys((s) => s.customThemes);
-  const themeNames = [...Object.keys(BUILTIN_THEMES), ...Object.keys(customThemes)];
+  const initialDirect = identities.find((i) => i.id === initial.identity_id) ?? null;
+  const privateLogin = initialDirect && isPrivateLogin(initialDirect.id) ? initialDirect : null;
+  const reusableLogin = initialDirect && !isPrivateLogin(initialDirect.id) ? initialDirect : null;
+  const [login, setLogin] = useState<LoginChoice>(() => {
+    if (privateLogin || !draft.host) return { mode: "server", source: privateLogin, copy: false };
+    if (initial.identity_id) return { mode: "saved", source: reusableLogin };
+    return { mode: "group" };
+  });
+  const [fields, setFields] = useState(() => loginDraft(initialDirect, draft.quick?.user));
+  const [reuse, setReuse] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [setup, setSetup] = useState(false);
   const [busy, setBusy] = useState(false);
-
-  const selected = identities.find((i) => i.id === identSel);
-  /** The login this host would use: the chosen one, or the group's when inheriting. */
-  const effective = selected ?? (identSel === INHERIT ? groupIdentity : null);
-  const username = identSel === NEW ? newUser.trim() : (effective?.username ?? "");
   const [copied, setCopied] = useState<"user" | "all" | null>(null);
   const [note, setNote] = useState<string | null>(null);
 
-  const flash = (what: "user" | "all") => {
-    setCopied(what);
-    setTimeout(() => setCopied((c) => (c === what ? null : c)), 1500);
+  const groupIdentityId = effectiveIdentityId({ ...h, identity_id: null }, groups);
+  const source = login.mode === "group" ? identities.find((i) => i.id === groupIdentityId) ?? null : login.source;
+  const copy = login.mode === "server" && login.copy;
+  const editMetadata = login.mode === "server" && !copy;
+  const username = editMetadata ? fields.username.trim() : source?.username ?? "";
+  const auth = editMetadata ? fields.auth : source?.auth;
+  const keyPath = auth === "key_file" ? (editMetadata ? fields.keyPath.trim() : source?.key_path ?? null) : null;
+  const secrets = draftSecrets(fields);
+  const changedCredentials = Object.keys(secrets).length > 0;
+  const changedLogin = editMetadata && !!source && (fields.username !== source.username || auth !== source.auth ||
+    (auth === "key_file" && fields.keyPath !== (source.key_path ?? "")));
+  const directId = login.mode === "group" ? null : source?.id ?? null;
+  const affectedServers = login.mode === "saved" && source
+    ? hostsUsingIdentity(source.id, hosts, groups).filter((host) => host.id !== h.id)
+    : [];
+  const hasChanges = fields.keyPathPending || reuse || h !== initial || tags !== initial.tags.join(", ") || directId !== initial.identity_id || copy ||
+    (login.mode !== "group" && !source) || changedCredentials || changedLogin;
+  const connection = h.address.trim() && username ? connectionCommand({ address: h.address.trim(), port: h.port, username, keyPath }) : "";
+  const set = <K extends keyof Host>(key: K, value: Host[K]) => setH((host) => ({ ...host, [key]: value }));
+
+  const choose = (choice: LoginChoice, nextFields = loginDraft(choice.mode === "group" ? null : choice.source, draft.quick?.user)) => {
+    setLogin(choice);
+    setFields(nextFields);
+    setReuse(false);
+    setCopied(null);
+    setNote(null);
+    setErr(null);
   };
 
-  const localKey = identSel === NEW ? (auth === "key_file" ? keyPath.trim() : null) : (effective?.auth === "key_file" ? effective.key_path : null);
-  const connection = h.address.trim() && username ? connectionCommand({ address: h.address.trim(), port: h.port, username, keyPath: localKey }) : "";
+  const chooseMode = (mode: LoginMode) => {
+    if (login.mode === mode) return;
+    if (mode === "server") choose({ mode, source: privateLogin, copy: false });
+    else if (mode === "saved") choose({ mode, source: reusableLogin });
+    else choose({ mode });
+  };
+
+  const separateCopy = (identity: Identity) => {
+    const baseline = loginDraft(identity);
+    const nextFields = login.mode === "group" ? baseline : {
+      ...baseline,
+      sudo: fields.sudo,
+      showSudo: fields.showSudo,
+      ...(!changedLogin ? {
+        secret: fields.secret,
+        passphrase: fields.passphrase,
+        clearPassphrase: fields.clearPassphrase,
+      } : {}),
+    };
+    choose({ mode: "server", source: identity, copy: true }, nextFields);
+  };
+
+  const flash = (what: "user" | "all") => {
+    setCopied(what);
+    setTimeout(() => setCopied((current) => current === what ? null : current), 1500);
+  };
+
   const copyConnection = async () => {
-    if (!connection) return;
+    if (fields.keyPathPending || !connection) return;
     try {
       await copyText(connection);
       flash("user");
@@ -95,76 +143,85 @@ export function HostEditor({ draft, onClose }: { draft: HostDraft; onClose: () =
     }
   };
 
-  /** Address, port, user and password; asks the master password every time. */
   const copyCredentials = async () => {
     setErr(null);
     setNote(null);
-    if (!h.address.trim() || !username) return setErr("Enter the address and choose a login first.");
+    if (fields.keyPathPending || !h.address.trim() || !username || !auth) return;
     const master = await askText({ title: "Copy credentials", label: "Master password (asked every time)", value: "", confirmLabel: "Copy", secret: true, exact: true });
     if (!master) return;
     try {
-      const kind: AuthKind = identSel === NEW ? auth : (effective?.auth ?? "password");
-      const saved = await api.identityRevealPassword(identSel === NEW ? null : (effective?.id ?? null), master);
-      const password = identSel === NEW ? (kind === "password" && secret ? secret : null) : saved;
-      const text = credentialsText({
-        address: h.address.trim(),
-        port: h.port,
-        username,
-        auth: kind,
-        password,
-        keyPath: identSel === NEW ? (kind === "key_file" ? keyPath.trim() : null) : (effective?.key_path ?? null),
-      });
+      const savedId = auth === "password" && !secrets.password && source?.auth === "password" ? source.id : null;
+      const savedPassword = await api.identityRevealPassword(savedId, master);
+      const password = secrets.password ?? savedPassword;
+      const text = credentialsText({ address: h.address.trim(), port: h.port, username, auth, password, keyPath });
       await copyText(text);
       flash("all");
       if (password) {
         setNote("Copied with the password. The clipboard is emptied in 30 seconds.");
-        // Empty it later, unless something else was copied meanwhile.
         setTimeout(() => {
           void readClipboard()
             .then((now) => (now === text ? copyText("") : undefined))
             .catch(() => {});
         }, CLEAR_AFTER_MS);
-      } else setNote("Copied (no saved password for this login).");
+      } else setNote("Copied without a password.");
     } catch (e) {
       setErr(e instanceof Error ? e.message : asCoreError(e).message);
     }
   };
-  const set = <K extends keyof Host>(k: K, v: Host[K]) => setH((x) => ({ ...x, [k]: v }));
 
   const save = async (connect: boolean) => {
     setErr(null);
+    if (fields.keyPathPending) return;
     if (!h.name.trim() || !h.address.trim()) return setErr("Name and address are required.");
+    if (login.mode === "saved" && !source) return setErr("Choose a saved identity.");
+    const keepsExistingInheritance = draft.host && !initial.identity_id && h.group_id === initial.group_id;
+    if (login.mode === "group" && !source && !keepsExistingInheritance) {
+      return setErr("Choose a group with a default login or choose another login source.");
+    }
+    if (editMetadata && (!source || changedLogin)) {
+      if (!username) return setErr("Username is required.");
+      if (auth === "key_file" && !keyPath) return setErr("Private key path is required.");
+    }
     setBusy(true);
     try {
-      let identityId: string | null = identSel === INHERIT ? null : identSel;
-      if (identSel === NEW) {
-        if (!newUser.trim()) throw new Error("Username is required.");
-        if (auth === "key_file" && !keyPath.trim()) throw new Error("Private key path is required.");
-        const ident = emptyIdentity();
-        ident.name = `${newUser.trim()}@${h.name.trim()}`;
-        ident.username = newUser.trim();
-        ident.auth = auth;
-        ident.key_path = auth === "key_file" ? keyPath.trim() : null;
-        const saved = await saveIdentity(ident, {
-          password: auth === "password" && secret ? secret : undefined,
-          key: auth === "key_in_vault" && secret ? secret : undefined,
-          passphrase: auth !== "password" && passphrase ? passphrase : undefined,
-          sudo: sudo || undefined,
-        });
-        identityId = saved.id;
-      } else if (selected && (secret || sudo)) {
-        await saveIdentity(selected, {
-          ...(secret ? (selected.auth === "password" ? { password: secret } : { passphrase: secret }) : {}),
-          ...(sudo ? { sudo } : {}),
-        });
-      }
-      const saved = await saveHost({
+      const host = {
         ...h,
         name: h.name.trim(),
         address: h.address.trim(),
-        identity_id: identityId,
-        tags: tags.split(",").map((t) => t.trim()).filter(Boolean),
-      });
+        identity_id: directId,
+        tags: tags.split(",").map((tag) => tag.trim()).filter(Boolean),
+      };
+      let saved: Host;
+      if (source && login.mode === "server" && (copy || reuse)) {
+        const name = identityName(username, host.name, useHosts.getState().identities);
+        const identity = changedLogin ? { ...source, username, auth: fields.auth, key_path: keyPath } : source;
+        saved = await saveHostLogin(host, source, { ...identity, id: "", name }, secrets, true, false, !reuse);
+      } else if (login.mode === "server" && !source) {
+        const name = identityName(username, host.name, useHosts.getState().identities);
+        const identity = { ...emptyIdentity(), name, username, auth: fields.auth, key_path: keyPath };
+        saved = await saveHostLogin(host, null, identity, secrets, false, false, !reuse);
+      } else if (login.mode === "group" || !source) {
+        saved = !draft.host && login.mode === "group" ? await saveHost(host, true) : await saveHost(host);
+      } else {
+        let allowShared = false;
+        if (changedCredentials || changedLogin) {
+          const { hosts: currentHosts, groups: currentGroups } = useHosts.getState();
+          const shared = login.mode === "saved" || !dedicatedIdentity(initial, source, currentHosts, currentGroups);
+          if (shared && changedLogin) {
+            throw new Error("This login is now shared. Reopen the server to save a separate copy.");
+          }
+          if (shared) {
+            allowShared = await askConfirm({
+              title: `Update “${source.name}”?`,
+              body: "These credential changes apply to every server that uses this saved identity.",
+              confirmLabel: "Update saved identity",
+            });
+            if (!allowShared) return;
+          }
+        }
+        const identity = changedLogin ? { ...source, username, auth: fields.auth, key_path: keyPath } : source;
+        saved = await saveHostLogin(host, source, identity, secrets, false, allowShared);
+      }
       onClose();
       if (connect) openServer(saved.id, saved.start_view, saved.start_folder);
     } catch (e) {
@@ -183,235 +240,136 @@ export function HostEditor({ draft, onClose }: { draft: HostDraft; onClose: () =
     onClose();
   };
 
-  const hasChanges = h !== initial || tags !== initial.tags.join(", ") || identSel !== (initial.identity_id ?? INHERIT) || !!secret || !!sudo;
-  if (setup && effective) {
-    return <PasswordlessSetup host={initial} identity={effective} onClose={(saved) => saved ? onClose() : setSetup(false)}
+  if (setup && source) {
+    return <PasswordlessSetup host={initial} identity={source} onClose={(saved) => saved ? onClose() : setSetup(false)}
       onDone={(id) => {
-        setIdentSel(id);
-        setH(useHosts.getState().hostById(initial.id) ?? initial);
+        const state = useHosts.getState();
+        const savedHost = state.hostById(initial.id) ?? initial;
+        const savedIdentity = state.identities.find((identity) => identity.id === id) ?? null;
+        setInitial(savedHost);
+        setH(savedHost);
+        if (savedIdentity && !isPrivateLogin(savedIdentity.id)) choose({ mode: "saved", source: savedIdentity });
+        else choose({ mode: "server", source: savedIdentity, copy: false });
         setSetup(false);
         setNote("Key login verified and saved. Copy connection to use it in your terminal.");
       }} />;
   }
 
+  const close = () => { if (!busy) onClose(); };
+
   return (
     <Modal
       title={draft.host ? `Edit ${draft.host.name}` : "New host"}
-      onClose={onClose}
+      onClose={close}
       width={620}
       footer={
         <>
-          {draft.host && (
-            <Button variant="danger" className="mr-auto" onClick={remove}>
-              Delete
-            </Button>
-          )}
-          <Button variant="ghost" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button onClick={() => save(false)} disabled={busy}>
-            Save
-          </Button>
-          <Button variant="primary" onClick={() => save(true)} disabled={busy}>
-            Save & open
-          </Button>
+          {draft.host && <Button variant="danger" className="mr-auto" disabled={busy} onClick={() => void remove()}>Delete</Button>}
+          <Button variant="ghost" disabled={busy} onClick={close}>Cancel</Button>
+          <Button disabled={busy || fields.keyPathPending} onClick={() => void save(false)}>Save</Button>
+          <Button variant="primary" disabled={busy || fields.keyPathPending} onClick={() => void save(true)}>Save & open</Button>
         </>
       }
     >
-      <div className="grid grid-cols-[2fr_3fr_80px] gap-3">
-        <Field label="Name">
-          <TextInput autoFocus value={h.name} onChange={(e) => set("name", e.target.value)} placeholder="prod-api-01" />
-        </Field>
-        <Field label="Address">
-          <TextInput mono value={h.address} onChange={(e) => set("address", e.target.value)} placeholder="203.0.113.10" />
-        </Field>
-        <Field label="Port">
-          <TextInput mono value={h.port} onChange={(e) => set("port", Number(e.target.value.replace(/\D/g, "")) || 22)} />
-        </Field>
-      </div>
-      <div className="grid grid-cols-3 gap-3">
-        <Field label="Group">
-          <Select value={h.group_id ?? ""} onChange={(e) => set("group_id", e.target.value || null)}>
-            <option value="">No group</option>
-            {groups.map((g) => (
-              <option key={g.id} value={g.id}>
-                {g.name}
-              </option>
-            ))}
-          </Select>
-        </Field>
-        <Field label="Environment">
-          <Select value={h.env_label} onChange={(e) => set("env_label", e.target.value as EnvLabel)}>
-            {(["none", "prod", "staging", "dev", "lab", "client"] as EnvLabel[]).map((x) => (
-              <option key={x} value={x}>
-                {x === "none" ? "None" : x.toUpperCase()}
-              </option>
-            ))}
-          </Select>
-        </Field>
-        <Field label="Tags" hint="comma separated">
-          <TextInput value={tags} onChange={(e) => setTags(e.target.value)} placeholder="laravel, docker" />
-        </Field>
-      </div>
-
-      <section className="flex flex-col gap-3 rounded-xl border border-line bg-bg p-4">
-        <div className="flex items-center gap-1.5">
-          <h3 className="m-0 mr-auto text-xs font-semibold tracking-wider text-muted uppercase">Login</h3>
-          <Button
-            type="button"
-            className="h-7 px-2.5 text-xs"
-            disabled={!connection}
-            onClick={() => void copyConnection()}
-            title={connection ? `Copy “${connection}”` : "Enter the address and choose a login first"}
-          >
-            {copied === "user" ? <Check size={13} className="text-ok" /> : <Copy size={13} />} {copied === "user" ? "Copied" : "Copy connection"}
-          </Button>
-          <Button
-            type="button"
-            className="h-7 px-2.5 text-xs"
-            disabled={!username || !h.address.trim()}
-            onClick={() => void copyCredentials()}
-            title="Copy address, port, username and password (asks your master password)"
-          >
-            {copied === "all" ? <Check size={13} className="text-ok" /> : <KeyRound size={13} />} {copied === "all" ? "Copied" : "Copy credentials"}
-          </Button>
+      <fieldset disabled={busy} className="flex min-w-0 flex-col gap-4">
+        <div className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)_80px] gap-3">
+          <Field label="Name">
+            <TextInput autoFocus className="min-w-0" value={h.name} onChange={(e) => set("name", e.target.value)} placeholder="prod-api-01" />
+          </Field>
+          <Field label="Address">
+            <TextInput mono className="min-w-0" value={h.address} onChange={(e) => set("address", e.target.value)} placeholder="203.0.113.10" />
+          </Field>
+          <Field label="Port">
+            <TextInput mono inputMode="numeric" value={h.port} onChange={(e) => set("port", Number(e.target.value.replace(/\D/g, "")) || 22)} />
+          </Field>
         </div>
-        {note && <p className="m-0 text-xs text-muted">{note}</p>}
-        <Field label="Identity">
-          <Select value={identSel} onChange={(e) => { setIdentSel(e.target.value); setSecret(""); setSudo(""); }}>
-            <option value={INHERIT}>{groupIdentity ? `Inherit from group (${groupIdentity.name})` : "Inherit from group (none set)"}</option>
-            {identities.map((i) => (
-              <option key={i.id} value={i.id}>
-                {i.name} — {i.username}
-              </option>
-            ))}
-            <option value={NEW}>+ New identity…</option>
-          </Select>
-        </Field>
+        <div className="grid grid-cols-3 gap-3">
+          <Field label="Group">
+            <Select className="min-w-0" value={h.group_id ?? ""} onChange={(e) => {
+              set("group_id", e.target.value || null);
+              if (login.mode === "group") choose({ mode: "group" });
+            }}>
+              <option value="">No group</option>
+              {groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
+            </Select>
+          </Field>
+          <Field label="Environment">
+            <Select value={h.env_label} onChange={(e) => set("env_label", e.target.value as EnvLabel)}>
+              {(["none", "prod", "staging", "dev", "lab", "client"] as const).map((env) => (
+                <option key={env} value={env}>{env === "none" ? "None" : env.toUpperCase()}</option>
+              ))}
+            </Select>
+          </Field>
+          <Field label="Tags" hint="comma separated">
+            <TextInput className="min-w-0" value={tags} onChange={(e) => setTags(e.target.value)} placeholder="laravel, docker" />
+          </Field>
+        </div>
 
-        {identSel === NEW && (
-          <>
-            <div className="grid grid-cols-2 gap-3">
-              <Field label="Username">
-                <TextInput mono value={newUser} onChange={(e) => setNewUser(e.target.value)} placeholder="deploy" />
-              </Field>
-              <Field label="Authentication">
-                <Select value={auth} onChange={(e) => { setAuth(e.target.value as AuthKind); setSecret(""); setPassphrase(""); }}>
-                  <option value="password">Password</option>
-                  <option value="key_file">Key file on this computer</option>
-                  <option value="key_in_vault">Paste private key (stored in vault)</option>
-                </Select>
-              </Field>
+        <section aria-label="Server login" className="flex min-w-0 flex-col gap-2 rounded-lg border border-line bg-bg p-3">
+          <LoginTabs mode={login.mode} onChange={chooseMode} actions={<>
+            <button type="button" disabled={fields.keyPathPending || !connection} onClick={() => void copyConnection()} title={connection ? `Copy “${connection}”` : "Enter the address and choose a login first"}>
+              {copied === "user" ? <Check size={13} className="text-ok" /> : <Copy size={13} />} {copied === "user" ? "Copied" : "Copy connection"}
+            </button>
+            <button type="button" disabled={fields.keyPathPending || !username || !h.address.trim()} onClick={() => void copyCredentials()} title="Copy address, port, username and password (asks for your master password)">
+              {copied === "all" ? <Check size={13} className="text-ok" /> : <KeyRound size={13} />} {copied === "all" ? "Copied" : "Copy credentials"}
+            </button>
+          </>}>
+            {note && <p role="status" className="m-0 text-xs text-muted">{note}</p>}
+            {login.mode === "server" && (
+              <p className="m-0 text-xs text-muted">
+                {copy
+                  ? `Copying ${source?.name} · ${source?.username}. Saving keeps the source username and authentication method.`
+                  : "Login for this server only."}
+              </p>
+            )}
+            {login.mode === "group" && (
+              <p className="m-0 text-xs text-muted">
+                {source ? `Uses ${source.name} · ${source.username}` : h.group_id
+                  ? "This group has no default login. Choose another group or use This server."
+                  : "Choose a group to inherit its login."}
+              </p>
+            )}
+            {login.mode === "saved" && (
+              <>
+                <SavedIdentityPicker identities={identities} selectedId={directId}
+                  onSelect={(identity) => { if (identity.id !== directId) choose({ mode: "saved", source: identity }); }} />
+                {affectedServers.length > 0 && (
+                  <p className="m-0 text-xs text-warn">
+                    Changing this login also affects {affectedServers.map((host) => host.name).join(", ")}.
+                  </p>
+                )}
+              </>
+            )}
+            {source?.auth === "key_file" && (login.mode === "saved" || copy) && (
+              <p className="m-0 break-all font-mono text-xs text-muted">{source.key_path}</p>
+            )}
+            {(login.mode === "server" || (login.mode === "saved" && source)) && (
+              <LoginFields draft={fields} identity={source} editMetadata={editMetadata} shared={login.mode === "saved"} onChange={setFields}>
+                {login.mode === "server" && (
+                  <label className="host-login-check">
+                    <input type="checkbox" checked={reuse} onChange={(e) => setReuse(e.target.checked)} />
+                    Save as a reusable identity
+                  </label>
+                )}
+              </LoginFields>
+            )}
+            {source && login.mode !== "server" && !isPrivateLogin(source.id) && (
+              <Button type="button" className="h-7 self-start px-2 text-xs" onClick={() => separateCopy(source)}>Use a separate copy</Button>
+            )}
+          </LoginTabs>
+          {draft.host && !copy && source?.auth === "password" && (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button type="button" disabled={hasChanges} onClick={() => setSetup(true)}>
+                <KeyRound size={14} /> Set up passwordless login
+              </Button>
+              {hasChanges && <p className="m-0 text-xs text-muted">Save your changes before setup.</p>}
             </div>
-            {auth === "password" && (
-              <Field label="Password" hint="Encrypted in your vault.">
-                <TextInput type="password" value={secret} onChange={(e) => setSecret(e.target.value)} />
-              </Field>
-            )}
-            {auth === "key_file" && (
-              <Field label="Private key path">
-                <TextInput mono value={keyPath} onChange={(e) => setKeyPath(e.target.value)} />
-              </Field>
-            )}
-            {auth === "key_in_vault" && (
-              <Field label="Private key (OpenSSH / PEM)">
-                <textarea
-                  rows={4}
-                  value={secret}
-                  onChange={(e) => setSecret(e.target.value)}
-                  className="rounded-lg border border-line bg-panel p-3 font-mono text-xs outline-none focus:border-accent-line"
-                  placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
-                />
-              </Field>
-            )}
-            {auth !== "password" && (
-              <Field label="Key passphrase" hint="Leave empty if the key has none.">
-                <TextInput type="password" value={passphrase} onChange={(e) => setPassphrase(e.target.value)} />
-              </Field>
-            )}
-          </>
-        )}
+          )}
+        </section>
 
-        {draft.host && effective?.auth === "password" && (
-          <div>
-            <Button disabled={busy || hasChanges}
-              onClick={() => setSetup(true)}>
-              <KeyRound size={14} /> Set up passwordless login
-            </Button>
-            {hasChanges && (
-              <p className="mt-2 text-xs text-muted">Save your changes and reopen this server before setup.</p>
-            )}
-          </div>
-        )}
-        {selected?.auth === "key_file" && <p className="m-0 break-all font-mono text-xs text-muted">{selected.key_path}</p>}
-        {selected && (
-          <Field
-            label={selected.auth === "password" ? "Change password (optional)" : "Change key passphrase (optional)"}
-            hint={`Shared by every host using “${selected.name}”.`}
-          >
-            <TextInput type="password" value={secret} onChange={(e) => setSecret(e.target.value)} placeholder="unchanged" />
-          </Field>
-        )}
-        {identSel !== INHERIT && (
-          <Field
-            label={selected?.has_sudo ? "sudo password (saved — type to change)" : "sudo password (optional)"}
-            hint="Lets the terminal offer “Fill sudo password” at a [sudo] prompt. Typed into the server directly — never shown."
-          >
-            <TextInput type="password" value={sudo} onChange={(e) => setSudo(e.target.value)} placeholder={selected?.has_sudo ? "unchanged" : ""} />
-          </Field>
-        )}
-      </section>
-
-      <div className="grid grid-cols-3 gap-3">
-        <Field label="Terminal theme" hint="e.g. a red theme for PROD">
-          <Select value={h.theme ?? ""} onChange={(e) => set("theme", e.target.value || null)}>
-            <option value="">Default (Settings)</option>
-            {themeNames.map((n) => (
-              <option key={n} value={n}>
-                {n}
-              </option>
-            ))}
-          </Select>
-        </Field>
-        <Field label="Start folder">
-          <TextInput mono value={h.start_folder ?? ""} onChange={(e) => set("start_folder", e.target.value || null)} placeholder="/var/www/shop" />
-        </Field>
-        <Field label="Start view">
-          <Select value={h.start_view} onChange={(e) => set("start_view", e.target.value as Host["start_view"])}>
-            <option value="terminal">Terminal</option>
-            <option value="overview">Overview</option>
-          </Select>
-        </Field>
-      </div>
-      <div className="grid grid-cols-2 items-center gap-3">
-        <Field label="New terminals" hint="Closing a tmux tab leaves its work running on the server">
-          <Select value={h.terminal_mode} onChange={(e) => set("terminal_mode", e.target.value as Host["terminal_mode"])}>
-            <option value="automatic">Automatic · prefer tmux</option>
-            <option value="persistent">Persistent · require tmux</option>
-            <option value="standard">Standard SSH</option>
-          </Select>
-        </Field>
-        <label className="flex items-center gap-2">
-          <input type="checkbox" checked={h.restore_terminals} onChange={(e) => set("restore_terminals", e.target.checked)} className="accent-accent" />
-          Restore terminals with server tabs
-        </label>
-      </div>
-      <div className="flex flex-wrap gap-5">
-        <label className="flex items-center gap-2">
-          <input type="checkbox" checked={h.auto_reconnect} onChange={(e) => set("auto_reconnect", e.target.checked)} className="accent-accent" />
-          Auto-reconnect
-        </label>
-        <label className="flex items-center gap-2" title="Save this server's terminal output to Settings › Session logs">
-          <input type="checkbox" checked={h.log_session} onChange={(e) => set("log_session", e.target.checked)} className="accent-accent" />
-          Log sessions
-        </label>
-        <label className="flex items-center gap-2">
-          Keep-alive
-          <TextInput mono className="h-7 w-16" value={h.keepalive_s} onChange={(e) => set("keepalive_s", Number(e.target.value.replace(/\D/g, "")) || 30)} />s
-        </label>
-      </div>
-      <RefreshFields value={h.refresh} onChange={(v) => set("refresh", v)} parentGroupId={h.group_id} />
-      {err && <div className="rounded-lg border border-[#5A2D33] bg-[#33232A] px-3 py-2 text-prod-fg">{err}</div>}
+        <HostEditorOptions host={h} onChange={set} />
+        {err && <div role="alert" className="rounded-lg border border-[#5A2D33] bg-[#33232A] px-3 py-2 text-prod-fg">{err}</div>}
+      </fieldset>
     </Modal>
   );
 }

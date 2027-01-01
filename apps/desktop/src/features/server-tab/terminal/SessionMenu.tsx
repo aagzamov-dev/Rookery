@@ -29,7 +29,7 @@ export function SessionMenu({ hostId }: { hostId: string }) {
         label="Terminal options"
         aria-haspopup="menu"
         disabled={!available}
-        className="h-7 w-5 shrink-0"
+        className="h-7! w-5! shrink-0"
         onClick={menu.below([
           { label: "New tmux session", onClick: () => useTabs.getState().addTerminal(hostId, { mode: "persistent", cwd }) },
           { label: "New standard SSH terminal", onClick: () => useTabs.getState().addTerminal(hostId, { mode: "standard", cwd }) },
@@ -41,7 +41,7 @@ export function SessionMenu({ hostId }: { hostId: string }) {
       </IconButton>
       {menu.node}
       <Button
-        className="h-7 shrink-0 px-2 text-xs"
+        className="h-7! shrink-0 px-2! text-xs!"
         title="Manage tmux sessions"
         aria-label="tmux"
         aria-haspopup="dialog"

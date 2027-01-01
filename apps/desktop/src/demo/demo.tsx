@@ -149,7 +149,15 @@ const tabs = useTabs.getState();
 const api01 = "h-api01";
 switch (scene) {
   case "files":
-    tabs.openServer(api01, "files");
+    tabs.openServer("h-stg-web", "files");
+    for (let i = 0; i < 80; i++) {
+      const file = document.querySelector<HTMLElement>('span[title="deploy.sh"]');
+      if (file) {
+        file.click();
+        break;
+      }
+      await wait(50);
+    }
     break;
   case "terminal":
     tabs.openServer("h-stg-web", "terminal");
@@ -190,7 +198,7 @@ switch (scene) {
     tabs.openServer("h-stg-web", "terminal");
     useTabs.setState((s) => ({ tabs: [...s.tabs, { id: "db:demo", kind: "db", target: { kind: "saved", id: "c-shop" }, title: "shop prod" }], activeTabId: "db:demo" }));
     let row: HTMLElement | null = null;
-    for (let i = 0; i < 80 && !(row = [...document.querySelectorAll<HTMLElement>("[data-sql-key=\"db:demo\"] [role=button]")].find((e) => e.textContent?.startsWith("orders")) ?? null); i++) await wait(50);
+    for (let i = 0; i < 80 && !(row = [...document.querySelectorAll<HTMLElement>("[data-sql-key=\"db:demo\"] button")].find((e) => e.textContent?.startsWith("orders")) ?? null); i++) await wait(50);
     row?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
     await wait(400);
     if (scene === "sql-structure") {
@@ -198,7 +206,7 @@ switch (scene) {
     } else {
       for (let i = 0; i < 40 && !document.querySelector("[aria-label=\"Search rows\"]"); i++) await wait(50);
       [...document.querySelectorAll<HTMLButtonElement>("[aria-label=\"Show row details\"]")][0]?.click();
-      const cell = [...document.querySelectorAll<HTMLElement>("[data-sql-key=\"db:demo\"] .truncate")].find((e) => e.textContent === "92309");
+      const cell = [...document.querySelectorAll<HTMLElement>("[data-sql-key=\"db:demo\"] [role=gridcell]")].find((e) => e.textContent === "92309");
       cell?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
     }
     break;

@@ -59,6 +59,19 @@ async function query(element: HTMLElement, value: string) {
   });
 }
 
+it("names the compact options and uses the selected match mode", async () => {
+  await withSearch(async (element) => {
+    const matchCase = element.querySelector<HTMLButtonElement>('button[aria-label="Match case"]');
+    expect(matchCase?.title).toBe("Match case");
+    expect(matchCase?.textContent).toBe("");
+    await act(async () => matchCase!.click());
+    expect(matchCase?.getAttribute("aria-pressed")).toBe("true");
+    await query(element, "needle");
+    await tick();
+    expect(ipc.searchRun).toHaveBeenLastCalledWith(expect.objectContaining({ case_sensitive: true }));
+  });
+});
+
 it("opens the matching line in a grouped file and updates results with the selected search mode", async () => {
   const setView = vi.spyOn(useTabs.getState(), "setView");
   await withSearch(async (element) => {

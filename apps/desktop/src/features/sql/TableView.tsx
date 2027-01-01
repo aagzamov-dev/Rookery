@@ -561,7 +561,7 @@ function DataPane(p: Props & {
 
   return (
     <div className="absolute inset-0 flex flex-col" style={{ display: p.visible ? "flex" : "none" }}>
-      <div className="flex min-h-10 flex-wrap items-center gap-2 border-b border-line bg-term px-2 py-1">
+      <div className="flex min-h-10 flex-wrap items-center gap-1.5 border-b border-line bg-term px-2 py-1">
         <label className="flex h-7 w-56 items-center gap-1.5 rounded-md border border-line bg-bg px-2 text-muted focus-within:border-accent-line">
           <Search size={12} />
           <input value={search} onChange={(e) => e.target.value ? setSearch(e.target.value) : clearSearch()} placeholder="Search text columns" aria-label="Search rows" className="min-w-0 flex-1 bg-transparent text-xs text-text outline-none" />
@@ -572,7 +572,7 @@ function DataPane(p: Props & {
           )}
         </label>
         <Button className="h-7 px-2 text-xs" onClick={() => setEditor({ index: null, f: { column: names[order[0]] ?? filterColumns[0] ?? "", op: "contains", value: "" } })} disabled={!filterColumns.length} aria-expanded={!!editor}>
-          <Plus size={12} /> Add filter
+          <Plus size={12} /> Filter
         </Button>
         <Button className={clsx("h-7 px-2 font-mono text-xs", (showWhere || where) && "border-accent-line bg-accent-bg")} onClick={() => setShowWhere((x) => !x)} aria-expanded={showWhere} title="Write the condition yourself (what comes after WHERE)">
           WHERE
@@ -911,8 +911,8 @@ function StructurePane({
     </button>
   );
   return (
-    <div className="absolute inset-0 overflow-auto px-4 py-3 text-[12.5px]">
-      <div className="mb-3 flex flex-wrap items-center gap-2">
+    <div className="absolute inset-0 overflow-auto px-3 py-2 text-[12.5px]">
+      <div className="mb-2 flex flex-wrap items-center gap-2">
         <span className="text-[15px] font-semibold">{table}</span>
         {detail && <span className="rounded bg-panel2 px-1.5 py-0.5 text-[11px] text-muted uppercase">{detail.kind}</span>}
         {detail?.rows_est != null && <span className="text-xs text-muted">~{detail.rows_est.toLocaleString()} rows</span>}
@@ -1050,7 +1050,7 @@ function StructurePane({
 
 function Section({ title, right, children }: { title: string; right?: React.ReactNode; children: React.ReactNode }) {
   return (
-    <section className="mb-4 overflow-hidden rounded-xl border border-line bg-term">
+    <section className="mb-3 overflow-hidden rounded-xl border border-line bg-term">
       <div className="flex items-center gap-2 border-b border-line bg-panel px-3 py-1.5 text-xs font-semibold text-muted">
         {title}
         {right && <span className="ml-auto">{right}</span>}

@@ -97,24 +97,36 @@ it("leaves cached rows visible while disabling actions that use the disconnected
     expect(element.querySelector<HTMLButtonElement>('[aria-label="New"]')?.disabled).toBe(true);
     expect(element.querySelector<HTMLButtonElement>('button[aria-label="Actions for logs"]')?.disabled).toBe(false);
     expect(row(element, "logs").querySelector('svg')).toBeTruthy();
+    await act(async () => row(element, "app.ts").click());
+    const actions = element.querySelector('[role="group"][aria-label="Actions for app.ts"]')!;
+    expect(actions.querySelector<HTMLButtonElement>('[aria-label="Download app.ts"]')?.disabled).toBe(true);
+    expect(actions.querySelector<HTMLButtonElement>('[aria-label="Edit app.ts"]')?.disabled).toBe(true);
   }, { disconnected: true });
 });
 
-it("allows toggle selection in the compact local panel", async () => {
+it("puts single and bulk selection actions beside Show hidden in the compact local panel", async () => {
   await withBrowser(async (element) => {
     expect(element.querySelector('[role="columnheader"]')).toBeNull();
     expect(element.querySelector('button[aria-label="Upload"]')).toBeNull();
     const grid = element.querySelector('[role="grid"]')!;
     const footer = grid.nextElementSibling as HTMLElement;
-    const height = footer.style.height;
-    expect(height).not.toBe("");
+    const folderActions = element.querySelector('[aria-label="Show hidden files"]')?.closest('[role="group"]');
+    const selectionSlot = folderActions?.nextElementSibling;
+    expect(selectionSlot?.textContent).toContain("Select a file or folder");
     await act(async () => row(element, "logs").click());
     const actions = element.querySelector('[role="group"][aria-label="Actions for logs"]')!;
-    expect(footer.contains(actions)).toBe(true);
-    expect(footer.style.height).toBe(height);
+    expect(actions.parentElement).toBe(selectionSlot);
+    expect(actions.querySelector('button[aria-label="Open logs"]')).toBeTruthy();
+    expect(footer.textContent).toContain("3 items");
     const toggle = (name: string) => row(element, name).dispatchEvent(new MouseEvent("click", { ctrlKey: true, bubbles: true }));
     await act(async () => toggle("app.ts"));
     expect(element.querySelectorAll('[aria-selected="true"]')).toHaveLength(2);
+    const bulkActions = element.querySelector('[role="group"][aria-label="Actions for 2 selected items"]')!;
+    expect(bulkActions.parentElement).toBe(selectionSlot);
+    const bulkMenu = bulkActions.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!;
+    await act(async () => bulkMenu.click());
+    expect(document.querySelector('[role="menu"]')?.textContent).toContain("Copy paths");
+    await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
     await act(async () => toggle("logs"));
     expect(element.querySelector('[role="group"][aria-label="Actions for app.ts"]')?.textContent).toContain("app.ts");
   }, { variant: "panel" });

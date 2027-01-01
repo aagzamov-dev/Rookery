@@ -113,6 +113,16 @@ async function textInput(selector: string, value: string) {
   });
 }
 
+it("opens the filter editor from the compact Filter action and toggles row details independently", async () => {
+  await render();
+  await finish(0, [["1", "Ada"]]);
+  await click("Filter");
+  expect(host.querySelector('[aria-label="Add filter"]')).toBeTruthy();
+  await click("Show row details");
+  await click("Close row details");
+  expect(host.querySelector('[aria-label="Show row details"]')).toBeTruthy();
+});
+
 it("waits for metadata before starting a page on the same database session", async () => {
   let resolveDetail!: (value: TableDetail) => void;
   const invoke = ipc.invoke.getMockImplementation()!;

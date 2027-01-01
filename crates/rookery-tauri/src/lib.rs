@@ -158,6 +158,7 @@ pub fn run() {
             commands::group_delete,
             commands::hosts_list,
             commands::host_save,
+            commands::host_login_save,
             commands::system_keys,
             commands::setup_passwordless,
             commands::host_delete,

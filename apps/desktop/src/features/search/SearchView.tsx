@@ -258,12 +258,12 @@ export function SearchView({ hostId, visible }: { hostId: string; visible: boole
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg">
-      <div className="flex flex-none flex-col gap-2 border-b border-line bg-panel px-3 py-2.5">
+      <div className="flex flex-none flex-col gap-2 border-b border-line bg-panel p-3">
         <div className="flex flex-wrap items-center gap-2">
           <div role="group" aria-label="Search mode" className="flex flex-none rounded-md border border-line p-0.5 text-xs">
             {(["content", "names"] as const).map((m) => (
-              <button key={m} aria-pressed={prefs.mode === m} onClick={() => setPrefs({ mode: m })} className={clsx("h-7 rounded px-2", prefs.mode === m ? "bg-accent-bg text-text" : "text-muted hover:text-text")}>
-                {m === "content" ? "File contents" : "File names"}
+              <button type="button" key={m} aria-label={m === "content" ? "File contents" : "File names"} aria-pressed={prefs.mode === m} onClick={() => setPrefs({ mode: m })} className={clsx("h-6 rounded px-2", prefs.mode === m ? "bg-accent-bg text-text" : "text-muted hover:text-text")}>
+                {m === "content" ? "Contents" : "File names"}
               </button>
             ))}
           </div>
@@ -278,23 +278,21 @@ export function SearchView({ hostId, visible }: { hostId: string; visible: boole
                 else if (e.key === "Enter") searchAgain();
               }}
               placeholder={folders ? "Name or pattern, e.g. config-*" : names ? "Name or pattern, e.g. *.conf" : "Text to find in files"}
-              className="w-full pl-8"
+              className="h-8 w-full pl-8"
               mono
             />
           </div>
-          <Toggle label="Match case" on={prefs.caseSensitive} onClick={() => setPrefs({ caseSensitive: !prefs.caseSensitive })}>
-            <CaseSensitive size={15} />
-          </Toggle>
-          {!names && (
-            <>
-              <Toggle label="Whole words" on={prefs.wholeWord} onClick={() => setPrefs({ wholeWord: !prefs.wholeWord })}>
-                <WholeWord size={15} />
-              </Toggle>
-              <Toggle label="Regex" title="Regular expression (extended)" on={prefs.regex} onClick={() => setPrefs({ regex: !prefs.regex })}>
-                <Regex size={15} />
-              </Toggle>
-            </>
-          )}
+          <div role="group" aria-label="Search options" className="flex flex-none items-center gap-1">
+            <Toggle label="Match case" on={prefs.caseSensitive} onClick={() => setPrefs({ caseSensitive: !prefs.caseSensitive })}>
+              <CaseSensitive size={15} aria-hidden />
+            </Toggle>
+            <Toggle label="Whole words" disabled={names} on={!names && prefs.wholeWord} onClick={() => setPrefs({ wholeWord: !prefs.wholeWord })}>
+              <WholeWord size={15} aria-hidden />
+            </Toggle>
+            <Toggle label="Regex" title="Regular expression (extended)" disabled={names} on={!names && prefs.regex} onClick={() => setPrefs({ regex: !prefs.regex })}>
+              <Regex size={15} aria-hidden />
+            </Toggle>
+          </div>
         </div>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs">
           <label className="flex min-w-0 flex-[2_1_260px] items-center gap-1.5">
@@ -328,22 +326,21 @@ export function SearchView({ hostId, visible }: { hostId: string; visible: boole
               ))}
             </Select>
           </label>
+          <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
+            {status?.kind === "running" && <Loader2 size={13} className="animate-spin motion-reduce:animate-none" aria-hidden />}
+            <span role="status">
+              {typeof request === "string" ? (query.trim() ? request : null)
+                : status?.kind === "waiting" ? "Waiting to search…"
+                  : status?.kind === "running" ? "Searching…"
+                    : status?.kind === "cancelled" ? "Search cancelled"
+                      : status?.kind === "failed" ? "Search failed"
+                        : result ? summary(result.data, groups.length, result.request) : null}
+            </span>
+            {busy && <button onClick={cancel} className="h-6 rounded px-2 text-accent hover:bg-panel2">Cancel</button>}
+            {status?.kind === "cancelled" && <button onClick={searchAgain} className="h-6 rounded px-2 text-accent hover:bg-panel2">Search again</button>}
+            {status?.kind === "failed" && <button onClick={searchAgain} className="h-6 rounded px-2 text-accent hover:bg-panel2">Retry</button>}
+          </div>
         </div>
-      </div>
-
-      <div className="flex flex-none items-center gap-2 border-b border-line bg-panel px-3 py-1.5 text-xs text-muted">
-        {status?.kind === "running" && <Loader2 size={13} className="animate-spin motion-reduce:animate-none" aria-hidden />}
-        <span role="status" className="min-w-0 flex-1">
-          {typeof request === "string" ? (query.trim() ? request : names ? "Enter a name or file pattern to search" : "Enter text to search inside files")
-            : status?.kind === "waiting" ? "Waiting to search…"
-              : status?.kind === "running" ? "Searching…"
-                : status?.kind === "cancelled" ? "Search cancelled"
-                  : status?.kind === "failed" ? "Search failed"
-                    : result ? summary(result.data, groups.length, result.request) : null}
-        </span>
-        {busy && <button onClick={cancel} className="h-6 rounded px-2 text-accent hover:bg-panel2">Cancel</button>}
-        {status?.kind === "cancelled" && <button onClick={searchAgain} className="h-6 rounded px-2 text-accent hover:bg-panel2">Search again</button>}
-        {status?.kind === "failed" && <button onClick={searchAgain} className="h-6 rounded px-2 text-accent hover:bg-panel2">Retry</button>}
       </div>
       {(openError || status?.kind === "failed") && (
         <div role="alert" className="flex items-start gap-2 border-b border-bad/30 bg-bad/10 px-3 py-2 text-xs text-bad">
@@ -456,16 +453,18 @@ function summary(d: SearchResult, files: number, request: SearchRequest): string
   return `${n}${d.truncated ? "+" : ""} match${n === 1 ? "" : "es"} in ${files} file${files === 1 ? "" : "s"}`;
 }
 
-function Toggle({ label, title = label, on, onClick, children }: { label: string; title?: string; on: boolean; onClick: () => void; children: React.ReactNode }) {
+function Toggle({ label, title = label, on, disabled, onClick, children }: { label: string; title?: string; on: boolean; disabled?: boolean; onClick: () => void; children: React.ReactNode }) {
   return (
     <button
+      type="button"
+      aria-label={label}
       aria-pressed={on}
+      disabled={disabled}
       title={title}
       onClick={onClick}
-      className={clsx("flex h-7 flex-none items-center gap-1.5 rounded-md border px-2 text-xs", on ? "border-accent-line bg-accent-bg text-text" : "border-transparent text-muted hover:bg-panel2 hover:text-text")}
+      className={clsx("grid size-7 flex-none place-items-center rounded-md border disabled:opacity-40", on ? "border-accent-line bg-accent-bg text-text" : "border-transparent text-muted enabled:hover:bg-panel2 enabled:hover:text-text")}
     >
       {children}
-      {label}
     </button>
   );
 }

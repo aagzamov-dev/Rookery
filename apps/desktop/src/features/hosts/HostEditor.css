@@ -1,0 +1,117 @@
+.host-login-choice,
+.host-login-copies,
+.host-login-check {
+  display: flex;
+  align-items: center;
+}
+
+.host-login-choice {
+  gap: 1px;
+  padding: 2px;
+  border: 1px solid var(--color-line);
+  border-radius: 6px;
+  background: var(--color-panel);
+}
+
+.host-login-choice button {
+  height: 25px;
+  padding: 0 8px;
+  border-radius: 4px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.host-login-choice button:where(:enabled):hover,
+.host-login-copies button:where(:enabled):hover,
+.host-identity-list button:where(:enabled):hover {
+  color: var(--color-text);
+  background: var(--color-panel2);
+}
+
+.host-login-choice button[aria-selected="true"],
+.host-identity-list button[aria-pressed="true"] {
+  color: var(--color-accent);
+  background: var(--color-accent-bg);
+}
+
+.host-login-copies {
+  margin-left: auto;
+  gap: 4px;
+}
+
+.host-login-copies button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 25px;
+  gap: 4px;
+  padding: 0 5px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.host-identity-search {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 6px;
+  color: var(--color-muted);
+}
+
+.host-identity-search:focus {
+  border-color: var(--color-accent);
+}
+
+.host-identity-list {
+  max-height: 148px;
+  overflow: auto;
+}
+
+.host-identity-list button {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr) 18px;
+  gap: 8px;
+  width: 100%;
+  padding: 8px;
+  border-bottom: 1px solid var(--color-line);
+  text-align: left;
+}
+
+.host-identity-list button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-login-choice button:focus-visible,
+.host-login-copies button:focus-visible,
+.host-identity-list button:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
+}
+
+.host-login-check {
+  gap: 6px;
+  color: var(--color-muted);
+  font-size: 12px;
+}
+
+.host-login-check input {
+  accent-color: var(--color-accent);
+}
+
+html:is([data-spacing="standard"], [data-spacing="spacious"]) {
+  & :is(.host-login-choice, .host-login-copies) button {
+    height: calc(25px + var(--interface-spacing-extra));
+  }
+
+  & .host-identity-search {
+    height: calc(29px + var(--interface-spacing-extra));
+  }
+
+  & .host-identity-list button {
+    padding-block: calc(6px + var(--interface-spacing-half));
+  }
+}

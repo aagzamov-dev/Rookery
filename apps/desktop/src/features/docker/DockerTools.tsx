@@ -11,6 +11,7 @@ import type { LogExportJob } from "../../ipc/bindings/LogExportJob";
 import { useDocker, useDockerImages, useDockerSudo, useImageExports, useImageImports, useLogExports, type ImageImportProgress } from "../../stores/docker";
 import { matchedImportRefs, normalizeRef } from "./images";
 import { useHosts } from "../../stores/hosts";
+import { effectiveIdentityId, identityUsage } from "../hosts/identityUsage";
 import { COMPUTER_ID } from "../local/target";
 import { Button, Field, IconButton, Modal, Select, TextInput } from "../../ui/primitives";
 import { dateInputValue } from "../logs/history";
@@ -20,14 +21,24 @@ import { UploadMetrics, uploadPercent, useUploadPauseLabel } from "../../ui/Uplo
 
 /** Turn auto sudo on (optionally with a password) or off for one server. */
 export function SudoDialog({ hostId, onClose }: { hostId: string; onClose: () => void }) {
-  const host = useHosts((s) => s.hosts.find((h) => h.id === hostId));
+  const hosts = useHosts((s) => s.hosts);
+  const groups = useHosts((s) => s.groups);
+  const host = hosts.find((h) => h.id === hostId);
+  const identityId = host ? effectiveIdentityId(host, groups) : null;
+  const usage = identityId ? identityUsage(identityId, hosts, groups) : null;
+  const shared = !!identityId && (!identityId.startsWith("private-") || !!usage?.groupCount || (usage?.hostCount ?? 0) > 1);
   const state = useDockerSudo((s) => s.byHost[hostId]);
   const [password, setPassword] = useState("");
-  const [savePw, setSavePw] = useState(true);
+  const [saveChoice, setSaveChoice] = useState<{ hostId: string; identityId: string; shared: boolean; save: boolean } | null>(null);
   const [changePassword, setChangePassword] = useState(false);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const savePw = identityId !== null && (
+    saveChoice?.hostId === hostId && saveChoice.identityId === identityId && saveChoice.shared === shared
+      ? saveChoice.save
+      : !shared
+  );
 
   useEffect(() => {
     let current = true;
@@ -40,7 +51,9 @@ export function SudoDialog({ hostId, onClose }: { hostId: string; onClose: () =>
     setBusy(true);
     setErr(null);
     try {
-      await useDockerSudo.getState().set(hostId, enabled, enabled && password ? password : undefined, enabled && savePw && !!password);
+      const newPassword = enabled && password ? password : undefined;
+      const saveToIdentityId = newPassword && savePw ? identityId ?? undefined : undefined;
+      await useDockerSudo.getState().set(hostId, enabled, newPassword, saveToIdentityId);
       // A stopped Docker view (permission error) starts again; running collectors were restarted in the core.
       if (useDocker.getState().byHost[hostId]?.error) useDocker.getState().forget(hostId);
       if (useDockerImages.getState().byHost[hostId]?.error) useDockerImages.getState().forget(hostId);
@@ -102,10 +115,22 @@ export function SudoDialog({ hostId, onClose }: { hostId: string; onClose: () =>
             >
               <TextInput type="password" autoFocus autoComplete="off" value={password} onChange={(e) => setPassword(e.target.value)} />
             </Field>
-            <label className={clsx("flex items-center gap-2 text-xs", !password && "opacity-50")}>
-              <input type="checkbox" disabled={!password} checked={savePw} onChange={(e) => setSavePw(e.target.checked)} />
+            <label className={clsx("flex items-center gap-2 text-xs", (!password || !identityId) && "opacity-50")}>
+              <input
+                type="checkbox"
+                disabled={!password || !identityId}
+                checked={savePw}
+                onChange={(e) => {
+                  if (identityId) setSaveChoice({ hostId, identityId, shared, save: e.target.checked });
+                }}
+              />
               Save the password in the vault for this login
             </label>
+            {shared && (
+              <p className="m-0 text-xs text-warn">
+                Saving changes the sudo password for this shared login. The new password can also be used by other servers using this login.
+              </p>
+            )}
           </>
         )}
         {ready && !showPassword && (

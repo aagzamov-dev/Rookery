@@ -20,3 +20,7 @@ it("selects the same local key in terminal even for a custom filename", () => {
   expect(connectionCommand({ address: "example.com", port: 2222, username: "deploy", keyPath: "~/.ssh/team key" }))
     .toBe("ssh -i '~/.ssh/team key' -p 2222 deploy@example.com");
 });
+
+it("identifies an SSH agent login", () => {
+  expect(credentialsText({ address: "h", port: 22, username: "u", auth: "agent", password: null, keyPath: null })).toContain("Key: SSH agent");
+});

@@ -200,8 +200,134 @@ impl Core {
         })
     }
 
+    /// Save a server and its login together. A copy reads the saved credentials entirely in the vault.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_host_login(
+        &self,
+        mut host: model::Host,
+        source_id: Option<&str>,
+        source_version: Option<i64>,
+        identity: model::Identity,
+        password: Option<&str>,
+        key: Option<&str>,
+        passphrase: Option<&str>,
+        sudo: Option<&str>,
+        copy: bool,
+        allow_shared: bool,
+        private_login: bool,
+    ) -> Result<(model::Host, model::Identity)> {
+        if host.name.trim().is_empty() || host.address.trim().is_empty() {
+            return Err(Error::Other("name and address are required".into()));
+        }
+        if host.port == 0 {
+            return Err(Error::Other("port must be between 1 and 65535".into()));
+        }
+        if source_id.is_none() && (copy || source_version.is_some()) {
+            return Err(Error::Other("a saved login is required".into()));
+        }
+        let updates = [("password", password), ("key", key), ("passphrase", passphrase), ("sudo", sudo)];
+        let has_updates = updates.iter().any(|(_, value)| value.is_some());
+        update_credentials(&self.db, &self.vault, |vault| {
+            let current_host = self.db.current_host_for_edit(&host)?;
+            if let Some(current) = &current_host {
+                host.created_at = current.created_at;
+            }
+            let source = if let Some(id) = source_id {
+                let source = self.db.get_identity(id)?;
+                if Some(source.updated_at) != source_version {
+                    return Err(Error::Other("the saved login changed. Reopen the server and try again.".into()));
+                }
+                if model::Identity::is_private_id(id)
+                    && current_host.as_ref().and_then(|host| host.identity_id.as_deref()) != Some(id)
+                {
+                    let duplicating = copy && private_login && host.id.is_empty() && self.db.identity_linked_to_host(id)?;
+                    if !duplicating {
+                        return Err(Error::Other("a server-specific login cannot be linked to another server".into()));
+                    }
+                }
+                Some(source)
+            } else {
+                None
+            };
+
+            let new_login_id = || if private_login { model::Identity::new_private_id() } else { String::new() };
+            let mut saved = match &source {
+                None => {
+                    if identity.name.trim().is_empty() {
+                        return Err(Error::Other("login name is required".into()));
+                    }
+                    validate_login_metadata(&identity)?;
+                    let mut new_login = identity;
+                    new_login.id = new_login_id();
+                    self.db.save_identity(new_login)?
+                }
+                Some(source) if copy => {
+                    if identity.name.trim().is_empty() {
+                        return Err(Error::Other("a name is required for the login copy".into()));
+                    }
+                    let mut new_login = source.clone();
+                    new_login.id = new_login_id();
+                    if model::Identity::is_private_id(&source.id) && !private_login {
+                        validate_login_metadata(&identity)?;
+                        new_login.username = identity.username;
+                        new_login.auth = identity.auth;
+                        new_login.key_path = identity.key_path;
+                    }
+                    new_login.name = identity.name;
+                    self.db.save_identity(new_login)?
+                }
+                Some(source) => {
+                    let metadata_changed = identity.username != source.username
+                        || identity.auth != source.auth
+                        || identity.key_path != source.key_path;
+                    if !metadata_changed && !has_updates {
+                        source.clone()
+                    } else {
+                        let shared = self.db.identity_used_outside_host(&source.id, &host.id)?;
+                        let mut updated = source.clone();
+                        if metadata_changed {
+                            let linked = current_host.as_ref().and_then(|host| host.identity_id.as_deref())
+                                == Some(source.id.as_str());
+                            if !linked || shared {
+                                return Err(Error::Other("only a login dedicated to this server can change its username or authentication here".into()));
+                            }
+                            validate_login_metadata(&identity)?;
+                            updated.username = identity.username;
+                            updated.auth = identity.auth;
+                            updated.key_path = identity.key_path;
+                        }
+                        if shared && !allow_shared {
+                            return Err(Error::Other("this login is shared. Confirm the update or save a copy.".into()));
+                        }
+                        self.db.save_identity(updated)?
+                    }
+                }
+            };
+
+            for (kind, value) in updates {
+                let target = saved.secret_id(kind);
+                if let Some(source) = source.as_ref().filter(|_| copy && value.is_none()) {
+                    if let Some(secret) = vault.get(&source.secret_id(kind))? {
+                        vault.set(&target, &secret)?;
+                    }
+                } else {
+                    apply_secret(vault, &target, value)?;
+                }
+            }
+            saved.has_password = vault.has(&saved.secret_id("password"));
+            saved.has_key = vault.has(&saved.secret_id("key"));
+            saved.has_passphrase = vault.has(&saved.secret_id("passphrase"));
+            saved.has_sudo = vault.has(&saved.secret_id("sudo"));
+            host.identity_id = Some(saved.id.clone());
+            Ok((self.db.save_host(host)?, saved))
+        })
+    }
+
     pub fn delete_identity(&self, id: &str) -> Result<()> {
         update_credentials(&self.db, &self.vault, |vault| {
+            if model::Identity::is_private_id(id) && self.db.identity_used_outside_host(id, "")? {
+                return Err(Error::Other("this server-specific login is still in use".into()));
+            }
             self.db.delete_identity(id)?;
             vault.delete_prefix(&format!("identity:{id}:"))
         })
@@ -273,6 +399,18 @@ fn apply_secret(vault: &mut vault::Vault, id: &str, value: Option<&str>) -> Resu
         Some("") => vault.delete(id),
         Some(value) => vault.set(id, value),
     }
+}
+
+fn validate_login_metadata(identity: &model::Identity) -> Result<()> {
+    if identity.username.trim().is_empty() {
+        return Err(Error::Other("username is required".into()));
+    }
+    if identity.auth == model::AuthKind::KeyFile
+        && identity.key_path.as_deref().is_none_or(|path| path.trim().is_empty())
+    {
+        return Err(Error::Other("private key path is required".into()));
+    }
+    Ok(())
 }
 
 pub const DATA_DIR: &str = "Rookery";
@@ -473,6 +611,364 @@ mod tests {
         let core = Core::init(tmp.path()).unwrap();
         core.vault.lock().create("test master password").unwrap();
         (tmp, core)
+    }
+
+    #[test]
+    fn private_host_login_cannot_be_attached_to_another_host_or_group() {
+        let (_tmp, core) = credential_store();
+        let (_, source) = core.save_host_login(
+            db::tests::host("Owner", None), None, None, identity("Server login"),
+            Some("original"), None, None, None, false, false, true,
+        ).unwrap();
+        assert!(model::Identity::is_private_id(&source.id));
+
+        let mut other = db::tests::host("Other server", None);
+        other.identity_id = Some(source.id.clone());
+        let direct_attach = core.db.save_host_if_current(other.clone(), false);
+        let login_attach = core.save_host_login(
+            other, Some(&source.id), Some(source.updated_at), source.clone(),
+            None, None, None, None, false, false, false,
+        );
+        let mut group = db::tests::group("Other group", None);
+        group.identity_id = Some(source.id);
+        let group_attach = core.db.save_group(group);
+
+        assert!(direct_attach.is_err(), "a private login cannot be bound through host_save");
+        assert!(login_attach.is_err(), "a private login cannot be linked from another server");
+        assert!(group_attach.is_err(), "a private login cannot become a group default");
+        assert_eq!(core.db.list_hosts().unwrap().len(), 1);
+        assert!(core.db.list_groups().unwrap().is_empty());
+    }
+
+    #[test]
+    fn private_host_login_edit_duplicate_and_promotion_keep_credential_ownership() {
+        let (_tmp, core) = credential_store();
+        let (owner, source) = core.save_host_login(
+            db::tests::host("Owner", None), None, None, identity("Server login"),
+            Some("original"), None, None, Some("sudo"), false, false, true,
+        ).unwrap();
+        assert!(core.delete_identity(&source.id).is_err());
+        let (owner, edited) = core.save_host_login(
+            owner, Some(&source.id), Some(source.updated_at),
+            model::Identity { username: "deploy".into(), ..source.clone() },
+            Some("replacement"), None, None, None, false, false, false,
+        ).unwrap();
+        assert_eq!(edited.id, source.id);
+        assert_eq!(edited.username, "deploy");
+        let owner = core.db.save_host_if_current(owner, false).unwrap();
+
+        let new_host = db::tests::host("Duplicate", None);
+        assert!(core.save_host_login(
+            new_host.clone(), Some(&edited.id), Some(edited.updated_at), identity("Copy"),
+            None, None, None, None, true, false, false,
+        ).is_err());
+        let (duplicate, copy) = core.save_host_login(
+            new_host, Some(&edited.id), Some(edited.updated_at), identity("Copy"),
+            None, None, None, None, true, false, true,
+        ).unwrap();
+        assert!(model::Identity::is_private_id(&copy.id));
+        assert_ne!(copy.id, edited.id);
+        assert_eq!(copy.username, edited.username);
+        assert_eq!(duplicate.identity_id.as_deref(), Some(copy.id.as_str()));
+
+        let (owner, promoted) = core.save_host_login(
+            owner, Some(&edited.id), Some(edited.updated_at),
+            model::Identity { name: "Reusable".into(), username: "admin".into(), ..edited.clone() },
+            Some("promoted password"), None, None, None, true, false, false,
+        ).unwrap();
+        assert!(uuid::Uuid::parse_str(&promoted.id).is_ok());
+        assert_eq!(promoted.username, "admin");
+        assert_eq!(owner.identity_id.as_deref(), Some(promoted.id.as_str()));
+        let vault = core.vault.lock();
+        for (login, password) in [(&edited, "replacement"), (&copy, "replacement"), (&promoted, "promoted password")] {
+            assert_eq!(vault.get(&login.secret_id("password")).unwrap().unwrap().as_str(), password);
+            assert_eq!(vault.get(&login.secret_id("sudo")).unwrap().unwrap().as_str(), "sudo");
+        }
+    }
+
+    #[test]
+    fn private_host_login_backup_preserves_owner_and_retained_credentials() {
+        let (tmp, core) = credential_store();
+        let (host, login) = core.save_host_login(
+            db::tests::host("Owner", None), None, None, identity("Server login"),
+            Some("original"), None, None, None, false, false, true,
+        ).unwrap();
+        let path = tmp.path().join("login-backup");
+        core.backup.export_file(&path, Some("backup password")).unwrap();
+        let (_restore_dir, restored) = credential_store();
+        restored.backup.import_file(&path, Some("backup password"), model::ImportMode::Merge).unwrap();
+        assert_eq!(restored.db.get_host(&host.id).unwrap().identity_id.as_deref(), Some(login.id.as_str()));
+        assert_eq!(restored.vault.lock().get(&login.secret_id("password")).unwrap().unwrap().as_str(), "original");
+        assert!(restored.delete_identity(&login.id).is_err());
+
+        core.db.delete_host(&host.id).unwrap();
+        core.backup.export_file(&path, Some("backup password")).unwrap();
+        restored.backup.import_file(&path, Some("backup password"), model::ImportMode::Merge).unwrap();
+        assert!(restored.db.get_host(&host.id).is_err());
+        assert!(restored.db.get_identity(&login.id).is_ok());
+        assert!(restored.vault.lock().has(&login.secret_id("password")));
+        assert!(restored.save_host_login(
+            db::tests::host("Copy of orphan", None), Some(&login.id), Some(login.updated_at), identity("Copy"),
+            None, None, None, None, true, false, true,
+        ).is_err());
+        restored.delete_identity(&login.id).unwrap();
+        assert!(restored.db.get_identity(&login.id).is_err());
+        assert!(!restored.vault.lock().has(&login.secret_id("password")));
+    }
+
+    #[test]
+    fn host_login_creates_a_fresh_identity_for_the_host() {
+        let (_tmp, core) = credential_store();
+        let original = core.save_identity(identity("Existing"), Some("old password"), None, None, None).unwrap();
+        let mut draft = original.clone();
+        draft.name = "New login".into();
+        let (host, saved) = core.save_host_login(
+            db::tests::host("New server", None), None, None, draft,
+            Some("new password"), None, None, None, false, false, false,
+        ).unwrap();
+        assert_ne!(saved.id, original.id);
+        assert!(uuid::Uuid::parse_str(&saved.id).is_ok());
+        assert!(saved.has_password);
+        assert_eq!(core.db.get_host(&host.id).unwrap().identity_id.as_deref(), Some(saved.id.as_str()));
+        let vault = core.vault.lock();
+        assert_eq!(vault.get(&original.secret_id("password")).unwrap().unwrap().as_str(), "old password");
+        assert_eq!(vault.get(&saved.secret_id("password")).unwrap().unwrap().as_str(), "new password");
+    }
+
+    #[test]
+    fn host_login_clones_all_stored_secrets_after_reopening_the_vault() {
+        let (tmp, core) = credential_store();
+        let mut draft = identity("Existing");
+        draft.auth = model::AuthKind::KeyFile;
+        draft.key_path = Some("/example/key".into());
+        let original = core.save_identity(draft, Some("password"), Some("key"), Some("passphrase"), Some("sudo")).unwrap();
+        let mut source_host = db::tests::host("Original server", None);
+        source_host.identity_id = Some(original.id.clone());
+        let source_host = core.db.save_host(source_host).unwrap();
+        drop(core);
+
+        let core = Core::init(tmp.path()).unwrap();
+        core.vault.lock().unlock_master("test master password").unwrap();
+        let (host, copy) = core.save_host_login(
+            db::tests::host("New server", None), Some(&original.id), Some(original.updated_at),
+            identity("Copy"), None, None, None, None, true, false, false,
+        ).unwrap();
+        assert_ne!(copy.id, original.id);
+        assert_eq!(copy.name, "Copy");
+        assert_eq!(copy.auth, original.auth);
+        assert_eq!(copy.username, original.username);
+        assert_eq!(copy.key_path, original.key_path);
+        assert!(copy.has_password && copy.has_key && copy.has_passphrase && copy.has_sudo);
+        assert_eq!(core.db.get_host(&source_host.id).unwrap().identity_id.as_deref(), Some(original.id.as_str()));
+        assert_eq!(core.db.get_host(&host.id).unwrap().identity_id.as_deref(), Some(copy.id.as_str()));
+        {
+            let vault = core.vault.lock();
+            for kind in ["password", "key", "passphrase", "sudo"] {
+                assert_eq!(vault.get(&copy.secret_id(kind)).unwrap().unwrap().as_str(), kind);
+            }
+        }
+
+        let (_, edited) = core.save_host_login(
+            host, Some(&copy.id), Some(copy.updated_at), model::Identity { name: "Ignored".into(), ..copy.clone() },
+            Some(""), None, None, Some("replacement"), false, false, false,
+        ).unwrap();
+        assert_eq!(edited.name, "Copy");
+        assert!(!edited.has_password);
+        assert!(edited.has_key && edited.has_passphrase && edited.has_sudo);
+        drop(core);
+
+        let reopened = Core::init(tmp.path()).unwrap();
+        let mut vault = reopened.vault.lock();
+        vault.unlock_master("test master password").unwrap();
+        assert!(!vault.has(&copy.secret_id("password")));
+        assert_eq!(vault.get(&copy.secret_id("key")).unwrap().unwrap().as_str(), "key");
+        assert_eq!(vault.get(&copy.secret_id("passphrase")).unwrap().unwrap().as_str(), "passphrase");
+        assert_eq!(vault.get(&original.secret_id("password")).unwrap().unwrap().as_str(), "password");
+        assert_eq!(vault.get(&original.secret_id("sudo")).unwrap().unwrap().as_str(), "sudo");
+        assert_eq!(vault.get(&copy.secret_id("sudo")).unwrap().unwrap().as_str(), "replacement");
+    }
+
+    #[test]
+    fn host_login_links_a_saved_identity_without_updating_its_record() {
+        let (_tmp, core) = credential_store();
+        let source = core.save_identity(identity("Existing"), Some("original"), None, None, None).unwrap();
+        let host = db::tests::host("Server", None);
+        assert!(matches!(core.save_host_login(
+            host.clone(), Some(&source.id), Some(source.updated_at - 1), source.clone(),
+            None, None, None, None, false, false, false,
+        ), Err(Error::Other(message)) if message.contains("login changed")));
+        assert!(core.db.list_hosts().unwrap().is_empty());
+        let (host, saved) = core.save_host_login(
+            host, Some(&source.id), Some(source.updated_at), source.clone(),
+            None, None, None, None, false, false, false,
+        ).unwrap();
+        assert_eq!(host.identity_id.as_deref(), Some(source.id.as_str()));
+        assert_eq!(saved.updated_at, source.updated_at);
+        assert!(saved.has_password);
+    }
+
+    #[test]
+    fn host_login_updates_dedicated_metadata_and_preserves_omitted_secrets() {
+        let (_tmp, core) = credential_store();
+        let saved = core.save_identity(identity("Dedicated"), Some("original"), None, None, None).unwrap();
+        let mut host = db::tests::host("Server", None);
+        host.identity_id = Some(saved.id.clone());
+        let host = core.db.save_host(host).unwrap();
+        assert_eq!(core.sudo.password(&host.id).unwrap().unwrap().as_str(), "original");
+
+        let mut draft = saved.clone();
+        draft.username = "deploy".into();
+        draft.auth = model::AuthKind::KeyFile;
+        assert!(matches!(core.save_host_login(
+            host.clone(), Some(&saved.id), Some(saved.updated_at), draft.clone(),
+            None, None, None, None, false, false, false,
+        ), Err(Error::Other(message)) if message.contains("private key path")));
+        draft.key_path = Some("/example/first-key".into());
+        let (host, updated) = core.save_host_login(
+            host, Some(&saved.id), Some(saved.updated_at), draft,
+            None, None, Some("test passphrase"), None, false, false, false,
+        ).unwrap();
+        assert_eq!(updated.id, saved.id);
+        assert_eq!(updated.name, saved.name);
+        assert!(updated.updated_at > saved.updated_at);
+        assert!(updated.has_password && updated.has_passphrase);
+        assert!(core.sudo.password(&host.id).unwrap().is_none());
+
+        let mut draft = updated.clone();
+        draft.key_path = Some("/example/other-key".into());
+        let (_, updated) = core.save_host_login(
+            host, Some(&updated.id), Some(updated.updated_at), draft,
+            None, None, None, None, false, false, false,
+        ).unwrap();
+        let current = core.db.get_identity(&updated.id).unwrap();
+        assert_eq!(current.username, "deploy");
+        assert_eq!(current.auth, model::AuthKind::KeyFile);
+        assert_eq!(current.key_path.as_deref(), Some("/example/other-key"));
+        let vault = core.vault.lock();
+        assert_eq!(vault.get(&saved.secret_id("password")).unwrap().unwrap().as_str(), "original");
+        assert_eq!(vault.get(&saved.secret_id("passphrase")).unwrap().unwrap().as_str(), "test passphrase");
+    }
+
+    #[test]
+    fn host_login_rejects_metadata_edits_to_shared_or_unattached_logins() {
+        let (_tmp, core) = credential_store();
+        let source = core.save_identity(identity("Existing"), Some("original"), None, None, None).unwrap();
+        let mut draft = source.clone();
+        draft.username = "changed".into();
+        let host = core.db.save_host(db::tests::host("Existing server", None)).unwrap();
+        assert!(core.save_host_login(
+            host.clone(), Some(&source.id), Some(source.updated_at), draft.clone(),
+            None, None, None, None, false, true, false,
+        ).is_err());
+        let mut host = host;
+        host.identity_id = Some(source.id.clone());
+        let host = core.db.save_host(host).unwrap();
+        let mut other = db::tests::host("Another server", None);
+        other.identity_id = Some(source.id.clone());
+        core.db.save_host(other).unwrap();
+
+        assert!(matches!(core.save_host_login(
+            host.clone(), Some(&source.id), Some(source.updated_at), draft,
+            Some("replacement"), None, None, None, false, true, false,
+        ), Err(Error::Other(message)) if message.contains("dedicated")));
+        let current = core.db.get_identity(&source.id).unwrap();
+        assert_eq!(current.username, source.username);
+        assert_eq!(current.updated_at, source.updated_at);
+        assert_eq!(core.db.get_host(&host.id).unwrap().updated_at, host.updated_at);
+        assert_eq!(core.vault.lock().get(&source.secret_id("password")).unwrap().unwrap().as_str(), "original");
+    }
+
+    #[test]
+    fn host_login_rejects_stale_edits_and_unconfirmed_shared_updates() {
+        let (_tmp, core) = credential_store();
+        let existing = core.save_identity(identity("Shared"), Some("original"), None, None, None).unwrap();
+        let mut host = db::tests::host("Original server", None);
+        host.identity_id = Some(existing.id.clone());
+        let host = core.db.save_host(host).unwrap();
+        let mut draft = host.clone();
+        draft.name = "Changed server".into();
+        let current = core.db.save_host(host.clone()).unwrap();
+        assert!(current.updated_at > host.updated_at);
+        let result = core.save_host_login(
+            draft.clone(), Some(&existing.id), Some(existing.updated_at), identity("Ignored"),
+            Some("replacement"), None, None, None, false, false, false,
+        );
+        assert!(matches!(result, Err(Error::Other(message)) if message.contains("server changed")));
+        draft.updated_at = current.updated_at;
+        let result = core.save_host_login(
+            draft.clone(), Some(&existing.id), Some(existing.updated_at - 1), identity("Ignored"),
+            Some("replacement"), None, None, None, false, true, false,
+        );
+        assert!(matches!(result, Err(Error::Other(message)) if message.contains("login changed")));
+
+        let mut other = db::tests::host("Another server", None);
+        other.identity_id = Some(existing.id.clone());
+        core.db.save_host(other).unwrap();
+        let result = core.save_host_login(
+            draft.clone(), Some(&existing.id), Some(existing.updated_at), identity("Ignored"),
+            Some("replacement"), None, None, None, false, false, false,
+        );
+        assert!(matches!(result, Err(Error::Other(message)) if message.contains("shared")));
+        assert_eq!(core.db.get_host(&host.id).unwrap().name, "Original server");
+        assert_eq!(core.vault.lock().get(&existing.secret_id("password")).unwrap().unwrap().as_str(), "original");
+
+        let (_, saved) = core.save_host_login(
+            draft, Some(&existing.id), Some(existing.updated_at), identity("Ignored"),
+            Some("replacement"), None, None, None, false, true, false,
+        ).unwrap();
+        assert_eq!(saved.id, existing.id);
+        assert_eq!(saved.name, "Shared");
+        assert!(saved.updated_at > existing.updated_at);
+        assert_eq!(core.vault.lock().get(&existing.secret_id("password")).unwrap().unwrap().as_str(), "replacement");
+    }
+
+    #[test]
+    fn host_login_rolls_back_host_identity_and_secrets_on_failure() {
+        let (tmp, core) = credential_store();
+        let existing = core.save_identity(identity("Existing"), Some("original"), None, None, None).unwrap();
+        let path = tmp.path().join("vault.bin");
+        let before = std::fs::read(&path).unwrap();
+        let mut invalid = db::tests::host("Server", Some("missing group"));
+        assert!(core.save_host_login(
+            invalid.clone(), None, None, identity("Login"), Some("new password"), None, None, None, false, false, false,
+        ).is_err());
+        invalid.group_id = None;
+        invalid.address.clear();
+        assert!(core.save_host_login(
+            invalid, None, None, identity("Login"), Some("new password"), None, None, None, false, false, false,
+        ).is_err());
+
+        let mut host = db::tests::host("Original server", None);
+        host.identity_id = Some(existing.id.clone());
+        let mut draft = core.db.save_host(host).unwrap();
+        draft.name = "Changed server".into();
+        vault::INTERRUPT_CREDENTIAL_TEST.set(Some(vault::CredentialTestPhase::FailVaultWrite));
+        assert!(core.save_host_login(
+            draft.clone(), Some(&existing.id), Some(existing.updated_at), identity("Copy"),
+            None, None, None, None, true, false, false,
+        ).is_err());
+        let conn = rusqlite::Connection::open(tmp.path().join(DB_FILE)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE host_login_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE host_login_child(parent_id INTEGER REFERENCES host_login_parent(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER fail_host_login AFTER UPDATE ON hosts
+             BEGIN INSERT INTO host_login_child VALUES (42); END;",
+        ).unwrap();
+        assert!(matches!(core.save_host_login(
+            draft.clone(), Some(&existing.id), Some(existing.updated_at), identity("Copy"),
+            None, None, None, None, true, false, false,
+        ), Err(Error::Db(_))));
+        core.vault.lock().lock();
+        assert!(matches!(core.save_host_login(
+            draft.clone(), Some(&existing.id), Some(existing.updated_at), identity("Copy"),
+            None, None, None, None, true, false, false,
+        ), Err(Error::VaultLocked)));
+        drop(core);
+        let core = Core::init(tmp.path()).unwrap();
+        assert_eq!(core.db.list_hosts().unwrap().len(), 1);
+        assert_eq!(core.db.list_identities().unwrap().len(), 1);
+        assert_eq!(core.db.get_host(&draft.id).unwrap().name, "Original server");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]

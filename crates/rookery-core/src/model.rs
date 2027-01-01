@@ -204,6 +204,14 @@ pub struct Identity {
 }
 
 impl Identity {
+    pub(crate) fn is_private_id(id: &str) -> bool {
+        id.starts_with("private-")
+    }
+
+    pub(crate) fn new_private_id() -> String {
+        format!("private-{}", crate::new_id())
+    }
+
     pub fn secret_id(&self, kind: &str) -> String {
         format!("identity:{}:{}", self.id, kind)
     }

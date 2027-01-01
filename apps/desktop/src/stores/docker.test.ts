@@ -1,10 +1,37 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { api } from "../ipc/api";
 import type { Container } from "../ipc/bindings/Container";
 import type { ContainerStats } from "../ipc/bindings/ContainerStats";
-import { statsFor, useDocker } from "./docker";
+import { statsFor, useDocker, useDockerSudo } from "./docker";
+import { emptyHost, emptyIdentity, useHosts } from "./hosts";
 
 const stat = (id: string, name: string, cpu: number): ContainerStats => ({ id, name, cpu_pct: cpu, mem_pct: 0, mem_usage: "1MiB / 1GiB" });
 const current = () => useDocker.getState().byHost.host;
+
+it("refreshes the login after saving a sudo password so private copies use the current version", async () => {
+  const previous = useHosts.getState();
+  const identity = { ...emptyIdentity(), id: "private-ops", updated_at: 1 };
+  const refreshed = { ...identity, has_sudo: true, updated_at: 2 };
+  const host = { ...emptyHost(), id: "sudo-host", identity_id: identity.id };
+  const sudoSet = vi.spyOn(api, "sudoSet").mockResolvedValue({ enabled: true, has_password: true, error: null });
+  const identitiesList = vi.spyOn(api, "identitiesList").mockResolvedValue([refreshed]);
+  const saveHostLogin = vi.fn(async () => host);
+  useHosts.setState({ hosts: [host], identities: [identity], saveHostLogin });
+  try {
+    await useDockerSudo.getState().set(host.id, true, "password");
+    expect(identitiesList).not.toHaveBeenCalled();
+
+    await useDockerSudo.getState().set(host.id, true, "password", identity.id);
+    expect(sudoSet).toHaveBeenLastCalledWith(host.id, true, "password", identity.id);
+    expect(useHosts.getState().identities).toEqual([refreshed]);
+    await useHosts.getState().duplicateHost(host);
+    expect(saveHostLogin).toHaveBeenCalledWith(expect.anything(), refreshed, expect.anything(), {}, true, false, true);
+  } finally {
+    useHosts.setState(previous);
+    useDockerSudo.getState().clear();
+    vi.restoreAllMocks();
+  }
+});
 
 describe("statsFor", () => {
   beforeEach(() => useDocker.getState().forget("host"));

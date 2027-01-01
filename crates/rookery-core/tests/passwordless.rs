@@ -225,6 +225,7 @@ async fn passwordless_only_switches_the_verified_host() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     state.allow.store(true, SeqCst);
     let id = setup(Some("id_ed25519".into())).await.unwrap();
+    assert!(uuid::Uuid::parse_str(&id).is_ok());
     assert_eq!(state.installs.load(SeqCst), 1);
     assert_eq!(core.db.get_host("target").unwrap().identity_id.as_ref(), Some(&id));
     assert_eq!(
@@ -256,6 +257,15 @@ async fn passwordless_only_switches_the_verified_host() {
             continue;
         }
         let host = save(host_id);
+        let private = host_id == "protected-file";
+        let host = if private {
+            core.save_host_login(
+                host, None, None, old.clone(), Some("test-password"), None, None, None, false, false, true,
+            ).unwrap().0
+        } else {
+            host
+        };
+        let source_id = host.identity_id.as_deref().unwrap();
         core.db
             .put_known_host(&KnownHost {
                 host_id: host.id.clone(),
@@ -269,7 +279,7 @@ async fn passwordless_only_switches_the_verified_host() {
             core.connections.setup_passwordless(
                 &host.id,
                 host.updated_at,
-                "shared",
+                source_id,
                 "deploy",
                 Some("protected_key".into()),
                 passphrase.into(),
@@ -287,10 +297,12 @@ async fn passwordless_only_switches_the_verified_host() {
         assert!(!state.drop_key_reply.load(SeqCst));
         assert_eq!(state.password_attempts.load(SeqCst), 1);
         assert_eq!(state.installs.load(SeqCst), 1);
-        assert_eq!(core.db.get_host(host_id).unwrap().identity_id.as_deref(), Some("shared"));
+        assert_eq!(core.db.get_host(host_id).unwrap().identity_id.as_deref(), Some(source_id));
         assert!(matches!(interrupted, Err(Error::Ssh(_) | Error::SshIo(_))));
 
         let id = setup().await.unwrap();
+        assert_eq!(id.starts_with("private-"), private);
+        assert_ne!(id, source_id);
         let login = core.db.get_identity(&id).unwrap();
         assert_eq!(
             core.vault.lock().has(&login.secret_id("passphrase")),

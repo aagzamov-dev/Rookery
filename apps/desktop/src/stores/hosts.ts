@@ -11,11 +11,14 @@ interface HostsState {
   loaded: boolean;
   loadError: string | null;
   load: () => Promise<void>;
-  saveHost: (h: Host) => Promise<Host>;
+  saveHostLogin: (...args: Parameters<typeof api.hostLoginSave>) => Promise<Host>;
+  duplicateHost: (host: Host) => Promise<Host>;
+  saveHost: (h: Host, requireGroupLogin?: boolean) => Promise<Host>;
   deleteHost: (id: string) => Promise<void>;
   saveGroup: (g: Group) => Promise<Group>;
   deleteGroup: (id: string) => Promise<void>;
   saveIdentity: (i: Identity, secrets?: IdentitySecrets) => Promise<Identity>;
+  deleteIdentity: (id: string) => Promise<void>;
   hostById: (id: string) => Host | undefined;
 }
 
@@ -34,10 +37,24 @@ export const useHosts = create<HostsState>((set, get) => ({
       throw error;
     }
   },
-  saveHost: async (h) => {
-    const saved = await api.hostSave(h);
+  duplicateHost: async (host) => {
+    const copy = { ...host, id: "", name: `${host.name} (copy)`, created_at: 0, updated_at: 0 };
+    const { identities, saveHost, saveHostLogin } = get();
+    if (!host.identity_id?.startsWith("private-")) return saveHost(copy);
+    const source = identities.find((login) => login.id === host.identity_id);
+    if (!source) throw new Error("The server login is unavailable. Reload the server list and try again.");
+    const login = { ...source, id: "", name: `${source.username}@${copy.name}` };
+    return saveHostLogin(copy, source, login, {}, true, false, true);
+  },
+  saveHost: async (h, requireGroupLogin) => {
+    const saved = await api.hostSave(h, requireGroupLogin);
     set({ hosts: upsert(get().hosts, saved) });
     return saved;
+  },
+  saveHostLogin: async (...args) => {
+    const [host, identity] = await api.hostLoginSave(...args);
+    set((state) => ({ hosts: upsert(state.hosts, host), identities: upsert(state.identities, identity) }));
+    return host;
   },
   deleteHost: async (id) => {
     await api.hostDelete(id);
@@ -56,6 +73,10 @@ export const useHosts = create<HostsState>((set, get) => ({
     const saved = await api.identitySave(i, secrets);
     set({ identities: await api.identitiesList() });
     return saved;
+  },
+  deleteIdentity: async (id) => {
+    await api.identityDelete(id);
+    set((state) => ({ identities: state.identities.filter((identity) => identity.id !== id) }));
   },
   hostById: (id) => get().hosts.find((h) => h.id === id),
 }));

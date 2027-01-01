@@ -1169,7 +1169,7 @@ mod tests {
         laptop.backup.sync_now(false).await.unwrap();
         assert_eq!(laptop.vault.lock().get(&sudo_id).unwrap().unwrap().as_str(), "original test sudo");
 
-        laptop.sudo.set("server", true, Some("rotated test sudo".into()), true).unwrap();
+        laptop.sudo.set("server", true, Some("rotated test sudo".into()), Some(&login.id)).unwrap();
         laptop.backup.sync_now(false).await.unwrap();
         pc.backup.sync_now(false).await.unwrap();
         assert_eq!(pc.vault.lock().get(&sudo_id).unwrap().unwrap().as_str(), "rotated test sudo");

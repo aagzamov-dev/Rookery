@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import clsx from "clsx";
-import { ArrowDown, ArrowUp, Maximize2, Minimize2, RefreshCw, ScrollText, Search, SquareTerminal, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Maximize2, Minimize2, Play, RefreshCw, RotateCw, ScrollText, Search, Square, SquareTerminal, X } from "lucide-react";
 import { api, asCoreError } from "../../ipc/api";
 import type { Service } from "../../ipc/bindings/Service";
 import { askConfirm } from "../../stores/dialogs";
@@ -23,7 +23,8 @@ const columns = [
 type Sort = { key: typeof columns[number]["key"]; direction: "ascending" | "descending" };
 
 const button = "inline-flex min-h-7 items-center gap-1.5 rounded-md border border-line px-2 text-xs text-muted hover:bg-panel2 hover:text-text disabled:opacity-50";
-const rowButton = "inline-flex min-h-6 items-center gap-1 whitespace-nowrap rounded px-1 text-muted hover:bg-line hover:text-text disabled:opacity-50";
+const iconButton = "grid size-7 flex-none place-items-center rounded-md border border-line text-muted hover:bg-panel2 hover:text-text disabled:opacity-50";
+const rowButton = "grid size-7 place-items-center rounded-md text-muted hover:bg-line hover:text-text disabled:opacity-50";
 const cell = "border-b border-line px-2";
 const running = (service: Service) => service.sub === "running";
 
@@ -150,7 +151,7 @@ function HostServices({ hostId, visible }: { hostId: string; visible: boolean })
   const needle = q.trim().toLowerCase();
   const rows = (list ?? []).filter((service) =>
     (show === "all" || (show === "running" ? running(service) : service.active === "failed")) &&
-    (!needle || [service.name, service.description, serviceState(service)].some((value) => value.toLowerCase().includes(needle))),
+    (!needle || [`${service.name}.service`, service.description, serviceState(service)].some((value) => value.toLowerCase().includes(needle))),
   );
   rows.sort((a, b) => {
     const order = sort.key === "active" ? serviceState(a).localeCompare(serviceState(b)) : a[sort.key].localeCompare(b[sort.key]);
@@ -160,44 +161,44 @@ function HostServices({ hostId, visible }: { hostId: string; visible: boolean })
   const disabled = !visible || pending;
 
   return (
-    <div className="service-operations h-full min-h-0 bg-bg p-2" onKeyDown={(event) => {
+    <div className="service-operations h-full min-h-0 bg-bg p-3" onKeyDown={(event) => {
       if (event.key !== "Escape" || event.defaultPrevented || !journal) return;
       event.preventDefault();
       event.stopPropagation();
       closeJournal();
     }}>
-      <div className="flex h-full min-h-0 flex-col gap-2 @min-[760px]:flex-row">
+      <div className="flex h-full min-h-0 flex-col gap-3 @min-[760px]:flex-row">
         <section aria-label="Services" hidden={expanded}
-          className={clsx("min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-lg border border-line bg-panel", expanded ? "hidden" : "flex", journal && "service-table-with-journal")}>
-          <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
+          className={clsx("min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-panel", expanded ? "hidden" : "flex", journal && "service-table-with-journal")}>
+          <div className="flex flex-wrap items-center gap-2 border-b border-line px-3.5 py-2.5">
             <div className="flex items-baseline gap-2">
               <h2 className="m-0 text-sm font-semibold">Services</h2>
-              {list && <span className="text-xs text-muted">{list.length} units</span>}
+              <span className="text-xs text-muted">systemd{list && ` · ${list.length} units`}</span>
             </div>
             <div className="flex items-center gap-1">
               {(["all", "running", "failed"] as const).map((state) => {
                 const label = state === "all" ? "All" : state === "running" ? "Running" : `Failed ${failed}`;
                 return (
                   <button type="button" key={state} aria-label={label} aria-pressed={show === state} onClick={() => setShow(state)}
-                    className={clsx("h-7 rounded-md border px-2 text-xs hover:bg-panel2", show === state ? "border-accent-line bg-accent-bg text-text" : state === "failed" && failed ? "border-line text-bad" : "border-line text-muted")}>
+                    className={clsx("h-6 rounded-full border px-2.5 text-xs hover:bg-panel2", show === state ? "border-transparent bg-accent-bg text-text" : state === "failed" && failed ? "border-line text-bad" : "border-line text-muted")}>
                     {label}
                   </button>
                 );
               })}
             </div>
-            <label className="ml-auto flex h-7 min-w-32 flex-1 basis-32 items-center gap-1.5 rounded-md border border-line bg-bg px-2 text-muted focus-within:border-accent">
+            <label className="ml-auto flex h-7 w-40 max-w-full items-center gap-1.5 rounded-md border border-line bg-bg px-2 text-muted focus-within:border-accent">
               <Search size={13} aria-hidden />
-              <input ref={filterInput} aria-label="Filter services" placeholder="Filter services" value={q} onChange={(event) => setQ(event.target.value)} className="min-w-0 flex-1 bg-transparent text-xs text-text outline-none" />
+              <input ref={filterInput} aria-label="Filter services" placeholder="Filter" value={q} onChange={(event) => setQ(event.target.value)} className="min-w-0 flex-1 bg-transparent text-xs text-text outline-none" />
             </label>
-            <button type="button" aria-label="Refresh" disabled={!visible || loading} title={visible ? "Refresh services" : "Reconnect to refresh services"} onClick={() => void load(true)} className={button}>
-              <RefreshCw size={12} aria-hidden className={loading && visible ? "animate-spin" : undefined} /> Refresh
+            <button type="button" aria-label="Refresh" disabled={!visible || loading} title={visible ? "Refresh services" : "Reconnect to refresh services"} onClick={() => void load(true)} className={iconButton}>
+              <RefreshCw size={12} aria-hidden className={loading && visible ? "animate-spin motion-reduce:animate-none" : undefined} />
             </button>
           </div>
           {err && <div role="alert" className="border-b border-line px-3 py-2 text-xs text-bad">{err}</div>}
           <div className="min-h-0 flex-1 overflow-auto" aria-label="Service table scroll area" role="region" tabIndex={0}>
             <table aria-label="Systemd services" className="w-full min-w-[540px] table-fixed border-separate border-spacing-0 text-xs">
-              <colgroup><col className="w-[30%]" /><col className="w-28" /><col /><col className="w-36" /></colgroup>
-              <thead className="sticky top-0 z-20 bg-panel2">
+              <colgroup><col className="w-1/4" /><col className="w-36" /><col /><col className="w-28" /></colgroup>
+              <thead className="sticky top-0 z-20 bg-panel">
                 <tr>
                   {columns.map(({ key, label }) => {
                     const direction = sort.key === key ? sort.direction : undefined;
@@ -205,42 +206,50 @@ function HostServices({ hostId, visible }: { hostId: string; visible: boolean })
                     return (
                       <th key={key} scope="col" aria-sort={direction} className="border-b border-line">
                         <button type="button" aria-label={`Sort by ${label}`} onClick={() => setSort({ key, direction: direction === "ascending" ? "descending" : "ascending" })}
-                          className={clsx("flex h-8 w-full items-center gap-1 rounded px-2 font-medium hover:bg-panel hover:text-text", direction ? "text-text" : "text-muted")}>
+                          className={clsx("flex h-7 w-full items-center gap-1 rounded px-2 text-[11px] tracking-wider uppercase hover:bg-panel2 hover:text-text", direction ? "text-text" : "text-muted")}>
                           {label}
                           {direction && <SortIcon size={12} aria-hidden className="shrink-0 text-accent" />}
                         </button>
                       </th>
                     );
                   })}
-                  <th scope="col" className="border-b border-line px-2 text-right font-medium text-muted">Actions</th>
+                  <th scope="col" className="border-b border-line"><span className="sr-only">Actions</span></th>
                 </tr>
               </thead>
               <tbody>
                 {rows.map((service) => {
                   const { name, load, active, sub, description } = service;
+                  const unit = `${name}.service`;
                   const lifecycle = running(service) ? "stop" : "start";
                   const label = lifecycle === "stop" ? "Stop" : "Start";
+                  const LifecycleIcon = lifecycle === "stop" ? Square : Play;
                   const selected = journal === name;
                   const blocked = disabled || !validUnitName(name);
                   const tone = active === "failed" ? "text-bad" : running(service) ? "text-ok" : active === "activating" || active === "deactivating" ? "text-warn" : "text-muted";
                   return (
-                    <tr key={name} className={selected ? "bg-accent-bg" : "hover:bg-panel2"}>
-                      <th scope="row" className={clsx(cell, "h-[calc(32px+var(--interface-spacing-extra,0px))] text-left")}>
-                        <button type="button" title={name} aria-label={`Select ${name}`} aria-pressed={selected} onClick={(event) => openJournal(name, event.currentTarget)}
-                          className="block w-full truncate rounded text-left font-mono font-medium hover:text-accent">{name}</button>
+                    <tr key={name} className={clsx("group/service", selected ? "bg-accent-bg" : "hover:bg-panel2")}>
+                      <th scope="row" className={clsx(cell, "h-[calc(40px+var(--interface-spacing-extra,0px))] text-left")}>
+                        <button type="button" title={unit} aria-label={`Select ${name}`} aria-pressed={selected} onClick={(event) => openJournal(name, event.currentTarget)}
+                          className="flex w-full items-center gap-2 rounded text-left font-medium hover:text-accent">
+                          <span aria-hidden className={clsx("size-2 flex-none rounded-full bg-current", tone)} />
+                          <span className="truncate">{unit}</span>
+                        </button>
                       </th>
-                      <td title={`${load} · ${active} · ${sub}`} className={clsx(cell, "truncate", tone)}>
-                        <span aria-hidden className="mr-1.5 inline-block size-1.5 rounded-full bg-current align-middle" />
+                      <td title={`${load} · ${active} · ${sub}`} className={clsx(cell, "truncate", active === "failed" ? "text-bad" : "text-muted")}>
                         {serviceState(service)}
                       </td>
                       <td title={description} className={clsx(cell, "truncate text-muted")}>{description}</td>
                       <td className={cell}>
-                        <div className="flex justify-end gap-1">
-                          <button type="button" aria-label={`Logs for ${name}`} aria-pressed={selected} onClick={(event) => openJournal(name, event.currentTarget)} className={clsx(rowButton, selected && "text-accent")}>
-                            <ScrollText size={12} aria-hidden /> Logs
+                        <div className={clsx("flex justify-end gap-1 group-focus-within/service:opacity-100 group-hover/service:opacity-100 [@media(hover:none)]:opacity-100", !selected && "opacity-0")}>
+                          <button type="button" aria-label={`Logs for ${name}`} title={`Open logs for ${unit}`} aria-pressed={selected} onClick={(event) => openJournal(name, event.currentTarget)} className={clsx(rowButton, selected && "text-accent")}>
+                            <ScrollText size={14} aria-hidden />
                           </button>
-                          <button type="button" aria-label={`Restart ${name}`} title="Restart with sudo in a terminal" disabled={blocked} onClick={() => void inTerminal(name, "restart")} className={rowButton}>Restart</button>
-                          <button type="button" aria-label={`${label} ${name}`} title={`${label} with sudo in a terminal`} disabled={blocked} onClick={() => void inTerminal(name, lifecycle)} className={rowButton}>{label}</button>
+                          <button type="button" aria-label={`Restart ${name}`} title="Restart with sudo in a terminal" disabled={blocked} onClick={() => void inTerminal(name, "restart")} className={rowButton}>
+                            <RotateCw size={14} aria-hidden />
+                          </button>
+                          <button type="button" aria-label={`${label} ${name}`} title={`${label} with sudo in a terminal`} disabled={blocked} onClick={() => void inTerminal(name, lifecycle)} className={rowButton}>
+                            <LifecycleIcon size={13} aria-hidden />
+                          </button>
                         </div>
                       </td>
                     </tr>
@@ -291,13 +300,15 @@ function ServiceJournal({ hostId, name, visible, expanded, onExpand, onClose, on
         ended={stream?.ended ?? null}
         dropped={stream?.dropped ?? 0}
         live
+        compactActions
         onClear={() => clear(hostId, key)}
         actions={<>
-          <button type="button" aria-label={expanded ? "Restore log panel" : "Expand logs"} onClick={onExpand} className={clsx(button, "service-journal-expand")}>
+          <button type="button" aria-label={expanded ? "Restore log panel" : "Expand logs"} title={expanded ? "Restore log panel" : "Expand logs"} aria-expanded={expanded} onClick={onExpand} className={clsx(iconButton, "service-journal-expand")}>
             {expanded ? <Minimize2 size={12} aria-hidden /> : <Maximize2 size={12} aria-hidden />}
-            {expanded ? "Restore" : "Expand"}
           </button>
-          <button type="button" aria-label="Close logs" onClick={onClose} className={button}><X size={12} aria-hidden /> Close</button>
+          <button type="button" aria-label="Close logs" title="Close logs" onClick={onClose} className="inline-flex h-7 flex-none items-center gap-1 rounded-md border border-line bg-panel2 px-2 text-xs hover:bg-line">
+            <X size={13} aria-hidden /> Close
+          </button>
         </>}
         tools={<div className="border-b border-line bg-panel px-3 py-1">
           <button type="button" disabled={terminalDisabled} onClick={onTerminal} className={button}>

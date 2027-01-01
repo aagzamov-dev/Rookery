@@ -261,6 +261,9 @@ impl Db {
     }
 
     pub fn save_group(&self, mut g: Group) -> Result<Group> {
+        if g.identity_id.as_deref().is_some_and(Identity::is_private_id) {
+            return Err(Error::Other("a server-specific login cannot be a group default".into()));
+        }
         if g.id.is_empty() {
             g.id = new_id();
         }
@@ -319,7 +322,55 @@ impl Db {
             .ok_or_else(|| Error::NotFound(format!("host {id}")))
     }
 
+    pub fn save_host_if_current(&self, mut host: Host, require_group_login: bool) -> Result<Host> {
+        self.atomic(|| {
+            let current = self.current_host_for_edit(&host)?;
+            if host.identity_id.as_deref().is_some_and(Identity::is_private_id)
+                && current.as_ref().and_then(|current| current.identity_id.as_ref()) != host.identity_id.as_ref()
+            {
+                return Err(Error::Other("a server-specific login cannot be linked to another server".into()));
+            }
+            let changes_inheritance = current.as_ref().is_some_and(|current| {
+                current.identity_id.is_some() || current.group_id != host.group_id
+            });
+            if host.identity_id.is_none() && (require_group_login || changes_inheritance) {
+                let inherited = self.resolve_identity_id(&host)?;
+                let has_login = match inherited {
+                    Some(id) => match self.get_identity(&id) {
+                        Ok(_) => true,
+                        Err(Error::NotFound(_)) => false,
+                        Err(error) => return Err(error),
+                    },
+                    None => false,
+                };
+                if !has_login {
+                    return Err(Error::Other(format!(
+                        "{} needs a group with a default login. Choose a different group or set a login first.",
+                        host.name,
+                    )));
+                }
+            }
+            if let Some(current) = current {
+                host.created_at = current.created_at;
+            }
+            self.save_host(host)
+        })
+    }
+
+    /// Check the submitted version inside the transaction that saves the host.
+    pub(crate) fn current_host_for_edit(&self, host: &Host) -> Result<Option<Host>> {
+        if host.id.is_empty() {
+            return Ok(None);
+        }
+        let current = self.get_host(&host.id)?;
+        if current.updated_at != host.updated_at {
+            return Err(Error::Other("the server changed. Reopen it and try again.".into()));
+        }
+        Ok(Some(current))
+    }
+
     pub fn save_host(&self, mut h: Host) -> Result<Host> {
+        let _gate = self.gate.lock();
         let now = now_ms();
         if h.id.is_empty() {
             h.id = new_id();
@@ -328,7 +379,7 @@ impl Db {
         if h.created_at == 0 {
             h.created_at = now;
         }
-        h.updated_at = now;
+        h.updated_at = self.next_record_version("hosts", &h.id, now)?;
         self.put_host(&h)?;
         Ok(h)
     }
@@ -400,26 +451,44 @@ impl Db {
         .ok_or_else(|| Error::NotFound(format!("identity {id}")))
     }
 
+    /// A group default can apply to multiple servers, including descendants.
+    pub(crate) fn identity_used_outside_host(&self, id: &str, host_id: &str) -> Result<bool> {
+        Ok(self.connection().query_row(
+            "SELECT EXISTS(SELECT 1 FROM hosts WHERE identity_id = ?1 AND id <> ?2)
+                 OR EXISTS(SELECT 1 FROM groups WHERE identity_id = ?1)",
+            params![id, host_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn identity_linked_to_host(&self, id: &str) -> Result<bool> {
+        Ok(self.connection().query_row(
+            "SELECT EXISTS(SELECT 1 FROM hosts WHERE identity_id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn save_identity(&self, mut i: Identity) -> Result<Identity> {
         let _gate = self.gate.lock();
         if i.id.is_empty() {
             i.id = new_id();
         }
-        i.updated_at = self.next_credential_version("identities", &i.id, now_ms())?;
+        i.updated_at = self.next_record_version("identities", &i.id, now_ms())?;
         self.put_identity(&i)?;
         Ok(i)
     }
 
-    /// Call under the database gate so a credential write supersedes the stored
+    /// Call under the database gate so a local write supersedes the stored
     /// version even within one clock tick or after syncing with a faster peer.
-    fn next_credential_version(&self, table: &str, id: &str, now: i64) -> Result<i64> {
+    fn next_record_version(&self, table: &str, id: &str, now: i64) -> Result<i64> {
         let previous: Option<i64> = self.connection().query_row(
             &format!("SELECT MAX(updated_at) FROM {table} WHERE id = ?1"),
             [id],
             |row| row.get(0),
         )?;
         let Some(previous) = previous else { return Ok(now) };
-        let next = previous.checked_add(1).ok_or_else(|| Error::Other("credential record version is out of range".into()))?;
+        let next = previous.checked_add(1).ok_or_else(|| Error::Other("record version is out of range".into()))?;
         Ok(now.max(next))
     }
 
@@ -476,7 +545,7 @@ impl Db {
         if d.created_at == 0 {
             d.created_at = now;
         }
-        d.updated_at = self.next_credential_version("db_connections", &d.id, now)?;
+        d.updated_at = self.next_record_version("db_connections", &d.id, now)?;
         self.put_db_connection(&d)?;
         Ok(d)
     }
@@ -1232,7 +1301,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn group(name: &str, parent: Option<&str>) -> Group {
+    pub(crate) fn group(name: &str, parent: Option<&str>) -> Group {
         Group {
             id: String::new(),
             parent_id: parent.map(String::from),
@@ -1312,6 +1381,82 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn guarded_host_save_rejects_stale_edits_and_deleted_hosts() {
+        let db = Db::open_in_memory().unwrap();
+        let original = db.save_host_if_current(host("Server", None), false).unwrap();
+        let mut newer = original.clone();
+        newer.name = "New name".into();
+        let newer = db.save_host_if_current(newer, false).unwrap();
+        assert!(newer.updated_at > original.updated_at);
+        assert!(matches!(db.save_host_if_current(original, false), Err(Error::Other(message)) if message.contains("server changed")));
+        assert_eq!(db.get_host(&newer.id).unwrap().name, "New name");
+        db.delete_host(&newer.id).unwrap();
+        assert!(matches!(db.save_host_if_current(newer, false), Err(Error::NotFound(_))));
+        assert!(db.list_hosts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn guarded_host_save_requires_a_login_when_changing_inheritance() {
+        let db = Db::open_in_memory().unwrap();
+        let identity = db.save_identity(Identity {
+            id: "private-login".into(),
+            name: "deploy".into(),
+            username: "deploy".into(),
+            auth: AuthKind::Password,
+            key_path: None,
+            has_password: false,
+            has_key: false,
+            has_passphrase: false,
+            has_sudo: false,
+            updated_at: 0,
+        }).unwrap();
+        let mut direct = host("Direct", None);
+        direct.identity_id = Some(identity.id.clone());
+        let direct = db.save_host(direct).unwrap();
+
+        let detach = Host { identity_id: None, ..direct.clone() };
+        assert!(matches!(db.save_host_if_current(detach, false), Err(Error::Other(message)) if message.contains("default login")));
+        assert_eq!(db.get_host(&direct.id).unwrap().identity_id.as_deref(), Some(identity.id.as_str()));
+
+        let mut parent = group("Production", None);
+        parent.identity_id = Some("shared".into());
+        let shared = db.save_identity(Identity {
+            id: "shared".into(),
+            ..identity
+        }).unwrap();
+        let mut parent = db.save_group(parent).unwrap();
+        let child = db.save_group(group("Deploy", Some(&parent.id))).unwrap();
+        let inherited = db.save_host_if_current(Host {
+            group_id: Some(child.id.clone()),
+            identity_id: None,
+            ..direct
+        }, false).unwrap();
+        assert_eq!(db.resolve_identity_id(&inherited).unwrap(), Some(shared.id));
+
+        let empty_group = db.save_group(group("Empty", None)).unwrap();
+        let moved = Host { group_id: Some(empty_group.id), ..inherited.clone() };
+        assert!(db.save_host_if_current(moved.clone(), false).is_err());
+
+        let mut dangling = group("Dangling", None);
+        dangling.identity_id = Some("missing".into());
+        let dangling = db.save_group(dangling).unwrap();
+        assert!(db.save_host_if_current(Host { group_id: Some(dangling.id), ..inherited.clone() }, false).is_err());
+
+        // A change to a group's default does not update the saved host version.
+        parent.identity_id = None;
+        db.save_group(parent).unwrap();
+        assert!(db.save_host_if_current(moved, false).is_err());
+        assert_eq!(db.get_host(&inherited.id).unwrap().group_id.as_deref(), Some(child.id.as_str()));
+        let renamed = Host { name: "Renamed".into(), ..inherited };
+        assert_eq!(db.save_host_if_current(renamed, false).unwrap().name, "Renamed");
+
+        let new_host = host("New server", Some(&child.id));
+        assert!(matches!(db.save_host_if_current(new_host.clone(), true), Err(Error::Other(message)) if message.contains("default login")));
+        assert_eq!(db.list_hosts().unwrap().len(), 1);
+        assert_eq!(db.save_host_if_current(new_host, false).unwrap().group_id, Some(child.id));
+    }
+
+    #[test]
     fn identity_inherits_from_parent_group() {
         let db = Db::open_in_memory().unwrap();
         let ident = db
@@ -1333,6 +1478,7 @@ pub(crate) mod tests {
         let parent = db.save_group(parent).unwrap();
         let child = db.save_group(group("Acme", Some(&parent.id))).unwrap();
         let h = db.save_host(host("acme-vps", Some(&child.id))).unwrap();
+        assert!(db.identity_used_outside_host(&ident.id, &h.id).unwrap());
         assert_eq!(db.resolve_identity_id(&h).unwrap(), Some(ident.id));
     }
 

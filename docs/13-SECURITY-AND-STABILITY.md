@@ -422,9 +422,28 @@ At 960×600 the initial split left no room for journal rows. The corrected layou
 
 Verification passed 632 desktop tests, the Cargo workspace suite (536 core unit tests, passwordless integration and four Tauri tests), 60 script and archive checks, six additional SSH recovery and search tests, and 18 disposable database, SSH and SFTP checks. TypeScript, IPC binding comparison, native and frontend builds, source map and whitespace checks passed. The default core run marked 27 tests ignored. The targeted runs above cover applicable integration cases. No personal keychain, tmux lifecycle, rclone or local database discovery test was run. Vite still warns about large chunks. Windows and Linux desktop checks remain in M9.
 
-### Remaining milestones — Not started
+### M8 — Server login, saved identities and key selection
 
-- **M8** — Server login, saved identities and key selection.
+The login source and both copy actions share one row at the reference width. Compact uses 25 px tabs. New servers default to **This server** and Password. Check **Save as a reusable identity** to make a login available elsewhere. Existing reusable identities remain available. Duplicating a server copies its private login independently. Detached private credentials remain encrypted under **Unused server logins** until explicitly removed.
+
+**Saved identity** supports search and names other affected servers, including inherited users. **From group** displays the inherited login. The key picker lists local SSH keys and opens a custom path field on request. Native Browse, vault keys, passwordless setup and protected clipboard actions remain available.
+
+Rookery can copy a login inside the vault without returning its secrets to the form. Editing shared credentials requires confirmation. The server and login save together using the existing vault format. Independent Astra review led to checks for stale and deleted records, explicit passphrase removal when switching keys and preservation of pending credential edits when making a separate copy. If another instance leaves the list stale after a conflict, restart Rookery before retrying.
+
+The macOS Tauri test used an isolated profile with simulated foreground focus. M7 saved a passphrase-protected SSH key login. M8 opened that vault and listed the same remote file over SFTP without asking again for the passphrase. After making a separate copy, choosing another local key and removing the copied passphrase, a fresh launch connected successfully. Both identities remained available. No personal vault or keychain was used. The native file chooser was mocked in component tests.
+
+The follow-up macOS test connected with a custom encrypted key, verified that a private login stayed out of the saved list after restart, opted into reuse and reconnected after another restart. Astra identified three additional save cases. Unchecking a saved sudo password now clears it, unfinished key paths block saving and copying, and switching to a group without a login is rejected. All three have regression tests.
+
+Verification passed 671 desktop tests, 547 core tests, passwordless SSH integration, four Tauri tests, 60 script and archive checks, six SSH recovery and search checks and 18 disposable database, SSH and SFTP checks. The default core run skipped 27 optional tests. TypeScript, IPC bindings, native and frontend builds, source map and whitespace checks passed. Vite still warns about large chunks.
+
+The layout follow-up keeps the current Dashboard, Git and Docker designs. Terminal controls share the server tab row. Files reserves a bordered selection area next to folder actions so the list stays still during double-clicks. Database filters and structure sections use less space. Editor, Search, Services and file logs use compact tools, and Processes starts with PID. The log panels retain a labeled Close button. Browser comparisons use desktop demo data at 1024 and 1440 pixels.
+
+The final M8 review added checks for changes made in another window. Auto sudo now asks before saving a password to a shared login, verifies the intended login at save time and refreshes the login list afterward. Bulk edits check the selection before saving. The database rechecks the group login for each affected server, including new servers using **From group**.
+
+The final local run passed 684 desktop tests, 549 core tests, four Tauri tests, passwordless SSH integration and three live SSH/SFTP checks. An isolated M7 vault retained its original credentials after upgrading, copying a login and restarting. The macOS app reconnected with a saved encrypted key without repeating PIN setup.
+
+### Remaining milestone — Not started
+
 - **M9** — Cross-platform layout, accessibility, live workflow regression checks and final acceptance. The M2 macOS fixture run did not exercise remote servers or Windows and Linux desktops.
 
 ## Phase 6 — Feature expansion

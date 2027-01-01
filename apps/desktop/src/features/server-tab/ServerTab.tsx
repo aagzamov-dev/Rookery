@@ -108,18 +108,24 @@ export function ServerTab({ hostId, active, onEditHost }: Props) {
   const show = (v: View) => active && views.active === v;
   const visible = (v: View) => resourceActive && views.active === v;
   const mounted = (v: View) => visited.includes(v) || visible(v);
+  const terminalOpen = views.active === "terminal";
 
   return (
     <div className="absolute inset-0 flex-col" style={{ display: active ? "flex" : "none" }}>
-      <ViewBar hostId={hostId} current={views.active} onSelect={(v) => (v === "settings" && host ? onEditHost(host) : setView(hostId, v))} />
+      <ViewBar
+        hostId={hostId}
+        current={views.active}
+        onSelect={(v) => (v === "settings" && host ? onEditHost(host) : setView(hostId, v))}
+        terminalControls={terminalOpen && <TerminalControls hostId={hostId} disconnected={disconnected} />}
+      />
       {!local && <ConnectionBanner hostId={hostId} host={host} cached={everConnected} onEditHost={onEditHost} />}
       {views.active !== "docker" && <ImageImportStatus hostId={hostId} disconnected={disconnected} activeOnly />}
       {!local && views.active !== "files" && <TransfersStrip hostId={hostId} activeUploadsOnly />}
       {local && deferred && enabled && <div className="flex items-center gap-3 border-b border-line bg-panel px-4 py-2 text-muted">This computer is paused after restoring tabs.<Button onClick={() => useTabs.getState().setDeferred(COMPUTER_ID, false)}>Open This computer</Button></div>}
       {local && !enabled && <div className="border-b border-line bg-panel px-4 py-2 text-muted">This computer is disabled in Settings. Local requests are paused; drafts and running terminals are retained.</div>}
-      {views.active === "terminal" && (
+      {terminalOpen && (
         <>
-          <TerminalControls hostId={hostId} disconnected={disconnected} active={active && unlocked && !deferred && (!local || enabled)} />
+          <TerminalActions hostId={hostId} disconnected={disconnected} active={active && unlocked && !deferred && (!local || enabled)} />
           <BroadcastBanner hostId={hostId} />
         </>
       )}
@@ -187,7 +193,12 @@ export function ServerTab({ hostId, active, onEditHost }: Props) {
 const TAB_GAP = 2;
 const MORE_WIDTH = 36;
 
-function ViewBar({ hostId, current, onSelect }: { hostId: string; current: View; onSelect: (v: View) => void }) {
+function ViewBar({ hostId, current, onSelect, terminalControls }: {
+  hostId: string;
+  current: View;
+  onSelect: (v: View) => void;
+  terminalControls: ReactNode;
+}) {
   const views = useTabs((s) => s.views[hostId]);
   const editorDirty = useEditor((s) => (s.byHost[hostId]?.docs ?? []).some((d) => d.dirty));
   const dockerProblem = useDocker((s) => (s.byHost[hostId]?.containers ?? []).some(isProblem));
@@ -234,8 +245,11 @@ function ViewBar({ hostId, current, onSelect }: { hostId: string; current: View;
   const tabClass = "serverViewTab flex flex-none items-center gap-1 rounded whitespace-nowrap";
 
   return (
-    <div className="serverNavigation flex h-[36px] flex-none items-center gap-2 border-b border-line bg-term px-2">
-      <div ref={box} className="relative flex min-w-0 flex-1 items-center overflow-hidden">
+    <div className={clsx(
+      "serverNavigation flex h-[36px] flex-none items-center gap-2 border-b border-line bg-term px-2",
+      terminalControls && "overflow-x-auto [scrollbar-width:none]",
+    )}>
+      <div ref={box} className={clsx("relative flex flex-1 items-center overflow-hidden", terminalControls ? "min-w-36" : "min-w-0")}>
         {/* Hidden copy for measuring (not a tab, not focusable); in a zero-size box so it never makes the bar scroll. */}
         <div aria-hidden className="pointer-events-none invisible absolute top-0 left-0 h-0 w-0 overflow-hidden">
           <div ref={measure} className="flex w-max gap-0.5">
@@ -276,13 +290,13 @@ function ViewBar({ hostId, current, onSelect }: { hostId: string; current: View;
         )}
         {more.node}
       </div>
+      {terminalControls}
     </div>
   );
 }
 
-function TerminalControls({ hostId, disconnected, active }: { hostId: string; disconnected: boolean; active: boolean }) {
+function TerminalControls({ hostId, disconnected }: { hostId: string; disconnected: boolean }) {
   const local = hostId === COMPUTER_ID;
-  const termKey = useTabs((s) => s.views[hostId]?.activeTerminal);
   const panelOpen = useFiles((s) => s.byHost[hostId]?.panelOpen ?? false);
   const patchFiles = useFiles((s) => s.patch);
   const broadcast = useTermUi((s) => s.broadcast);
@@ -291,13 +305,9 @@ function TerminalControls({ hostId, disconnected, active }: { hostId: string; di
   const sending = broadcast.mode === "all" || (broadcast.mode === "tab" && broadcast.hostId === hostId);
 
   return (
-    <div role="group" aria-label="Terminal controls" className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-line bg-term px-2 py-1">
+    <div role="group" aria-label="Terminal controls" className="flex min-w-min items-center gap-1">
       <ShellTabs hostId={hostId} />
       {!local && <SessionMenu hostId={hostId} />}
-      <div className="min-w-[120px] flex-1 px-1">
-        {!local && <SnippetBar hostId={hostId} disconnected={disconnected} />}
-      </div>
-      {active && termKey && <TerminalCopy key={termKey} termKey={termKey} />}
       {!local && (
         <button
           disabled={disconnected}
@@ -315,7 +325,7 @@ function TerminalControls({ hostId, disconnected, active }: { hostId: string; di
           )}
         >
           <Radio size={13} />
-          <span className="hidden lg:inline">Broadcast</span>
+          <span className="hidden xl:inline">Broadcast</span>
         </button>
       )}
       {menu.node}
@@ -330,8 +340,22 @@ function TerminalControls({ hostId, disconnected, active }: { hostId: string; di
         )}
       >
         <FolderOpen size={13} />
-        <span className="hidden lg:inline">Files panel</span>
+        <span className="hidden xl:inline">Files panel</span>
       </button>
+    </div>
+  );
+}
+
+function TerminalActions({ hostId, disconnected, active }: { hostId: string; disconnected: boolean; active: boolean }) {
+  const local = hostId === COMPUTER_ID;
+  const termKey = useTabs((s) => s.views[hostId]?.activeTerminal);
+  const copy = active && termKey;
+  if (local && !copy) return null;
+
+  return (
+    <div role="group" aria-label="Terminal actions" className="flex min-h-[calc(32px+var(--interface-spacing-extra,0px))] shrink-0 items-center justify-end gap-2 border-b border-line bg-term px-2">
+      {!local && <div className="min-w-0 flex-1"><SnippetBar hostId={hostId} disconnected={disconnected} /></div>}
+      {copy && <TerminalCopy key={termKey} termKey={termKey} />}
     </div>
   );
 }

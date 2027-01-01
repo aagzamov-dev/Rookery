@@ -332,7 +332,7 @@ it.each([false, true])("closes only when save includes the latest text (typed wh
   }
 });
 
-it("shows the full file path and save state beside labeled editor actions", async () => {
+it("shows the file path and save state beside compact, named editor actions", async () => {
   const { key } = await openFile(hostId, original.path);
   edit(key, "draft");
   const write = pending<SaveOutcome>();
@@ -342,8 +342,11 @@ it("shows the full file path and save state beside labeled editor actions", asyn
     const action = (label: string) => [...toolbar.querySelectorAll("button")].find((button) => button.textContent?.trim() === label)!;
     expect(toolbar.textContent).toContain(original.path);
     expect(toolbar.querySelector('[role="status"]')?.textContent).toBe("Unsaved changes");
-    expect(action("Find / replace")).toBeDefined();
-    expect(action("History")).toBeDefined();
+    for (const label of ["Find / replace", "History", "Word wrap", "Show spaces"]) {
+      const tool = toolbar.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+      expect(tool?.textContent).toBe("");
+      expect(tool?.title).toContain(label);
+    }
     expect(element.querySelector('button[role="tab"][aria-selected="true"]')?.getAttribute("aria-label")).toBe("draft.txt, unsaved changes");
     await act(async () => action("Save").click());
     expect(toolbar.querySelector('[role="status"]')?.textContent).toBe("Saving…");
@@ -382,7 +385,7 @@ it("reveals the queued search line in an already mounted tab once the editor is 
   });
 });
 
-it("exposes editor View options as keyboard-accessible checked menu items", async () => {
+it("keeps editor view toggles focusable and announces their pressed state", async () => {
   const { status } = useVault.getState();
   const { prefs } = useEditor.getState();
   useVault.setState({ status: { initialised: true, unlocked: true, pin_set: false, pin_disabled: false, pin_length: null, pin_attempts_left: null } });
@@ -392,18 +395,19 @@ it("exposes editor View options as keyboard-accessible checked menu items", asyn
     await openFile(hostId, path);
     await withWorkspace(async (element, showEditor) => {
       await showEditor();
-      const view = element.querySelector<HTMLButtonElement>('button[title="View"]')!;
-      const items = () => [...document.querySelectorAll<HTMLButtonElement>('button[role="menuitemcheckbox"]')];
-      await act(async () => view.click());
-      expect(items().map((item) => item.textContent?.trim())).toEqual(["Word wrap", "Show spaces", "Hide values except on the active line"]);
-      const [wrap, spaces] = items();
-      expect(wrap.getAttribute("aria-checked")).toBe(String(prefs.wrap));
-      expect(document.activeElement).toBe(wrap);
-      await act(async () => wrap.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
-      expect(document.activeElement).toBe(spaces);
-      await act(async () => spaces.click());
-      await act(async () => view.click());
-      expect(items()[1].getAttribute("aria-checked")).toBe(String(!prefs.whitespace));
+      const toggles = [
+        ["Word wrap", prefs.wrap],
+        ["Show spaces", prefs.whitespace],
+        ["Hide values except on the active line", prefs.hideEnvValues],
+      ] as const;
+      for (const [label, pressed] of toggles) {
+        const toggle = element.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+        expect(toggle.getAttribute("aria-pressed")).toBe(String(pressed));
+        toggle.focus();
+        expect(document.activeElement).toBe(toggle);
+        await act(async () => toggle.click());
+        expect(toggle.getAttribute("aria-pressed")).toBe(String(!pressed));
+      }
     });
   } finally {
     useVault.setState({ status });

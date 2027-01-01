@@ -331,7 +331,7 @@ impl ConnectionManager {
         crate::update_credentials(&c.db, &c.vault, |vault| {
             let mut current = check()?;
             let login = c.db.save_identity(Identity {
-                id: crate::new_id(),
+                id: if Identity::is_private_id(&old.id) { Identity::new_private_id() } else { String::new() },
                 name: format!("{username}@{} (SSH key)", host.name),
                 auth: AuthKind::KeyFile,
                 key_path: Some(path),

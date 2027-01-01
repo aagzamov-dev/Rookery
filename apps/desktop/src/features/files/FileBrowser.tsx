@@ -441,6 +441,36 @@ export function FileBrowser({ hostId, visible, disconnected = false, variant }: 
             {showHidden ? <EyeOff size={14} /> : <Eye size={14} />}
           </Tool>
         </div>
+        {/* Keep the grid still between the first and second clicks of a double-click. */}
+        <div className="flex h-[calc(var(--file-tool-height)+4px)] min-w-0 basis-96 items-center overflow-x-auto">
+          {picked.length === 0 ? (
+            <span className="truncate px-1.5 text-xs text-muted">Select a file or folder for actions</span>
+          ) : (
+            <div role="group" aria-label={selected ? `Actions for ${selected.name}` : `Actions for ${picked.length} selected items`}
+              className="flex min-w-max items-center gap-0.5 rounded-md border border-accent-line bg-accent-bg/40 p-px">
+              <span className="min-w-0 max-w-32 truncate px-1.5 text-xs font-medium" title={selected?.path}>{selected?.name ?? `${picked.length} selected`}</span>
+              {!local && selected?.kind === "file" && (
+                <Tool label={`Download ${selected.name}`} text="Download" disabled={disconnected} onClick={() => void download(selected)}>
+                  <Download size={14} />
+                </Tool>
+              )}
+              {selected && (
+                <Tool label={selected.kind === "dir" ? `Open ${selected.name}` : `Edit ${selected.name}`}
+                  text={selected.kind === "dir" ? "Open" : "Edit"} disabled={disconnected}
+                  onClick={() => void (selected.kind === "dir" ? activate(selected) : editInRookery(selected))}>
+                  {selected.kind === "dir" ? <Folder size={14} /> : <FileCode2 size={14} />}
+                </Tool>
+              )}
+              <Tool label={selected ? `Actions for ${selected.name}` : `Actions for ${picked.length} selected items`} text={selected ? "More" : "Bulk actions"}
+                dropdown onClick={menu.below(selected ? () => itemsFor(selected) : multiMenu)}>
+                <MoreVertical size={14} />
+              </Tool>
+              <Tool label="Clear selection" text="Clear" onClick={clearSelection}>
+                <X size={14} />
+              </Tool>
+            </div>
+          )}
+        </div>
         {!local && panel && (
           <label className="ml-auto flex items-center gap-1.5 text-xs text-muted" title="Follow the folder of this server's terminal">
             <input type="checkbox" checked={st?.follow ?? true} onChange={(e) => patch(hostId, { follow: e.target.checked })} className="accent-accent" />
@@ -597,37 +627,11 @@ export function FileBrowser({ hostId, visible, disconnected = false, variant }: 
         </div>
       )}
 
-      <div className="shrink-0 border-t border-line px-2 py-1" style={{ height: toolHeight + 15 }}>
-        {picked.length > 0 ? (
-          <div role="group" aria-label={selected ? `Actions for ${selected.name}` : `Actions for ${picked.length} selected items`}
-            className="flex min-w-0 items-center gap-0.5 overflow-x-auto overflow-y-hidden rounded-md border border-accent-line bg-accent-bg/40 p-0.5 [scrollbar-width:none]">
-            <span className="min-w-16 flex-1 truncate px-1.5 text-xs font-medium" title={selected?.path}>{selected?.name ?? `${picked.length} selected`}</span>
-            {selected && (
-              <Tool label={selected.kind === "dir" ? `Open ${selected.name}` : `Edit ${selected.name}`}
-                text={selected.kind === "dir" ? "Open" : "Edit"} disabled={disconnected}
-                onClick={() => void (selected.kind === "dir" ? activate(selected) : editInRookery(selected))}>
-                {selected.kind === "dir" ? <Folder size={14} /> : <FileCode2 size={14} />}
-              </Tool>
-            )}
-            {!local && selected?.kind === "file" && (
-              <Tool label={`Download ${selected.name}`} text="Download" disabled={disconnected} onClick={() => void download(selected)}>
-                <Download size={14} />
-              </Tool>
-            )}
-            <Tool label={selected ? `Actions for ${selected.name}` : `Actions for ${picked.length} selected items`} text={selected ? "More" : "Bulk actions"}
-              dropdown onClick={menu.below(selected ? () => itemsFor(selected) : multiMenu)}>
-              <MoreVertical size={14} />
-            </Tool>
-            <Tool label="Clear selection" text="Clear" onClick={clearSelection}>
-              <X size={14} />
-            </Tool>
-          </div>
-        ) : (
-          <span className="flex items-center px-1.5 text-xs text-muted">
-            {listing && `${entries.length} ${entries.length === 1 ? "item" : "items"}`}
-          </span>
-        )}
-      </div>
+      {listing && (
+        <div className="shrink-0 border-t border-line px-3 py-1 text-xs text-muted">
+          {entries.length} {entries.length === 1 ? "item" : "items"}
+        </div>
+      )}
 
       {note && (
         <div className="flex items-start gap-2 border-t border-line px-3 py-2 text-xs text-muted">

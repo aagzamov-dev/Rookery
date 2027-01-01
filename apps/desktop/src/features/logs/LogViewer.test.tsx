@@ -39,7 +39,10 @@ it("copies and downloads the whole filtered selection, including lines outside t
   const matches = Array.from({ length: 2_400 }, (_, index) => `2026-12-31T23:00:00Z WARN retry ${index}`);
   const other = Array.from({ length: 2_599 }, (_, index) => `ERROR retry ${index}`);
   native.save.mockResolvedValue("/tmp/worker.log");
-  await act(async () => root.render(<LogViewer title="Worker logs" lines={[...matches, ...other, "WARN ready"]} ended={null} live />));
+  await act(async () => root.render(<LogViewer title="Worker logs" lines={[...matches, ...other, "WARN ready"]} ended={null} live compactActions />));
+  const download = node.querySelector<HTMLButtonElement>('button[aria-label="Download shown logs"]');
+  expect(download?.title).toBe("Download shown logs");
+  expect(download?.textContent).toBe("");
   const input = node.querySelector<HTMLInputElement>('input[aria-label="Search logs"]')!;
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "Retry");

@@ -33,7 +33,6 @@ import {
 } from "lucide-react";
 import { COMPUTER_ID } from "../features/local/target";
 import { useContextMenu, type MenuItem } from "../ui/ContextMenu";
-import { duplicateHost } from "../features/hosts/HostsTable";
 import { useHosts } from "../stores/hosts";
 import { pageTabId, serverTabId, useTabs, type PageKind } from "../stores/tabs";
 import { useSessions } from "../stores/sessions";
@@ -540,7 +539,8 @@ function HostRow({ host, depth, compact, onEdit }: { host: Host; depth: number; 
     {
       label: "Duplicate",
       icon: <Copy size={13} />,
-      onClick: () => void useHosts.getState().saveHost(duplicateHost(host)).then((copy) => shellHooks.editHost(copy)).catch(() => {}),
+      onClick: () => void useHosts.getState().duplicateHost(host).then((copy) => shellHooks.editHost(copy))
+        .catch((error) => notify("Could not duplicate server", error instanceof Error ? error.message : asCoreError(error).message)),
     },
   ];
   return (

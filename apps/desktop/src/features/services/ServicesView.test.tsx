@@ -51,6 +51,8 @@ function control(label: string) {
 
 it("sorts and filters services by state", async () => {
   await render();
+  expect(control("Logs for nginx").title).toBe("Open logs for nginx.service");
+  expect(control("Logs for nginx").textContent).toBe("");
   const unit = control("Sort by Unit");
   await act(async () => unit.click());
   expect(unit.closest("th")?.getAttribute("aria-sort")).toBe("descending");
@@ -70,6 +72,7 @@ it("keeps the journal open across service refresh, then restores focus on close"
   await act(async () => control("Refresh").click());
   expect(control("Logs for nginx").getAttribute("aria-pressed")).toBe("true");
   expect(element.querySelector('[aria-label="Service journal"]')).toBe(panel);
+  expect(control("Close logs").textContent).toContain("Close");
   await act(async () => control("Close logs").click());
   expect(useLogs.getState().journalTarget[hostId]).toBeNull();
   expect(element.querySelector('[aria-label="Service journal"]')).toBeNull();

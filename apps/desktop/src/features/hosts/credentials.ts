@@ -5,6 +5,7 @@ export function credentialsText(c: { address: string; port: number; username: st
   const lines = [`Host: ${c.address}`, `Port: ${c.port}`, `User: ${c.username}`];
   if (c.auth === "password") lines.push(c.password ? `Password: ${c.password}` : "Password: (not saved)");
   else if (c.auth === "key_file") lines.push(`Key file: ${c.keyPath ?? "(not set)"}`);
+  else if (c.auth === "agent") lines.push("Key: SSH agent");
   else lines.push("Key: private key stored in the Rookery vault");
   return lines.join("\n");
 }

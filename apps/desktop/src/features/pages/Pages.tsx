@@ -1,9 +1,11 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { KeyRound, ShieldCheck, Trash2 } from "lucide-react";
-import { api } from "../../ipc/api";
+import { api, asCoreError } from "../../ipc/api";
 import type { KnownHost } from "../../ipc/bindings/KnownHost";
+import type { AuthKind } from "../../ipc/bindings/AuthKind";
 import { askConfirm } from "../../stores/dialogs";
 import type { Host } from "../../ipc/bindings/Host";
+import type { Identity } from "../../ipc/bindings/Identity";
 import { useHosts } from "../../stores/hosts";
 import type { PageKind } from "../../stores/tabs";
 import { SnippetsPage } from "../snippets/SnippetsPage";
@@ -12,6 +14,15 @@ import { ShortcutsPage } from "../shortcuts/ShortcutsPage";
 import { DashboardPage } from "../dashboard/DashboardPage";
 import { BackupPage } from "../backup/BackupPage";
 import { HostsTable } from "../hosts/HostsTable";
+import { identityUsageById } from "../hosts/identityUsage";
+import { Button, TextInput } from "../../ui/primitives";
+
+const AUTH_LABELS: Record<AuthKind, string> = {
+  password: "Password",
+  key_file: "Local key file",
+  key_in_vault: "Private key in vault",
+  agent: "SSH agent",
+};
 
 /** Page tabs. None of them touch the network on open. */
 export function PageTab({ page, active, onEditHost }: { page: PageKind; active: boolean; onEditHost: (h: Host) => void }) {
@@ -43,26 +54,97 @@ function Soon({ title, version, text }: { title: string; version: string; text: 
 
 function HostsPage({ onEditHost }: { onEditHost: (h: Host) => void }) {
   const hosts = useHosts((s) => s.hosts);
+  const groups = useHosts((s) => s.groups);
   const identities = useHosts((s) => s.identities);
+  const [search, setSearch] = useState("");
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+  const usage = useMemo(() => identityUsageById(hosts, groups), [hosts, groups]);
+  const savedIdentities = identities.filter((identity) => !identity.id.startsWith("private-"));
+  const unusedLogins = identities.filter((identity) => identity.id.startsWith("private-") && !usage.has(identity.id));
+  const query = search.trim().toLowerCase();
+  const matching = savedIdentities.filter((identity) =>
+    [identity.name, identity.username, AUTH_LABELS[identity.auth]].some((text) => text.toLowerCase().includes(query)),
+  );
+
+  const removeUnusedLogin = async (identity: Identity) => {
+    setDeleting(true);
+    setDeleteError("");
+    try {
+      const confirmed = await askConfirm({
+        title: `Delete login “${identity.name}”?`,
+        body: "This removes the saved credentials for this unused server login.",
+        confirmLabel: "Delete login",
+        danger: true,
+      });
+      if (!confirmed) return;
+      const current = useHosts.getState();
+      if (current.hosts.some((host) => host.identity_id === identity.id) ||
+          current.groups.some((group) => group.identity_id === identity.id)) return;
+      await current.deleteIdentity(identity.id);
+    } catch (error) {
+      setDeleteError(asCoreError(error).message);
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   return (
     <div className="flex flex-wrap gap-6 p-6">
       <HostsTable onEditHost={onEditHost} />
       <Section title="Identities" icon={<KeyRound size={16} />}>
-        {identities.map((i) => (
-          <div key={i.id} className="flex flex-col gap-1 rounded-lg border border-line bg-panel2 p-3">
-            <span className="flex items-center gap-2">
-              <span className="font-semibold">{i.name}</span>
-              <span className="ml-auto text-[11px] text-muted">{hosts.filter((h) => h.identity_id === i.id).length} hosts</span>
-            </span>
-            <span className="font-mono text-[11px] text-muted">
-              {i.username} · {i.auth.replace(/_/g, " ")}
-              {i.has_password && " · password saved"}
-              {i.has_passphrase && " · passphrase saved"}
-            </span>
-          </div>
-        ))}
-        {identities.length === 0 && <p className="text-muted">Identities are created from the host editor.</p>}
+        {savedIdentities.length > 0 && (
+          <TextInput
+            type="search"
+            aria-label="Search identities"
+            placeholder="Search identities"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+          />
+        )}
+        {matching.map((identity) => {
+          const { hostCount, groupCount } = usage.get(identity.id) ?? { hostCount: 0, groupCount: 0 };
+          return (
+            <div key={identity.id} className="flex flex-col gap-1 rounded-lg border border-line bg-panel2 p-3">
+              <div className="flex flex-wrap items-baseline justify-between gap-x-2">
+                <span className="font-medium break-all">{identity.name}</span>
+                <span className="text-xs text-muted tabular-nums">
+                  {hostCount} {hostCount === 1 ? "host" : "hosts"}
+                  {groupCount > 0 && ` · ${groupCount} ${groupCount === 1 ? "group" : "groups"}`}
+                </span>
+              </div>
+              <span className="text-xs text-muted">
+                <span className="font-mono break-all">{identity.username}</span> · {AUTH_LABELS[identity.auth]}
+                {identity.has_password && " · password saved"}
+                {identity.has_passphrase && " · passphrase saved"}
+              </span>
+            </div>
+          );
+        })}
+        {savedIdentities.length === 0 && <p className="m-0 text-sm text-muted">Save a reusable identity when adding or editing a host.</p>}
+        {savedIdentities.length > 0 && matching.length === 0 && <p role="status" className="m-0 text-sm text-muted">No matching identities</p>}
       </Section>
+      {unusedLogins.length > 0 && (
+        <details className="w-full rounded-lg border border-line bg-panel p-3">
+          <summary className="cursor-pointer text-sm font-medium">Unused server logins ({unusedLogins.length})</summary>
+          <div className="mt-2 flex flex-col gap-2">
+            {unusedLogins.map((identity) => (
+              <div key={identity.id} className="flex items-center justify-between gap-3 border-t border-line pt-2">
+                <div className="min-w-0">
+                  <div className="break-all font-medium">{identity.name}</div>
+                  <div className="text-xs text-muted">
+                    <span className="break-all font-mono">{identity.username}</span> · {AUTH_LABELS[identity.auth]}
+                  </div>
+                </div>
+                <Button type="button" variant="ghost" disabled={deleting} aria-label={`Delete login ${identity.name}`} onClick={() => void removeUnusedLogin(identity)}>
+                  <Trash2 size={14} /> Delete
+                </Button>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+      {deleteError && <p role="alert" className="m-0 w-full text-sm text-prod-fg">{deleteError}</p>}
       <KnownHosts />
     </div>
   );

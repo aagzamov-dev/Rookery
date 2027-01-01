@@ -11,6 +11,7 @@ import {
   AlertTriangle,
   Copy,
   Eye,
+  EyeOff,
   File as FileIcon,
   FilePlus2,
   FolderOpen,
@@ -25,7 +26,6 @@ import {
   PinOff,
   Save,
   Search,
-  Settings2,
   Sparkles,
   WrapText,
   X,
@@ -100,14 +100,11 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
   const [history, setHistory] = useState(false);
   const [quick, setQuick] = useState(false);
   const tabMenu = useContextMenu();
-  const viewMenu = useContextMenu();
   const editorId = useId();
   const closeTabMenu = tabMenu.close;
-  const closeViewMenu = viewMenu.close;
   useEffect(() => {
     if (!visible || disconnected) closeTabMenu();
-    if (!visible) closeViewMenu();
-  }, [closeTabMenu, closeViewMenu, disconnected, visible]);
+  }, [closeTabMenu, disconnected, visible]);
   const treeRoot = useEditor((s) => s.roots[hostId] ?? null);
   const editorEl = useRef<HTMLDivElement>(null);
   const writesInFlight = useRef(new Set<string>());
@@ -417,13 +414,6 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
   const view = () => mounted.get(hostId)?.view ?? null;
   const pinned = !!doc && (pins ?? []).includes(doc.path);
   const saving = !!doc && savingKeys.has(doc.key);
-  const viewItems: MenuItem[] = [
-    { label: "Word wrap", icon: <WrapText size={13} />, checked: prefs.wrap, onClick: () => setPref({ wrap: !prefs.wrap }) },
-    { label: "Show spaces", icon: <Pilcrow size={13} />, checked: prefs.whitespace, onClick: () => setPref({ whitespace: !prefs.whitespace }) },
-  ];
-  if (doc?.lang === "env") {
-    viewItems.push({ label: "Hide values except on the active line", icon: <Eye size={13} />, checked: prefs.hideEnvValues, onClick: () => setPref({ hideEnvValues: !prefs.hideEnvValues }) });
-  }
 
   const onTabKey = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
@@ -524,8 +514,8 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
 
         {/* toolbar */}
         {doc && (
-          <div role="group" aria-label="File actions" className="flex flex-none flex-wrap items-center gap-x-2 border-b border-line bg-panel px-2 py-1 text-xs">
-            <div className="flex min-w-0 flex-[1_1_240px] items-center gap-2">
+          <div role="group" aria-label="File actions" className="flex flex-none flex-wrap items-center gap-1 border-b border-line bg-panel px-2 py-1 text-xs">
+            <div className="flex min-w-0 flex-[1_1_180px] items-center gap-2">
               <button
                 aria-label={`Copy file path ${doc.realPath}`}
                 onClick={() => void copyText(doc.realPath).then(
@@ -535,29 +525,37 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
                 title={`Copy ${doc.realPath}`}
                 className="flex h-7 min-w-0 items-center gap-1.5 rounded px-1.5 font-mono text-[11px] text-text hover:bg-panel2"
               >
-                <Copy size={12} className="flex-none text-muted" />
                 <span className="truncate">{doc.realPath}</span>
+                <Copy size={12} className="flex-none text-muted" aria-hidden />
               </button>
               <span role="status" className={clsx("flex-none whitespace-nowrap", doc.dirty ? "text-warn" : "text-muted")}>
                 {saving ? "Saving…" : doc.dirty ? "Unsaved changes" : doc.readOnly ? "Read-only" : "Saved"}
               </span>
             </div>
-            <Tool label={pinned ? "Unpin" : "Pin"} title={pinned ? "Remove from pinned files" : "Pin in the file tree"} onClick={() => useEditor.getState().togglePin(hostId, doc.path)}>
-              {pinned ? <PinOff size={13} /> : <Pin size={13} />}
+            <Tool label={pinned ? "Unpin" : "Pin"} title={pinned ? "Unpin from the file tree" : "Pin in the file tree"} onClick={() => useEditor.getState().togglePin(hostId, doc.path)}>
+              {pinned ? <PinOff size={13} aria-hidden /> : <Pin size={13} aria-hidden />}
             </Tool>
             <Tool label="Find / replace" title="Find / replace (Ctrl+F)" onClick={() => { const current = view(); if (current) openSearchPanel(current); }}>
-              <Search size={13} />
+              <Search size={13} aria-hidden />
             </Tool>
-            <Tool label="View" menu onClick={viewMenu.below(viewItems)}>
-              <Settings2 size={13} />
+            <Tool label="Word wrap" pressed={prefs.wrap} onClick={() => setPref({ wrap: !prefs.wrap })}>
+              <WrapText size={13} aria-hidden />
             </Tool>
-            <Tool label="History" title="Versions backed up before each save" onClick={() => setHistory(true)}>
-              <History size={13} />
+            <Tool label="Show spaces" pressed={prefs.whitespace} onClick={() => setPref({ whitespace: !prefs.whitespace })}>
+              <Pilcrow size={13} aria-hidden />
+            </Tool>
+            {doc.lang === "env" && (
+              <Tool label="Hide values except on the active line" pressed={prefs.hideEnvValues} onClick={() => setPref({ hideEnvValues: !prefs.hideEnvValues })}>
+                {prefs.hideEnvValues ? <EyeOff size={13} aria-hidden /> : <Eye size={13} aria-hidden />}
+              </Tool>
+            )}
+            <Tool label="History" title="History: versions backed up before each save" onClick={() => setHistory(true)}>
+              <History size={13} aria-hidden />
             </Tool>
             {canFormat(doc.lang) && !doc.readOnly && (
-              <Tool label="Format" title="Format (Shift+Alt+F)" onClick={() => void format(doc.key)}>
-                <Sparkles size={13} />
-              </Tool>
+              <button type="button" title="Format (Shift+Alt+F)" onClick={() => void format(doc.key)} className="flex h-7 flex-none items-center gap-1.5 rounded-md px-2 text-muted hover:bg-panel2 hover:text-text">
+                <Sparkles size={13} aria-hidden /> Format
+              </button>
             )}
             <button
               onClick={() => void save(doc.key)}
@@ -669,7 +667,6 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
         />
       )}
       {tabMenu.node}
-      {viewMenu.node}
       {quick && visible && <QuickOpen hostId={hostId} folder={treeRoot} onOpen={(p) => void open(p)} onClose={() => setQuick(false)} />}
       {history && doc && (
         <HistoryDialog
@@ -687,11 +684,11 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
   );
 }
 
-function Tool({ label, title = label, menu, onClick, children }: { label: string; title?: string; menu?: boolean; onClick: React.MouseEventHandler<HTMLButtonElement>; children: ReactNode }) {
+function Tool({ label, title = label, pressed, onClick, children }: { label: string; title?: string; pressed?: boolean; onClick: () => void; children: ReactNode }) {
   return (
-    <button title={title} aria-haspopup={menu ? "menu" : undefined} onClick={onClick} className="flex h-7 flex-none items-center gap-1.5 rounded-md px-2 text-text hover:bg-panel2">
+    <button type="button" aria-label={label} aria-pressed={pressed} title={title} onClick={onClick}
+      className={clsx("grid size-7 flex-none place-items-center rounded-md", pressed ? "bg-accent-bg text-text" : "text-muted hover:bg-panel2 hover:text-text")}>
       {children}
-      {label}
     </button>
   );
 }

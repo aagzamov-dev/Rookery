@@ -101,9 +101,9 @@ impl Sudo {
         }
     }
 
-    /// Turn auto sudo on or off. A typed `password` is kept for this app session, or saved as
-    /// the login's sudo password with `save`. Entering one clears an earlier refusal.
-    pub fn set(&self, host_id: &str, enabled: bool, password: Option<String>, save: bool) -> Result<SudoState> {
+    /// Turn auto sudo on or off. A typed password is kept for this app session or saved to the
+    /// specified identity if it is still the server's login. Entering one clears an earlier refusal.
+    pub fn set(&self, host_id: &str, enabled: bool, password: Option<String>, save_to_identity_id: Option<&str>) -> Result<SudoState> {
         if host_id == crate::computer::ID {
             return Err(Error::Other("Auto sudo is only for servers.".into()));
         }
@@ -112,9 +112,13 @@ impl Sudo {
             if p.contains(['\n', '\r', '\0']) {
                 return Err(Error::Other("The password cannot contain line breaks.".into()));
             }
-            if save {
+            if let Some(expected_id) = save_to_identity_id {
                 crate::update_credentials(&self.db, &self.vault, |vault| {
-                    let ident = self.db.save_identity(self.identity(host_id)?)?;
+                    let identity = self.identity(host_id)?;
+                    if identity.id != expected_id {
+                        return Err(Error::Other("The server's login changed. Restart Rookery before saving the sudo password.".into()));
+                    }
+                    let ident = self.db.save_identity(identity)?;
                     vault.set(&ident.secret_id("sudo"), &p)
                 })?;
                 self.typed.lock().remove(host_id);
@@ -343,9 +347,60 @@ mod tests {
         assert!(core.sudo.enabled("h1"));
         assert!(!core.sudo.enabled("h2"));
         assert!(!core.sudo.enabled(crate::computer::ID));
-        assert!(core.sudo.set(crate::computer::ID, true, None, false).is_err());
+        assert!(core.sudo.set(crate::computer::ID, true, None, None).is_err());
         assert_eq!(core.sudo.terminal_prefix("h1"), TERMINAL_SUDO);
         assert_eq!(core.sudo.terminal_prefix("h2"), "");
+    }
+
+    #[test]
+    fn saving_to_a_stale_login_leaves_the_replacement_login_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(dir.path()).unwrap();
+        core.vault.lock().create("test master password").unwrap();
+        let make_login = |id: &str| {
+            core.db.save_identity(crate::model::Identity {
+                id: id.into(),
+                name: id.into(),
+                username: "deploy".into(),
+                auth: AuthKind::Password,
+                key_path: None,
+                has_password: false,
+                has_key: false,
+                has_passphrase: false,
+                has_sudo: false,
+                updated_at: 0,
+            }).unwrap()
+        };
+        let private = make_login("private-deploy");
+        let shared = make_login("shared-deploy");
+        let shared_secret = shared.secret_id("sudo");
+        core.vault.lock().set(&shared_secret, "existing shared password").unwrap();
+        let mut server = crate::db::tests::host("Web", None);
+        server.identity_id = Some(private.id.clone());
+        let mut server = core.db.save_host(server).unwrap();
+
+        let other = crate::Core::init(dir.path()).unwrap();
+        let mut group = crate::db::tests::group("Production", None);
+        group.identity_id = Some(shared.id.clone());
+        let group = other.db.save_group(group).unwrap();
+        server.group_id = Some(group.id);
+        server.identity_id = None;
+        other.db.save_host(server.clone()).unwrap();
+
+        let error = core.sudo.set(&server.id, true, Some("private password".into()), Some(&private.id)).unwrap_err();
+        assert!(error.to_string().contains("The server's login changed"));
+        assert!(!core.sudo.enabled(&server.id));
+        assert_eq!(core.db.get_identity(&shared.id).unwrap().updated_at, shared.updated_at);
+        {
+            let vault = core.vault.lock();
+            assert!(!vault.has(&private.secret_id("sudo")));
+            assert_eq!(vault.get(&shared_secret).unwrap().unwrap().as_str(), "existing shared password");
+        }
+
+        core.sudo.set(&server.id, true, Some("new shared password".into()), Some(&shared.id)).unwrap();
+        assert_eq!(core.vault.lock().get(&shared_secret).unwrap().unwrap().as_str(), "new shared password");
+        assert!(core.db.get_identity(&shared.id).unwrap().updated_at > shared.updated_at);
+        assert!(core.sudo.enabled(&server.id));
     }
 
     #[test]
@@ -362,11 +417,11 @@ mod tests {
         assert!(!core.sudo.term_auto_allowed("t2", "h1"));
         assert!(core.sudo.state("h1").error.is_some());
         // "Save" without a new password does not retry the refused one...
-        assert!(core.sudo.set("h1", true, None, false).is_err());
+        assert!(core.sudo.set("h1", true, None, None).is_err());
         assert!(core.sudo.docker("h1").is_err());
         // ...turning it off and on again is the explicit retry.
-        core.sudo.set("h1", false, None, false).unwrap();
-        assert!(core.sudo.set("h1", true, None, false).unwrap().error.is_none());
+        core.sudo.set("h1", false, None, None).unwrap();
+        assert!(core.sudo.set("h1", true, None, None).unwrap().error.is_none());
         core.sudo.mark_refused("h1", "sudo: incorrect password");
         core.sudo.typed.lock().clear();
         core.sudo.refused.lock().clear();

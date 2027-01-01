@@ -8,6 +8,7 @@ import type { LogExportJob } from "../ipc/bindings/LogExportJob";
 import type { SudoState } from "../ipc/bindings/SudoState";
 import { api, asCoreError } from "../ipc/api";
 import { matchedImportRefs } from "../features/docker/images";
+import { useHosts } from "./hosts";
 import { useSessions } from "./sessions";
 import { sampleUpload, type UploadSample } from "./uploadProgress";
 
@@ -92,7 +93,7 @@ interface SudoStore {
   /** Auto sudo per server, as last read from the core. */
   byHost: Record<string, SudoState>;
   load: (hostId: string) => Promise<SudoState | null>;
-  set: (hostId: string, enabled: boolean, password?: string, save?: boolean) => Promise<SudoState>;
+  set: (hostId: string, enabled: boolean, password?: string, saveToIdentityId?: string) => Promise<SudoState>;
   clear: () => void;
 }
 
@@ -108,9 +109,16 @@ export const useDockerSudo = create<SudoStore>((set) => ({
       return null;
     }
   },
-  set: async (hostId, enabled, password, save = false) => {
-    const st = await api.sudoSet(hostId, enabled, password, save);
+  set: async (hostId, enabled, password, saveToIdentityId) => {
+    const st = await api.sudoSet(hostId, enabled, password, saveToIdentityId);
     set((s) => ({ byHost: { ...s.byHost, [hostId]: st } }));
+    if (saveToIdentityId && password) {
+      try {
+        useHosts.setState({ identities: await api.identitiesList() });
+      } catch (cause) {
+        throw new Error("The sudo password was saved, but the login list could not refresh. Reload the server list before editing or copying this login.", { cause });
+      }
+    }
     return st;
   },
   clear: () => set({ byHost: {} }),

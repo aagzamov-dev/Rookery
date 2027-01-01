@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import clsx from "clsx";
-import { ArrowDown, ArrowUp, Pause, Play, RefreshCw, Search, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Pause, Play, RefreshCw, Search, Square, X, Zap } from "lucide-react";
 import { api, asCoreError } from "../../ipc/api";
 import type { Process } from "../../ipc/bindings/Process";
 import { askConfirm } from "../../stores/dialogs";
@@ -10,18 +10,18 @@ import { terminalRegistry } from "../server-tab/terminal/registry";
 
 const EVERY_MS = 5_000;
 const columns = [
-  { key: "command", label: "Command", width: undefined, numeric: false },
-  { key: "pid", label: "PID", width: 60, numeric: true },
-  { key: "user", label: "User", width: 88, numeric: false },
-  { key: "cpu", label: "CPU", width: 64, numeric: true },
+  { key: "pid", label: "PID", width: 82, numeric: true },
+  { key: "user", label: "User", width: 122, numeric: false },
+  { key: "cpu", label: "CPU", width: 76, numeric: true },
   { key: "mem", label: "Memory", width: 76, numeric: true },
-  { key: "elapsed_s", label: "Uptime", width: 76, numeric: true },
+  { key: "elapsed_s", label: "Uptime", width: 92, numeric: true },
+  { key: "command", label: "Command", width: undefined, numeric: false },
 ] as const;
 type Sort = { key: typeof columns[number]["key"]; direction: "ascending" | "descending" };
 type Sample = { rows: Process[]; started: number; ended: number };
 type ProcessTarget = Pick<Sample, "started" | "ended"> & { process: Process };
 
-const control = "inline-flex min-h-7 items-center gap-1.5 rounded-md border border-line px-2 text-xs text-muted hover:bg-panel2 hover:text-text disabled:opacity-50";
+const control = "grid size-7 flex-none place-items-center rounded-md border border-line text-muted hover:bg-panel2 hover:text-text disabled:opacity-50";
 const cell = "border-b border-line px-2";
 const fmtElapsed = (s: number) => {
   if (s < 60) return `${s}s`;
@@ -169,6 +169,7 @@ function HostProcesses({ hostId, visible }: { hostId: string; visible: boolean }
   };
 
   const needle = q.trim().toLowerCase();
+  const pauseLabel = paused ? "Resume" : "Pause";
   const rows = sample?.rows.filter((p) => !needle || p.command.toLowerCase().includes(needle) || p.user.toLowerCase().includes(needle) || String(p.pid) === needle) ?? [];
   rows.sort((a, b) => {
     const left = a[sort.key];
@@ -178,21 +179,20 @@ function HostProcesses({ hostId, visible }: { hostId: string; visible: boolean }
   });
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-bg p-2">
-      <section aria-label="Processes" className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-line bg-panel">
-        <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
+    <div className="flex h-full min-h-0 flex-col bg-bg p-3">
+      <section aria-label="Processes" className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-panel">
+        <div className="flex flex-wrap items-center gap-2 border-b border-line px-3.5 py-2.5">
           <h2 className="m-0 text-sm font-semibold">Processes</h2>
           <span className="text-xs text-muted">{sample ? `Top ${sample.rows.length} by CPU · ` : ""}{paused ? "Paused" : visible ? "Refreshes every 5 s" : "Refresh suspended"}</span>
-          <label className="ml-auto flex h-7 min-w-32 flex-1 basis-32 items-center gap-1.5 rounded-md border border-line bg-bg px-2 text-muted focus-within:border-accent sm:max-w-48">
+          <label className="ml-auto flex h-7 w-40 max-w-full items-center gap-1.5 rounded-md border border-line bg-bg px-2 text-muted focus-within:border-accent">
             <Search size={13} aria-hidden />
-            <input aria-label="Filter processes" placeholder="Command, user or PID" value={q} onChange={(event) => setQ(event.target.value)} className="w-full min-w-0 bg-transparent text-xs text-text outline-none" />
+            <input aria-label="Filter processes" placeholder="Filter" value={q} onChange={(event) => setQ(event.target.value)} className="w-full min-w-0 bg-transparent text-xs text-text outline-none" />
           </label>
-          <button type="button" onClick={togglePaused} className={control}>
+          <button type="button" aria-label={pauseLabel} title={pauseLabel} onClick={togglePaused} className={control}>
             {paused ? <Play size={12} aria-hidden /> : <Pause size={12} aria-hidden />}
-            {paused ? "Resume" : "Pause"}
           </button>
           <button type="button" aria-label="Refresh" disabled={!visible || loading} title={visible ? "Refresh processes" : "Reconnect to refresh processes"} onClick={() => void load()} className={control}>
-            <RefreshCw size={12} aria-hidden className={loading && visible ? "animate-spin" : undefined} /> Refresh
+            <RefreshCw size={12} aria-hidden className={loading && visible ? "animate-spin motion-reduce:animate-none" : undefined} />
           </button>
         </div>
         {err && <div role="alert" className="border-b border-line px-3 py-2 text-xs text-bad">{err}</div>}
@@ -208,9 +208,9 @@ function HostProcesses({ hostId, visible }: { hostId: string; visible: boolean }
           <table aria-label="Server processes" className="w-full min-w-[676px] table-fixed border-separate border-spacing-0 text-xs">
             <colgroup>
               {columns.map((column) => <col key={column.key} style={{ width: column.width }} />)}
-              <col className="w-36" />
+              <col className="w-20" />
             </colgroup>
-            <thead className="sticky top-0 z-20 bg-panel2">
+            <thead className="sticky top-0 z-20 bg-panel">
               <tr>
                 {columns.map(({ key, label, numeric }) => {
                   const direction = sort.key === key ? sort.direction : undefined;
@@ -218,14 +218,14 @@ function HostProcesses({ hostId, visible }: { hostId: string; visible: boolean }
                   return (
                     <th key={key} scope="col" aria-sort={direction} className="border-b border-line">
                       <button type="button" aria-label={`Sort by ${label}`} onClick={() => setSort({ key, direction: direction === "descending" || (!direction && !numeric) ? "ascending" : "descending" })}
-                        className={clsx("flex h-8 w-full items-center gap-1 rounded px-2 font-medium hover:bg-panel hover:text-text", numeric && "justify-end", direction ? "text-text" : "text-muted")}>
+                        className={clsx("flex h-8 w-full items-center gap-1 rounded px-2 text-[11px] tracking-wider uppercase hover:bg-panel2 hover:text-text", numeric && key !== "pid" && "justify-end", direction ? "text-text" : "text-muted")}>
                         {label}
                         {direction && <SortIcon size={12} aria-hidden className="shrink-0 text-accent" />}
                       </button>
                     </th>
                   );
                 })}
-                <th scope="col" className="border-b border-line px-2 text-right font-medium text-muted">Actions</th>
+                <th scope="col" className="border-b border-line"><span className="sr-only">Actions</span></th>
               </tr>
             </thead>
             <tbody>
@@ -235,24 +235,24 @@ function HostProcesses({ hostId, visible }: { hostId: string; visible: boolean }
                 const label = `${p.command} (PID ${p.pid})`;
                 const disabled = !visible || pending || p.pid <= 1;
                 return (
-                  <tr key={p.pid} className={chosen ? "bg-accent-bg" : "hover:bg-panel2"}>
-                    <th scope="row" className={clsx(cell, "h-[calc(32px+var(--interface-spacing-extra,0px))] text-left")}>
+                  <tr key={p.pid} className={clsx("group/process", chosen ? "bg-accent-bg" : "hover:bg-panel2")}>
+                    <td className={clsx(cell, "font-mono tabular-nums")}>{p.pid}</td>
+                    <td title={p.user} className={clsx(cell, "truncate text-muted")}>{p.user}</td>
+                    <td className={clsx(cell, "text-right font-mono tabular-nums", p.cpu > 80 ? "text-bad" : p.cpu > 40 && "text-warn")}>{p.cpu.toFixed(1)}%</td>
+                    <td className={clsx(cell, "text-right font-mono tabular-nums")}>{p.mem.toFixed(1)}%</td>
+                    <td className={clsx(cell, "text-right text-muted tabular-nums")}>{fmtElapsed(p.elapsed_s)}</td>
+                    <th scope="row" className={clsx(cell, "h-[calc(36px+var(--interface-spacing-extra,0px))] text-left")}>
                       <button type="button" title={label} aria-label={`Select ${label}`} aria-pressed={chosen}
                         onClick={() => setSelected(chosen ? null : target)} className="block w-full truncate rounded text-left font-mono font-medium hover:text-accent">
                         {p.command}
                       </button>
                     </th>
-                    <td className={clsx(cell, "text-right font-mono tabular-nums")}>{p.pid}</td>
-                    <td title={p.user} className={clsx(cell, "truncate text-muted")}>{p.user}</td>
-                    <td className={clsx(cell, "text-right font-mono tabular-nums", p.cpu > 80 ? "text-bad" : p.cpu > 40 && "text-warn")}>{p.cpu.toFixed(1)}%</td>
-                    <td className={clsx(cell, "text-right font-mono tabular-nums")}>{p.mem.toFixed(1)}%</td>
-                    <td className={clsx(cell, "text-right text-muted tabular-nums")}>{fmtElapsed(p.elapsed_s)}</td>
                     <td className={cell}>
-                      <div className="flex justify-end gap-1">
+                      <div className="flex justify-end gap-1 opacity-0 group-focus-within/process:opacity-100 group-hover/process:opacity-100 [@media(hover:none)]:opacity-100">
                         <button type="button" aria-label={`Stop ${label}`} title="Stop with SIGTERM" disabled={disabled} onClick={() => void kill(target, false)}
-                          className="rounded px-2 py-1 text-muted hover:bg-line hover:text-text disabled:opacity-45">Stop</button>
+                          className="grid size-7 place-items-center rounded-md text-muted hover:bg-line hover:text-text disabled:opacity-45"><Square size={12} aria-hidden /></button>
                         <button type="button" aria-label={`Force kill ${label}`} title="Force kill with SIGKILL" disabled={disabled} onClick={() => void kill(target, true)}
-                          className="rounded px-2 py-1 text-bad hover:bg-bad/10 disabled:opacity-45">Force kill</button>
+                          className="grid size-7 place-items-center rounded-md text-bad hover:bg-bad/10 disabled:opacity-45"><Zap size={13} aria-hidden /></button>
                       </div>
                     </td>
                   </tr>

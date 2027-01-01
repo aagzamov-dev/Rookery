@@ -135,11 +135,46 @@ pub fn hosts_list(s: State<'_, AppState>) -> Result<Vec<Host>> {
 }
 
 #[tauri::command]
-pub fn host_save(s: State<'_, AppState>, host: Host) -> Result<Host> {
+pub fn host_save(s: State<'_, AppState>, host: Host, require_group_login: Option<bool>) -> Result<Host> {
     if host.name.trim().is_empty() || host.address.trim().is_empty() {
         return Err(Error::Other("name and address are required".into()));
     }
-    s.core.db.save_host(host)
+    s.core.db.save_host_if_current(host, require_group_login.unwrap_or_default())
+}
+
+/// Save a server and its login as one credential transaction.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn host_login_save(
+    s: State<'_, AppState>,
+    host: Host,
+    source_id: Option<String>,
+    source_version: Option<i64>,
+    identity: Identity,
+    password: Option<String>,
+    key: Option<String>,
+    passphrase: Option<String>,
+    sudo: Option<String>,
+    copy: bool,
+    allow_shared: Option<bool>,
+    private_login: Option<bool>,
+) -> Result<(Host, Identity)> {
+    let core = s.core.clone();
+    blocking(move || {
+        core.save_host_login(
+            host,
+            source_id.as_deref(),
+            source_version,
+            identity,
+            password.as_deref(),
+            key.as_deref(),
+            passphrase.as_deref(),
+            sudo.as_deref(),
+            copy,
+            allow_shared.unwrap_or_default(),
+            private_login.unwrap_or_default(),
+        )
+    }).await
 }
 
 #[tauri::command]
@@ -540,12 +575,12 @@ pub fn sudo_state(s: State<'_, AppState>, host_id: String) -> rookery_core::sudo
     s.core.sudo.state(&host_id)
 }
 
-/// `password`: typed now (kept for this app session, or saved to the login with `save`).
+/// Keep a typed password for this app session or save it to the specified login.
 /// Restarts the server's running Docker collectors so they switch right away.
 #[tauri::command]
-pub async fn sudo_set(s: State<'_, AppState>, host_id: String, enabled: bool, password: Option<String>, save: bool) -> Result<rookery_core::sudo::SudoState> {
+pub async fn sudo_set(s: State<'_, AppState>, host_id: String, enabled: bool, password: Option<String>, save_to_identity_id: Option<String>) -> Result<rookery_core::sudo::SudoState> {
     if !s.core.vault.lock().is_unlocked() { return Err(Error::VaultLocked); }
-    let state = s.core.sudo.set(&host_id, enabled, password, save)?;
+    let state = s.core.sudo.set(&host_id, enabled, password, save_to_identity_id.as_deref())?;
     s.core.subscriptions.restart_docker(&host_id).await;
     Ok(state)
 }

@@ -42,7 +42,7 @@ export function ShellTabs({ hostId }: { hostId: string }) {
   }
 
   return (
-    <div role="group" aria-label="Shell tabs" className="flex min-w-14 max-w-[30%] items-center gap-1 rounded-md border border-line px-1">
+    <div role="group" aria-label="Shell tabs" className="flex min-w-24 max-w-64 items-center gap-1 rounded-md border border-line px-1">
       {!local && (
         <span className="grid size-4 shrink-0 place-items-center" role="img" aria-label={status} title={status}>
           <StatusDot state={state} />

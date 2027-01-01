@@ -131,7 +131,7 @@ export function SchemaTree({ tree, loading, error, dialect, system, requestsDisa
                 clearSearch();
               }
             }}
-            placeholder="Search schema"
+            placeholder="Filter tables / columns"
             aria-label="Search schemas, tables, and columns"
             className="min-w-0 flex-1 bg-transparent text-xs text-text outline-none placeholder:text-muted [&::-webkit-search-cancel-button]:hidden"
           />

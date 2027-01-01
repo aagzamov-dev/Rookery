@@ -8,20 +8,16 @@ import { asCoreError } from "../../ipc/api";
 import { askConfirm, askText } from "../../stores/dialogs";
 import { useHosts } from "../../stores/hosts";
 import { Button, EnvTag, Select } from "../../ui/primitives";
+import { effectiveIdentityId } from "./identityUsage";
 
 const ENVS: EnvLabel[] = ["none", "prod", "staging", "dev", "lab", "client"];
-
-/** A copy of a server, ready to save: new id, "(copy)" name, same login and settings. */
-export function duplicateHost(h: Host): Host {
-  return { ...h, id: "", name: `${h.name} (copy)`, created_at: 0, updated_at: 0 };
-}
 
 /** Hosts list with multi-select and bulk actions (docs/03 §7.3). */
 export function HostsTable({ onEditHost }: { onEditHost: (h: Host) => void }) {
   const hosts = useHosts((s) => s.hosts);
   const groups = useHosts((s) => s.groups);
   const identities = useHosts((s) => s.identities);
-  const { saveHost, deleteHost } = useHosts.getState();
+  const { saveHost, deleteHost, duplicateHost } = useHosts.getState();
   const [q, setQ] = useState("");
   const [sel, setSel] = useState<Set<string>>(new Set());
   const [msg, setMsg] = useState<string | null>(null);
@@ -43,8 +39,17 @@ export function HostsTable({ onEditHost }: { onEditHost: (h: Host) => void }) {
   const allShown = rows.length > 0 && rows.every((h) => sel.has(h.id));
 
   const bulk = async (label: string, change: (h: Host) => Host) => {
+    const changes = selected.map((current) => ({ current, next: change(current) }));
+    for (const { current, next } of changes) {
+      if (next.identity_id !== null || (current.identity_id === null && current.group_id === next.group_id)) continue;
+      const identityId = effectiveIdentityId(next, groups);
+      if (!identities.some((identity) => identity.id === identityId)) {
+        setMsg(`${current.name} needs a group with a default login. Choose a different group or set a login first.`);
+        return;
+      }
+    }
     try {
-      for (const h of selected) await saveHost(change(h));
+      for (const { next } of changes) await saveHost(next);
       setMsg(`${label} · ${selected.length} server${selected.length === 1 ? "" : "s"}`);
     } catch (e) {
       setMsg(asCoreError(e).message);
@@ -96,7 +101,7 @@ export function HostsTable({ onEditHost }: { onEditHost: (h: Host) => void }) {
           >
             <option value="">Set login…</option>
             <option value="__inherit">Inherit from group</option>
-            {identities.map((i) => (
+            {identities.filter((i) => !i.id.startsWith("private-")).map((i) => (
               <option key={i.id} value={i.id}>
                 {i.name} — {i.username}
               </option>
@@ -202,7 +207,7 @@ export function HostsTable({ onEditHost }: { onEditHost: (h: Host) => void }) {
                 title="Duplicate"
                 className="grid h-7 w-7 place-items-center rounded text-muted hover:bg-panel2 hover:text-text"
                 onClick={async () => {
-                  const copy = await saveHost(duplicateHost(h)).catch((e) => {
+                  const copy = await duplicateHost(h).catch((e) => {
                     setMsg(asCoreError(e).message);
                     return null;
                   });

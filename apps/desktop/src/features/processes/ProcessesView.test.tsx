@@ -50,6 +50,15 @@ async function confirm(label: string) {
   });
 }
 
+it("places PID first and exposes names for compact process actions", async () => {
+  await render();
+  expect(element.querySelector("thead th")?.textContent).toBe("PID");
+  expect(element.querySelector("tbody tr")?.firstElementChild?.textContent).toBe("32");
+  const stop = control("Stop nginx (PID 32)");
+  expect(stop.title).toContain("SIGTERM");
+  expect(stop.textContent).toBe("");
+});
+
 it("sorts by numeric memory and retains the selected process after refresh", async () => {
   await render();
   const sort = control("Sort by Memory");
@@ -99,18 +108,14 @@ it("keeps paused rows when an automatic refresh finishes and allows manual refre
     const inFlight = new Promise<Process[]>((resolve) => { completeRefresh = resolve; });
     const hotterWorker = { ...worker, cpu: 90 };
     const firstRow = () => element.querySelector("tbody tr")?.textContent;
-    const clickText = async (label: string) => {
-      const button = [...element.querySelectorAll("button")].find((item) => item.textContent?.trim() === label);
-      expect(button, label).toBeDefined();
-      await act(async () => button?.click());
-    };
+    const clickControl = (label: string) => act(async () => control(label).click());
 
     await render();
     expect(firstRow()).toContain("nginx");
     list.mockReturnValueOnce(inFlight).mockResolvedValue([web, hotterWorker]);
     await act(async () => vi.advanceTimersByTime(5_000));
     expect(list).toHaveBeenCalledTimes(2);
-    await clickText("Pause");
+    await clickControl("Pause");
     await act(async () => completeRefresh([web, hotterWorker]));
     expect(firstRow()).toContain("nginx");
     await act(async () => vi.advanceTimersByTime(15_000));
@@ -121,7 +126,7 @@ it("keeps paused rows when an automatic refresh finishes and allows manual refre
     expect(firstRow()).toContain("worker");
 
     list.mockResolvedValue([web, worker]);
-    await clickText("Resume");
+    await clickControl("Resume");
     expect(list).toHaveBeenCalledTimes(4);
     expect(firstRow()).toContain("nginx");
   } finally {

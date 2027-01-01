@@ -104,6 +104,15 @@ export function asCoreError(e: unknown): CoreError {
 }
 
 /** Secret update: undefined = keep, "" = delete, value = set. */
+function identitySecretArgs(s: IdentitySecrets) {
+  return {
+    password: s.password ?? null,
+    key: s.key ?? null,
+    passphrase: s.passphrase ?? null,
+    sudo: s.sudo ?? null,
+  };
+}
+
 export interface IdentitySecrets {
   password?: string;
   key?: string;
@@ -116,7 +125,7 @@ export type ArchiveMode = "zip" | "unzip" | "targz" | "untargz";
 // Commands that can create work or change the state reviewed for shutdown.
 const workCommands = new Set([
   "vault_create", "vault_set_pin", "vault_change_pin", "setup_passwordless", "sudo_set",
-  "group_save", "group_delete", "host_save", "host_delete", "host_trust_key", "known_host_forget",
+  "group_save", "group_delete", "host_save", "host_login_save", "host_delete", "host_trust_key", "known_host_forget",
   "identity_save", "identity_delete", "sql_conn_save", "sql_conn_delete", "import_apply",
   "backup_set_config", "backup_set_password", "file_write_text", "snippet_save", "snippet_delete",
   "database_file_start", "sql_run", "sql_table_rows", "sql_table_update_cell", "sql_tx", "sql_use",
@@ -195,7 +204,13 @@ export const api = {
   groupSave: (group: Group) => invoke<Group>("group_save", { group }),
   groupDelete: (id: string) => invoke<void>("group_delete", { id }),
   hostsList: () => invoke<Host[]>("hosts_list"),
-  hostSave: (host: Host) => invoke<Host>("host_save", { host }),
+  hostSave: (host: Host, requireGroupLogin?: boolean) =>
+    invoke<Host>("host_save", requireGroupLogin ? { host, requireGroupLogin } : { host }),
+  hostLoginSave: (host: Host, source: Identity | null, identity: Identity, s: IdentitySecrets, copy: boolean, allowShared = false, privateLogin = false) =>
+    invoke<[Host, Identity]>("host_login_save", {
+      host, sourceId: source?.id ?? null, sourceVersion: source?.updated_at ?? null,
+      identity, copy, allowShared, privateLogin, ...identitySecretArgs(s),
+    }),
   systemKeys: () => invoke<string[]>("system_keys"),
   setupPasswordless: (host: Host, identity: Identity, keyName: string | null, passphrase: string, password: string, confirmed: boolean) =>
     invoke<string>("setup_passwordless", { hostId: host.id, updatedAt: host.updated_at, identityId: identity.id, username: identity.username, keyName, passphrase, password, confirmed }),
@@ -205,10 +220,7 @@ export const api = {
   identitySave: (identity: Identity, s: IdentitySecrets = {}) =>
     invoke<Identity>("identity_save", {
       identity,
-      password: s.password ?? null,
-      key: s.key ?? null,
-      passphrase: s.passphrase ?? null,
-      sudo: s.sudo ?? null,
+      ...identitySecretArgs(s),
     }),
   identityDelete: (id: string) => invoke<void>("identity_delete", { id }),
   refreshEffective: (hostId: string) => invoke<EffectiveRefresh>("refresh_effective", { hostId }),
@@ -267,9 +279,9 @@ export const api = {
   /** Fills a `[sudo]` prompt only when auto sudo is on for the server; false = not filled. */
   termSudoAuto: (termId: string) => invoke<boolean>("term_sudo_auto", { termId }),
   sudoState: (hostId: string) => invoke<SudoState>("sudo_state", { hostId }),
-  /** password: typed now (this app session only, or saved to the login with `save`). */
-  sudoSet: (hostId: string, enabled: boolean, password?: string, save = false) =>
-    invoke<SudoState>("sudo_set", { hostId, enabled, password: password || null, save }),
+  /** Keep a typed password for this app session or save it to the specified login. */
+  sudoSet: (hostId: string, enabled: boolean, password?: string, saveToIdentityId?: string) =>
+    invoke<SudoState>("sudo_set", { hostId, enabled, password: password || null, saveToIdentityId: saveToIdentityId ?? null }),
 
   // import / export (paths come from file dialogs)
   fileReadText: (path: string) => invoke<string>("file_read_text", { path }),

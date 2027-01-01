@@ -2,7 +2,7 @@ import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { save } from "@tauri-apps/plugin-dialog";
 import clsx from "clsx";
-import { ArrowDownToLine, Copy, Download, Eraser, Search, WrapText } from "lucide-react";
+import { ArrowDownToLine, Copy, Download, Eraser, Loader2, Search, WrapText } from "lucide-react";
 import { api, asCoreError } from "../../ipc/api";
 import { copyText } from "../../ipc/clipboard";
 import { levelOf, splitTs, type Level } from "../../stores/logs";
@@ -20,12 +20,13 @@ export interface Props {
   paused?: boolean;
   dropped?: number;
   downloadName?: string;
+  compactActions?: boolean;
 }
 
 type Filter = "all" | "error" | "warn";
 type ParsedLine = { id: number; raw: string; lower: string; level: Level; time: string | null; text: string };
 
-export function LogViewer({ title, lines, ended, live, onClear, actions, controls, historical, paused, dropped = 0, downloadName = "logs.log" }: Props) {
+export function LogViewer({ title, lines, ended, live, onClear, actions, controls, historical, paused, dropped = 0, downloadName = "logs.log", compactActions = false }: Props) {
   const [filter, setFilter] = useState<Filter>("all");
   const [q, setQ] = useState("");
   const [wrap, setWrap] = useState(false);
@@ -161,10 +162,11 @@ export function LogViewer({ title, lines, ended, live, onClear, actions, control
             <WrapText size={13} aria-hidden />
           </IconBtn>
           <IconBtn label="Copy shown logs" disabled={!shown.length} onClick={() => void copyShown()}>
-            <Copy size={13} aria-hidden /> Copy
+            <Copy size={13} aria-hidden />{!compactActions && " Copy"}
           </IconBtn>
-          <IconBtn label="Download shown logs" disabled={!shown.length || saving} onClick={() => void downloadShown()}>
-            <Download size={13} aria-hidden /> {saving ? "Saving…" : "Download"}
+          <IconBtn label={compactActions && saving ? "Saving logs…" : "Download shown logs"} disabled={!shown.length || saving} onClick={() => void downloadShown()}>
+            {compactActions && saving ? <Loader2 size={13} aria-hidden className="animate-spin motion-reduce:animate-none" /> : <Download size={13} aria-hidden />}
+            {!compactActions && (saving ? " Saving…" : " Download")}
           </IconBtn>
           {onClear && (
             <IconBtn label="Clear local log view" disabled={!lines.length} onClick={onClear}>

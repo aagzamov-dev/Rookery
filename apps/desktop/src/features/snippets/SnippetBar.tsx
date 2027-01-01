@@ -32,7 +32,7 @@ export function SnippetBar({ hostId, disconnected = false }: { hostId: string; d
   return (
     <div className="@container flex w-full min-w-0 items-center gap-1">
       {scoped.length === 0 ? (
-        <Button variant="ghost" onClick={() => useTabs.getState().openPage("snippets")} className="h-7 min-w-0 px-2 text-xs">
+        <Button variant="ghost" onClick={() => useTabs.getState().openPage("snippets")} className="h-[24px]! min-w-0 px-2! text-xs!">
           <Zap size={12} className="shrink-0" aria-hidden="true" />
           <span className="truncate">Add snippets</span>
         </Button>
@@ -48,7 +48,7 @@ export function SnippetBar({ hostId, disconnected = false }: { hostId: string; d
                 disabled={disconnected}
                 onMouseDown={(event) => event.preventDefault()} // Keep terminal focus for pointer quick actions.
                 onClick={(event) => void runSnippet(snippet, hostId, event.shiftKey ? "paste" : undefined)}
-                className="flex h-7 min-w-0 items-center gap-1 rounded-md border border-line bg-panel px-2 text-xs hover:border-accent-line"
+                className="flex h-[24px] min-w-0 max-w-40 items-center gap-1 rounded-md border border-line bg-panel px-2 text-xs hover:border-accent-line"
               >
                 {snippet.run_mode === "new_terminal" && <Play size={12} className="shrink-0 text-accent" aria-hidden="true" />}
                 <span className="truncate">{snippet.name}</span>
@@ -60,7 +60,7 @@ export function SnippetBar({ hostId, disconnected = false }: { hostId: string; d
             aria-label="Browse snippets"
             aria-haspopup="dialog"
             onClick={() => setBrowsing(true)}
-            className="h-7 shrink-0 px-2 text-xs"
+            className="h-[24px]! shrink-0 px-2! text-xs!"
           >
             <Search size={12} aria-hidden="true" /> Snippets
           </Button>

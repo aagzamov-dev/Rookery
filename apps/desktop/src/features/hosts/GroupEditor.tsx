@@ -4,6 +4,7 @@ import { asCoreError } from "../../ipc/api";
 import type { Group } from "../../ipc/bindings/Group";
 import { emptyGroup, useHosts } from "../../stores/hosts";
 import { Button, Field, Modal, Select, TextInput } from "../../ui/primitives";
+import { effectiveIdentityId } from "./identityUsage";
 import { RefreshFields } from "./RefreshFields";
 
 const COLORS = ["#FF7A7A", "#F2BA45", "#57C994", "#8AB4FF", "#C792EA", "#7FDBCA", "#A3ADC2"];
@@ -15,6 +16,13 @@ export function GroupEditor({ group, onClose }: { group: Group | null; onClose: 
   const deleteGroup = useHosts((s) => s.deleteGroup);
   const [g, setG] = useState<Group>(group ?? emptyGroup());
   const [err, setErr] = useState<string | null>(null);
+  const savedIdentities = identities.filter((identity) => !identity.id.startsWith("private-"));
+  const inheritedId = effectiveIdentityId({ group_id: g.id, identity_id: null }, [
+    ...groups.filter((candidate) => candidate.id !== g.id),
+    { ...g, identity_id: null },
+  ]);
+  const inherited = savedIdentities.find((identity) => identity.id === inheritedId);
+  const legacyPrivate = g.identity_id?.startsWith("private-");
 
   const save = async () => {
     if (!g.name.trim()) return setErr("Name is required.");
@@ -59,7 +67,7 @@ export function GroupEditor({ group, onClose }: { group: Group | null; onClose: 
           <Button variant="ghost" onClick={onClose}>
             Cancel
           </Button>
-          <Button variant="primary" onClick={save}>
+          <Button variant="primary" onClick={save} disabled={legacyPrivate}>
             Save
           </Button>
         </>
@@ -93,10 +101,18 @@ export function GroupEditor({ group, onClose }: { group: Group | null; onClose: 
             ))}
         </Select>
       </Field>
-      <Field label="Default login for hosts in this group" hint="Hosts set to “Inherit” use this identity.">
+      <Field label="Default identity" hint={legacyPrivate
+        ? "Choose a reusable identity or remove this default before saving."
+        : savedIdentities.length > 0
+        ? "Hosts set to inherit their login use this group’s default identity."
+        : "Create a saved identity in the host editor to set a group default."}>
         <Select value={g.identity_id ?? ""} onChange={(e) => setG({ ...g, identity_id: e.target.value || null })}>
-          <option value="">None</option>
-          {identities.map((i) => (
+          <option value="">{inherited ? `Inherit ${inherited.name}`
+            : inheritedId?.startsWith("private-") ? "Inherit existing group login" : "No group default"}</option>
+          {g.identity_id !== null && !savedIdentities.some((identity) => identity.id === g.identity_id) && (
+            <option value={g.identity_id} disabled>{legacyPrivate ? "Existing server-only login" : "Saved identity unavailable"}</option>
+          )}
+          {savedIdentities.map((i) => (
             <option key={i.id} value={i.id}>
               {i.name} — {i.username}
             </option>
