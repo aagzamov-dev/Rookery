@@ -1,6 +1,6 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import clsx from "clsx";
-import { ChevronDown, ChevronRight, Eye, KeyRound, Loader2, RefreshCw, Table2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Columns3, Eye, Key, KeyRound, Layers3, Link2, ListTree, Loader2, RefreshCw, Search, Table2, X, type LucideIcon } from "lucide-react";
 import type { SchemaTree as Tree } from "../../ipc/bindings/SchemaTree";
 import type { TableInfo } from "../../ipc/bindings/TableInfo";
 import { IconButton } from "../../ui/primitives";
@@ -35,6 +35,7 @@ interface Props {
   error: string | null;
   dialect: Dialect;
   system: boolean;
+  requestsDisabled?: boolean;
   onSystem: (on: boolean) => void;
   onRefresh: () => void;
   /** Put SQL into the editor; `run` = also run it. */
@@ -47,35 +48,66 @@ interface Props {
 }
 
 const rowsLabel = (n: number | null) => (n == null ? "" : n >= 1000 ? `~${(n / 1000).toFixed(n >= 10_000 ? 0 : 1)}k` : `~${n}`);
+const relationKinds: Partial<Record<string, { icon: LucideIcon; label: string }>> = {
+  table: { icon: Table2, label: "Table" },
+  view: { icon: Eye, label: "View" },
+  matview: { icon: Eye, label: "Materialized view" },
+  partitioned: { icon: Layers3, label: "Partitioned table" },
+  foreign: { icon: Link2, label: "Foreign table" },
+};
 
-export function SchemaTree({ tree, loading, error, dialect, system, onSystem, onRefresh, onSql, onCopy, onOpen, activeKey }: Props) {
+const columnKeys: Partial<Record<string, { icon: LucideIcon; label: string }>> = {
+  PRI: { icon: KeyRound, label: "Primary key" },
+  UNI: { icon: Key, label: "Unique key" },
+  MUL: { icon: ListTree, label: "Indexed column" },
+};
+
+const qualifiedName = (schema: string, table: string) => `${schema}.${table}`;
+
+export function SchemaTree({ tree, loading, error, dialect, system, requestsDisabled, onSystem, onRefresh, onSql, onCopy, onOpen, activeKey }: Props) {
   const [filter, setFilter] = useState("");
-  const [open, setOpen] = useState<Record<string, boolean>>({});
+  const [expanded, setExpanded] = useState<{ browse: Record<string, boolean>; search: Record<string, boolean> }>({ browse: {}, search: {} });
+  const searchInput = useRef<HTMLInputElement>(null);
   const menu = useContextMenu();
   const q = filter.trim().toLowerCase();
+  const scope = q ? "search" : "browse";
+  const open = expanded[scope];
 
   const schemas = useMemo(() => {
     if (!tree) return [];
+    if (!q) return tree.schemas;
     return tree.schemas
-      .map((s) => ({ ...s, tables: q ? s.tables.filter((t) => t.name.toLowerCase().includes(q) || t.columns.some((c) => c.name.toLowerCase().includes(q))) : s.tables }))
-      .filter((s) => !q || s.tables.length > 0);
+      .map((s) => ({
+        ...s,
+        tables: s.tables.filter((t) => qualifiedName(s.name, t.name).toLowerCase().includes(q) || t.columns.some((c) => c.name.toLowerCase().includes(q))),
+      }))
+      .filter((s) => s.tables.length > 0);
   }, [tree, q]);
-  const single = schemas.length === 1;
+  const single = tree?.schemas.length === 1;
 
-  const toggle = (k: string) => setOpen((o) => ({ ...o, [k]: !o[k] }));
-  const isOpen = (k: string, dflt: boolean) => open[k] ?? dflt;
+  const toggle = (key: string, isOpen: boolean) =>
+    setExpanded((current) => ({ ...current, [scope]: { ...current[scope], [key]: !isOpen } }));
+  const changeFilter = (value: string) => {
+    setFilter(value);
+    setExpanded((current) => ({ ...current, search: {} }));
+  };
+  const clearSearch = () => {
+    changeFilter("");
+    searchInput.current?.focus();
+  };
 
   const tableMenu = (schema: string, t: TableInfo): MenuItem[] => {
     const ref = tableRef(schema, t.name, dialect);
     return [
       { label: "Open", icon: <Table2 size={13} />, onClick: () => onOpen(schema, t.name, { pin: true }) },
       { kind: "separator" },
-      { label: "Select top 100 in Query", onClick: () => onSql(`SELECT * FROM ${ref} LIMIT 100;`, true) },
-      { label: "Count rows", onClick: () => onSql(`SELECT count(*) FROM ${ref};`, true) },
+      { label: "Select top 100 in Query", disabled: requestsDisabled, onClick: () => onSql(`SELECT * FROM ${ref} LIMIT 100;`, true) },
+      { label: "Count rows", disabled: requestsDisabled, onClick: () => onSql(`SELECT count(*) FROM ${ref};`, true) },
       { kind: "separator" },
       { label: "Insert column list", onClick: () => onSql(t.columns.map((c) => qid(c.name, dialect)).join(", "), false) },
       {
         label: "Show CREATE",
+        disabled: dialect === "mysql" && requestsDisabled,
         onClick: () => (dialect === "mysql" ? onSql(`SHOW CREATE TABLE ${ref};`, true) : onSql(createFor(schema, t, dialect), false)),
       },
       { label: "Copy name", onClick: () => onCopy(ref) },
@@ -83,88 +115,129 @@ export function SchemaTree({ tree, loading, error, dialect, system, onSystem, on
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col border-r border-line bg-panel">
+    <nav aria-label="Database schema" className="flex h-full min-h-0 flex-col border-r border-line bg-panel">
       <div className="flex items-center gap-1 border-b border-line p-2">
-        <input
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-          placeholder="Filter tables / columns"
-          aria-label="Filter tables"
-          className="h-7 min-w-0 flex-1 rounded-md border border-line bg-bg px-2 text-xs text-text outline-none placeholder:text-[#6B7690] focus:border-accent-line"
-        />
-        <IconButton label="Reload schema" className="h-7 w-7" onClick={onRefresh}>
-          {loading ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+        <div className="density-control flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-md border border-line bg-bg px-2 text-muted focus-within:border-accent-line">
+          <Search size={14} className="shrink-0" aria-hidden />
+          <input
+            ref={searchInput}
+            type="search"
+            value={filter}
+            onChange={(e) => changeFilter(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && filter) {
+                e.preventDefault();
+                e.stopPropagation();
+                clearSearch();
+              }
+            }}
+            placeholder="Search schema"
+            aria-label="Search schemas, tables, and columns"
+            className="min-w-0 flex-1 bg-transparent text-xs text-text outline-none placeholder:text-muted [&::-webkit-search-cancel-button]:hidden"
+          />
+          {filter && (
+            <button type="button" aria-label="Clear schema search" title="Clear schema search" onClick={clearSearch} className="grid size-5 shrink-0 place-items-center rounded hover:bg-panel2 hover:text-text">
+              <X size={13} aria-hidden />
+            </button>
+          )}
+        </div>
+        <IconButton label={loading ? "Reloading schema" : "Reload schema"} onClick={onRefresh} disabled={loading || requestsDisabled}>
+          {loading ? <Loader2 size={14} className="animate-spin" aria-hidden /> : <RefreshCw size={14} aria-hidden />}
         </IconButton>
       </div>
-      <div className="min-h-0 flex-1 overflow-auto py-1 text-[12.5px]">
-        {error && <div className="px-3 py-2 text-xs text-prod-fg">{error}</div>}
-        {!tree && !error && loading && <div className="px-3 py-2 text-xs text-muted">Loading…</div>}
+      <div className="min-h-0 flex-1 overflow-auto p-1 text-xs">
+        {error && <div role="alert" className="break-words px-2 py-2 text-prod-fg">{error}</div>}
+        {!tree && !error && loading && <div role="status" className="px-2 py-2 text-muted">Loading schema…</div>}
         {tree && !tree.database && dialect === "mysql" && <div className="px-3 py-2 text-xs text-muted">No database selected. Pick one in the toolbar.</div>}
         {schemas.map((s) => {
           const sk = `s:${s.name}`;
-          const sOpen = single || isOpen(sk, s.name === "public" || !!q);
+          const sOpen = single || (open[sk] ?? (s.name === "public" || !!q));
           return (
             <div key={s.name}>
               {!single && (
-                <button onClick={() => toggle(sk)} className="flex w-full items-center gap-1 px-2 py-0.5 text-left text-muted hover:text-text">
-                  {sOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                  <span className="truncate">{s.name}</span>
-                  <span className="ml-auto text-[11px]">{s.tables.length}</span>
+                <button type="button" onClick={() => toggle(sk, sOpen)} aria-expanded={sOpen} title={s.name} className="flex min-h-7 w-full items-center gap-1.5 rounded px-1.5 text-left text-muted hover:bg-panel2 hover:text-text focus-visible:outline-accent">
+                  {sOpen ? <ChevronDown size={14} className="shrink-0" aria-hidden /> : <ChevronRight size={14} className="shrink-0" aria-hidden />}
+                  <Layers3 size={14} className="shrink-0" aria-hidden />
+                  <span className="truncate font-medium">{s.name}</span>
+                  <span className="ml-auto text-[11px] tabular-nums">{s.tables.length}</span>
                 </button>
               )}
               {sOpen &&
                 s.tables.map((t) => {
-                  const tk = `t:${s.name}.${t.name}`;
-                  const tOpen = isOpen(tk, false);
+                  const name = qualifiedName(s.name, t.name);
+                  const tk = JSON.stringify([s.name, t.name]);
+                  const tOpen = open[tk] ?? (!!q && !name.toLowerCase().includes(q));
+                  const current = activeKey === tk;
+                  const { icon: RelationIcon, label: relationLabel } = relationKinds[t.kind] ?? { icon: Table2, label: "Table" };
                   return (
                     <div key={t.name}>
                       <div
-                        role="button"
-                        tabIndex={0}
-                        onClick={() => onOpen(s.name, t.name)}
-                        onDoubleClick={() => onOpen(s.name, t.name, { pin: true })}
-                        onKeyDown={(e) => e.key === "Enter" && onOpen(s.name, t.name, { pin: true })}
                         onContextMenu={menu.open(() => tableMenu(s.name, t))}
-                        title="Click: open (preview) · double-click: keep it open · arrow: columns · right-click: more"
                         className={clsx(
-                          "flex w-full cursor-pointer items-center gap-1.5 py-0.5 pr-2 text-left outline-none hover:bg-panel2 focus-visible:bg-panel2",
-                          single ? "pl-1" : "pl-4",
-                          activeKey === `${s.name}.${t.name}` && "bg-accent-bg hover:bg-accent-bg",
+                          "flex min-h-6 w-full items-center rounded hover:bg-panel2",
+                          !single && "pl-4",
+                          current && "bg-accent-bg hover:bg-accent-bg",
                         )}
                       >
                         <button
+                          type="button"
                           aria-label={tOpen ? `Hide columns of ${t.name}` : `Show columns of ${t.name}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggle(tk);
-                          }}
-                          onDoubleClick={(e) => e.stopPropagation()}
-                          className="grid h-4 w-4 flex-none place-items-center rounded text-muted hover:bg-panel2 hover:text-text"
+                          aria-expanded={tOpen}
+                          title={tOpen ? "Hide columns" : "Show columns"}
+                          onClick={() => toggle(tk, tOpen)}
+                          className="grid size-6 shrink-0 place-items-center rounded text-muted hover:bg-panel2 hover:text-text focus-visible:outline-accent"
                         >
-                          {tOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                          {tOpen ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
                         </button>
-                        {t.kind === "view" || t.kind === "matview" ? <Eye size={13} className="flex-none text-muted" /> : <Table2 size={13} className="flex-none text-accent" />}
-                        <span className="truncate">{t.name}</span>
-                        <span className="ml-auto flex-none text-[11px] text-[#6B7690]">{rowsLabel(t.rows_est)}</span>
+                        <button
+                          type="button"
+                          aria-current={current || undefined}
+                          title={`${relationLabel} ${name} · Click to preview · Double-click or Enter to keep open · Right-click for actions`}
+                          onClick={() => onOpen(s.name, t.name)}
+                          onDoubleClick={() => onOpen(s.name, t.name, { pin: true })}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              if (!e.repeat) onOpen(s.name, t.name, { pin: true });
+                            }
+                          }}
+                          className="flex min-h-6 min-w-0 flex-1 items-center gap-1.5 rounded pr-1.5 text-left focus-visible:outline-accent"
+                        >
+                          <RelationIcon size={14} className={clsx("shrink-0", current ? "text-accent" : "text-muted")} aria-hidden />
+                          <span className="truncate">{t.name}</span>
+                          {t.rows_est != null && (
+                            <span className="ml-auto shrink-0 text-[11px] text-muted tabular-nums" title={`Estimated rows: ${t.rows_est.toLocaleString()}`}>
+                              {rowsLabel(t.rows_est)}
+                            </span>
+                          )}
+                        </button>
                       </div>
                       {tOpen && (
-                        <div className={clsx("pb-1", single ? "pl-7" : "pl-10")}>
-                          {t.columns.map((c) => (
-                            <div key={c.name} className="flex items-center gap-1.5 py-px pr-2" title={`${c.data_type}${c.nullable ? "" : " NOT NULL"}${c.default != null ? ` DEFAULT ${c.default}` : ""}`}>
-                              {c.key === "PRI" ? <KeyRound size={11} className="flex-none text-warn" /> : <span className="w-[11px] flex-none" />}
-                              <span className={clsx("truncate", c.key && "font-medium")}>{c.name}</span>
-                              <span className="ml-auto truncate font-mono text-[11px] text-[#6B7690]">
-                                {c.data_type}
-                              </span>
-                            </div>
-                          ))}
+                        <div className={clsx("pb-1", single ? "pl-6" : "pl-10")}>
+                          {t.columns.map((c) => {
+                            const key = c.key ? columnKeys[c.key] : undefined;
+                            const ColumnIcon = key?.icon ?? Columns3;
+                            const type = `${c.data_type}${c.nullable ? "" : " NOT NULL"}${c.default != null ? ` DEFAULT ${c.default}` : ""}`;
+                            return (
+                              <div key={c.name} className="flex min-h-6 items-center gap-1.5 pr-1.5" title={`${c.name} · ${type}${key ? ` · ${key.label}` : ""}`}>
+                                <ColumnIcon size={14} className={clsx("shrink-0", c.key === "PRI" ? "text-warn" : "text-muted")} role={key ? "img" : undefined} aria-hidden={!key} aria-label={key?.label} />
+                                <span className={clsx("truncate", c.key && "font-medium")}>{c.name}</span>
+                                <span className="ml-auto truncate font-mono text-[11px] text-muted">{c.data_type}</span>
+                              </div>
+                            );
+                          })}
                           {t.indexes.length > 0 && (
-                            <div className="mt-0.5 text-[11px] text-[#6B7690]">
-                              {t.indexes.map((i) => (
-                                <div key={i.name} className="truncate" title={i.columns.join(", ")}>
-                                  {i.primary ? "PK" : i.unique ? "UNIQUE" : "INDEX"} {i.name} ({i.columns.join(", ")})
-                                </div>
-                              ))}
+                            <div className="mt-1 text-[11px] text-muted">
+                              {t.indexes.map((i) => {
+                                const IndexIcon = i.primary ? KeyRound : i.unique ? Key : ListTree;
+                                const label = i.primary ? "Primary key" : i.unique ? "Unique index" : "Index";
+                                return (
+                                  <div key={i.name} className="flex min-h-6 items-center gap-1.5 pr-1.5" title={`${label} ${i.name} (${i.columns.join(", ")})`}>
+                                    <IndexIcon size={14} className="shrink-0" role="img" aria-label={label} />
+                                    <span className="truncate">{i.name} ({i.columns.join(", ")})</span>
+                                  </div>
+                                );
+                              })}
                             </div>
                           )}
                         </div>
@@ -175,12 +248,14 @@ export function SchemaTree({ tree, loading, error, dialect, system, onSystem, on
             </div>
           );
         })}
-        {tree && schemas.length === 0 && !error && <div className="px-3 py-2 text-xs text-muted">{q ? "Nothing matches." : "No tables."}</div>}
+        {tree && schemas.length === 0 && !error && (dialect !== "mysql" || tree.database) && (
+          <div role="status" className="px-2 py-2 text-muted">{q ? "No matching schemas, tables, or columns" : "No tables"}</div>
+        )}
       </div>
       <label className="flex items-center gap-2 border-t border-line px-3 py-1.5 text-[11px] text-muted">
-        <input type="checkbox" checked={system} onChange={(e) => onSystem(e.target.checked)} /> Show system {dialect === "mysql" ? "databases" : "schemas"}
+        <input type="checkbox" checked={system} disabled={requestsDisabled} onChange={(e) => onSystem(e.target.checked)} /> Show system {dialect === "mysql" ? "databases" : "schemas"}
       </label>
       {menu.node}
-    </div>
+    </nav>
   );
 }

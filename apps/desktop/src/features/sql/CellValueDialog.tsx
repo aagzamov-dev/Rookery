@@ -6,7 +6,7 @@ import { search, searchKeymap } from "@codemirror/search";
 import { json } from "@codemirror/lang-json";
 import { syntaxHighlighting } from "@codemirror/language";
 import { askConfirm, useDialogs } from "../../stores/dialogs";
-import { asCoreError } from "../../ipc/api";
+import { api, asCoreError } from "../../ipc/api";
 import { Button, Modal } from "../../ui/primitives";
 import { DiffView } from "../editor/Dialogs";
 import { highlight, theme } from "../editor/docs";
@@ -33,34 +33,12 @@ export function CellValueDialog(p: Props) {
   const [review, setReview] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
   const checkingClose = useRef(false);
-  const root = useRef<HTMLDivElement>(null);
   const value = isNull ? null : text;
   const dirty = value !== p.original;
   const canEdit = !!p.onSave && !p.editReason;
   const jsonType = /^jsonb?$/i.test(p.type);
-
-  useEffect(() => {
-    const dialog = root.current?.closest('[role="dialog"]');
-    const trap = (event: Event) => {
-      const e = event as KeyboardEvent;
-      if (e.key !== "Tab" || e.defaultPrevented) return;
-      const elements = [
-        ...(dialog?.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), [tabindex="0"], [contenteditable="true"]') ?? []),
-      ].filter((el) => el.getClientRects().length);
-      const first = elements[0];
-      const last = elements[elements.length - 1];
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault();
-        last?.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first?.focus();
-      }
-    };
-    dialog?.addEventListener("keydown", trap);
-    return () => dialog?.removeEventListener("keydown", trap);
-  }, []);
 
   const close = async () => {
     if (busy || checkingClose.current || useDialogs.getState().current) return;
@@ -70,6 +48,16 @@ export function CellValueDialog(p: Props) {
       (await askConfirm({ title: "Discard this cell edit?", body: "Your changes have not been applied.", confirmLabel: "Discard changes", danger: true }));
     checkingClose.current = false;
     if (discard) p.onClose();
+  };
+  const copy = async () => {
+    setError(null);
+    try {
+      await api.clipboardWrite(p.original ?? "");
+      setCopied(true);
+    } catch (e) {
+      setCopied(false);
+      setError(`Copy failed. ${asCoreError(e).message}`);
+    }
   };
   const save = async () => {
     if (!canEdit || busy || !dirty) return;
@@ -104,40 +92,46 @@ export function CellValueDialog(p: Props) {
       onClose={() => void close()}
       footer={
         <>
+          {!editing && (
+            <>
+              <Button className="mr-auto" onClick={() => void copy()}>Copy value</Button>
+              <span role="status" className="self-center text-xs text-muted">{copied ? "Copied" : ""}</span>
+            </>
+          )}
           {review && (
-            <Button className="h-10 px-4 text-sm" disabled={busy} onClick={() => setReview(false)}>
+            <Button disabled={busy} onClick={() => setReview(false)}>
               Back to editing
             </Button>
           )}
-          <Button className="h-10 px-4 text-sm" disabled={busy} onClick={() => void close()}>
+          <Button disabled={busy} onClick={() => void close()}>
             {dirty ? "Cancel" : "Close"}
           </Button>
           {!editing && p.onSave && (
-            <Button className="h-10 px-5 text-sm" variant="primary" disabled={!canEdit} title={p.editReason ?? p.shortcut} onClick={() => setEditing(true)}>
-              Edit{p.shortcut ? ` (${p.shortcut})` : ""}
+            <Button variant="primary" disabled={!canEdit} title={p.editReason ?? undefined} onClick={() => { setEditing(true); setError(null); }}>
+              Edit value{p.shortcut ? <kbd className="font-mono text-xs">{p.shortcut}</kbd> : null}
             </Button>
           )}
           {editing && (
-            <Button className="h-10 px-5 text-sm" variant={review ? "danger" : "primary"} disabled={!canEdit || !dirty || busy} onClick={() => void save()}>
+            <Button variant={review ? "danger" : "primary"} disabled={!canEdit || !dirty || busy} onClick={() => void save()}>
               {busy ? "Applying…" : review ? "Apply to PROD transaction" : p.prod ? "Review changes…" : "Apply to transaction"}
             </Button>
           )}
         </>
       }
     >
-      <div ref={root} className="flex min-h-0 flex-col gap-3">
-        <div className="max-h-20 overflow-auto font-mono text-xs break-all text-muted">{p.identity}</div>
-        <div className="flex items-center gap-3 text-xs text-muted">
+      <div className="flex min-h-0 flex-col gap-3">
+        <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 text-xs text-muted">
+          <div className="min-w-0 max-h-20 overflow-auto font-mono break-all">{p.identity}</div>
           <span>
-            {p.type || "Text"} · {value === null ? "NULL" : `${value.length.toLocaleString()} characters`}
+            {p.type || "Text"} · {value == null ? "NULL" : value === "" ? "Empty string" : `${value.length.toLocaleString()} characters`}
           </span>
-          {editing && (
-            <label className="ml-auto flex min-h-9 cursor-pointer items-center gap-2.5 text-sm">
-              <input className="h-5 w-5 accent-accent" type="checkbox" checked={isNull} disabled={!p.nullable || busy || review || !canEdit} onChange={(e) => setIsNull(e.target.checked)} />
-              Set NULL
-            </label>
-          )}
         </div>
+        {editing && (
+          <label className="flex w-fit cursor-pointer items-center gap-2 text-xs">
+            <input className="size-4 accent-accent" type="checkbox" checked={isNull} disabled={!p.nullable || busy || review || !canEdit} onChange={(e) => setIsNull(e.target.checked)} />
+            Set NULL
+          </label>
+        )}
         {p.editReason && <p className="m-0 text-xs text-muted">{p.editReason}</p>}
         {error && (
           <div role="alert" className="rounded border border-bad p-2 text-prod-fg">
@@ -155,7 +149,14 @@ export function CellValueDialog(p: Props) {
             </div>
           </>
         ) : (
-          <ValueEditor text={text} editing={editing && !isNull && !busy && canEdit} jsonType={jsonType} fontFamily={p.fontFamily} onChange={setText} />
+          <>
+            {isNull && <div className="rounded border border-line bg-term px-3 py-2 font-mono text-xs text-muted">NULL</div>}
+            {(editing || !isNull) && (
+              <div hidden={isNull}>
+                <ValueEditor text={text} editing={editing && !isNull && !busy && canEdit} jsonType={jsonType} fontFamily={p.fontFamily} onChange={setText} />
+              </div>
+            )}
+          </>
         )}
         {editing && <p className="m-0 text-xs text-warn">Applying changes leaves them uncommitted. Use Commit or Rollback in the connection toolbar.</p>}
       </div>
@@ -197,6 +198,7 @@ function ValueEditor({
           history(),
           EditorState.lineSeparator.of("\n"),
           EditorView.lineWrapping,
+          EditorView.contentAttributes.of({ "aria-label": "Cell value", tabindex: "0" }),
           readOnly.current.of(EditorState.readOnly.of(true)),
           jsonType ? json() : [],
           syntaxHighlighting(highlight),

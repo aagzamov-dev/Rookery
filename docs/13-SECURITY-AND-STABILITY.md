@@ -394,9 +394,22 @@ Independent review caught file-tail replay on resume and missing exit codes. Bot
 
 All 561 desktop tests, typecheck, production frontend build and whitespace checks passed. The existing native test binary passed 184 focused core tests and five SSH recovery tests. The timing benchmark and disposable native keychain test were skipped. No personal keychain was tested. Vite still warns about large chunks. Cross-platform UI verification remains in M9.
 
+### M6 — SQL tables, filters and error recovery complete locally
+
+The schema tree supports searching by schema, table, qualified name and column. Preview tabs can be pinned with a button. Changing databases clears the previous table views and their filters while keeping the query editor. The grid distinguishes NULL, empty strings and JSON, aligns numbers and supports keyboard sorting and column resizing. Saved layouts, advanced WHERE conditions, CSV export, transaction review and editing safeguards remain available.
+
+Failed reads no longer display an empty table. Retrying a failed page keeps earlier rows. Refresh columns checks current metadata and updates the sidebar. Removing invalid filters or sort keys requires an explicit action and preserves the typed WHERE condition. Connection failures on passwordless direct URLs offer password entry without saving a credential. Restored tabs avoid duplicate manual connection attempts.
+
+Independent Astra review found missing metadata recovery, keyboard scrolling behind the header and missing JSON indicators when PostgreSQL omits result types. The fixes include a separate Retry details action, header-aware scrolling and a fallback to table metadata. Regression tests cover all three.
+
+The isolated macOS Tauri build used the development frontend with simulated foreground focus. Native PostgreSQL screenshots cover table rows, filters, structure and recovery. Checks included password retry, 200 of 247 rows, search and visual filters, a missing ChatId condition, a live column rename, stale sort removal, pinned filters and distinct empty and no-match states. Cross-platform desktop verification remains in M9.
+
+A second independent Astra review found that a table read could reconnect automatically and hide a transaction warning. Lost sessions now wait for explicit reconnect, invalidate stale edits and retain the warning until acknowledged. In the native app, terminating a PostgreSQL session during an uncommitted update left no replacement session until reconnect. The original quantity returned after reconnect and the warning remained visible. A 17 MiB test row now shows the 16 MiB display limit. Regression tests cover missing result batches, including when the final batch still arrives.
+
+All 604 desktop tests, TypeScript, the production frontend build and whitespace checks passed. The existing core binary passed 79 SQL and internal SQLite tests. Sixteen additional integration checks covered PostgreSQL 16, MySQL 8, MariaDB 11.4, SSH forwarding, transactions, edits, cancellation and backup/restore. Two more SSH/SFTP checks passed. The local PostgreSQL 18 client failed restoring into PostgreSQL 16. The successful run used matching container clients with a temporary test harness. The repository integration script was unchanged. Vite still warns about large chunks.
+
 ### Remaining milestones — Not started
 
-- **M6** — SQL tables, filters and error recovery.
 - **M7** — Editor, search, services, processes and logs.
 - **M8** — Server login, saved identities and key selection.
 - **M9** — Cross-platform layout, accessibility, live workflow regression checks and final acceptance. The M2 macOS fixture run did not exercise remote servers or Windows and Linux desktops.

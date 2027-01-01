@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { Database, Loader2 } from "lucide-react";
+import { Database, Loader2, RefreshCw } from "lucide-react";
 import { api, asCoreError } from "../../ipc/api";
 import type { DbConnection } from "../../ipc/bindings/DbConnection";
 import type { SqlTarget } from "../../ipc/bindings/SqlTarget";
@@ -8,10 +8,11 @@ import { useSql } from "../../stores/sql";
 import { useTabs, type DbTarget, type Tab } from "../../stores/tabs";
 import { Button, TextInput } from "../../ui/primitives";
 import { useConnDialog } from "./connDialog";
-const SqlTab = lazy(() => import("./SqlTab").then((module) => ({ default: module.SqlTab })));
-import { stripUrlPassword } from "./url";
+import { isDbUrl, stripUrlPassword } from "./url";
 
-export { isDbUrl } from "./url";
+export { isDbUrl };
+
+const SqlTab = lazy(() => import("./SqlTab").then((module) => ({ default: module.SqlTab })));
 
 /**
  * Passwords typed for unsaved (URL) tabs: memory only, never in the tab state or `ui.session`.
@@ -70,6 +71,7 @@ export function DbTab({ tab, active, requestsActive = active }: { tab: Extract<T
   const sid = useRef<string | null>(null);
 
   const connect = async (password?: string) => {
+    tried.current = true;
     const request = ++generation.current;
     setBusy(true);
     setError(null);
@@ -93,10 +95,7 @@ export function DbTab({ tab, active, requestsActive = active }: { tab: Extract<T
   };
 
   useEffect(() => {
-    if (requestsActive && !deferred && !sessionId && !tried.current) {
-      tried.current = true;
-      void connect();
-    }
+    if (requestsActive && !deferred && !sessionId && !tried.current) void connect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requestsActive, deferred, sessionId]);
 
@@ -125,51 +124,64 @@ export function DbTab({ tab, active, requestsActive = active }: { tab: Extract<T
     return (
       <div className="absolute inset-0" style={{ display: active ? "block" : "none" }}>
         <Suspense fallback={<div role="status" className="p-4 text-muted">Loading database editor…</div>}>
-      <SqlTab
-        visible={active}
-        requestsActive={requestsActive}
-          tabKey={tab.id}
-          sessionId={sessionId}
-          label={conn?.name ?? tab.title}
-          env={conn?.env_label}
-          extra={tab.target.kind === "url"
-            ? [{ label: "Save connection", onClick: save }]
-            : conn ? [{ label: "Edit connection", onClick: () => useConnDialog.getState().open({ conn }) }] : []}
-        />
-      </Suspense>
+          <SqlTab
+            visible={active}
+            requestsActive={requestsActive}
+            tabKey={tab.id}
+            sessionId={sessionId}
+            label={conn?.name ?? tab.title}
+            env={conn?.env_label}
+            extra={tab.target.kind === "url"
+              ? [{ label: "Save connection", onClick: save }]
+              : conn ? [{ label: "Edit connection", onClick: () => useConnDialog.getState().open({ conn }) }] : []}
+          />
+        </Suspense>
       </div>
     );
   }
 
   const name = conn?.name ?? tab.title;
+  const canEnterPassword = error && tab.target.kind === "url" && isDbUrl(tab.target.url)
+    && !tab.target.url.toLowerCase().startsWith("ssh+") && !tabPasswords.has(tab.id);
   return (
-    <div className="absolute inset-0 grid place-items-center bg-bg" style={{ display: active ? "grid" : "none" }}>
-      <div className="flex max-w-md flex-col items-center gap-3 text-center text-muted">
-        <Database size={22} className="text-accent" />
-        <b className="text-text">{name}</b>
+    <div className="absolute inset-0 grid place-items-center overflow-auto bg-bg p-4" style={{ display: active ? "grid" : "none" }}>
+      <div className="flex w-full max-w-sm flex-col gap-3 rounded-lg border border-line bg-panel p-4 text-sm text-muted">
+        <h2 className="m-0 flex min-w-0 items-center gap-2 font-semibold text-text">
+          <Database size={16} className="shrink-0 text-accent" aria-hidden />
+          <span className="truncate" title={name}>{name}</span>
+        </h2>
         {busy ? (
-          <span className="flex items-center gap-2">
-            <Loader2 size={15} className="animate-spin text-accent" /> Connecting…
+          <span role="status" className="flex items-center gap-2">
+            <Loader2 size={14} className="animate-spin text-accent" aria-hidden /> Connecting…
           </span>
         ) : askPassword ? (
           <form
-            className="flex w-80 flex-col gap-2"
+            className="flex flex-col gap-2"
             onSubmit={(e) => {
               e.preventDefault();
               void connect(pw);
             }}
           >
-            {error && <span className="text-[13px] text-prod-fg">{error}</span>}
-            <TextInput type="password" autoFocus placeholder="Password" value={pw} onChange={(e) => setPw(e.target.value)} />
-            <span className="text-[11px]">Kept in memory for this tab. Save the connection to keep it in the vault.</span>
-            <Button variant="primary" type="submit">
-              Connect
-            </Button>
+            {error && <span role="alert" className="break-words text-prod-fg">{error}</span>}
+            <label className="flex flex-col gap-1.5 text-xs">
+              Password
+              <TextInput type="password" autoFocus value={pw} onChange={(e) => setPw(e.target.value)} />
+            </label>
+            <span className="text-xs">Kept in memory for this tab. Save the connection to keep it in the vault.</span>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="primary" type="submit">Connect</Button>
+              {canEnterPassword && (
+                <Button type="button" onClick={() => {
+                  setAskPassword(false);
+                  setPw("");
+                }}>Back</Button>
+              )}
+            </div>
           </form>
         ) : (
           <>
-            <span className={error ? "text-[13px] text-prod-fg" : ""}>{error ?? "Not connected yet."}</span>
-            <div className="flex gap-2">
+            {error ? <span role="alert" className="break-words text-prod-fg">{error}</span> : <span>Disconnected</span>}
+            <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="primary"
                 onClick={() => {
@@ -177,8 +189,10 @@ export function DbTab({ tab, active, requestsActive = active }: { tab: Extract<T
                   void connect();
                 }}
               >
-                Connect
+                {error && <RefreshCw size={14} aria-hidden />}
+                {error ? "Retry connection" : "Connect"}
               </Button>
+              {canEnterPassword && <Button onClick={() => setAskPassword(true)}>Enter password</Button>}
               {conn && error && <Button onClick={() => useConnDialog.getState().open({ conn })}>Edit connection</Button>}
               {!conn && tab.target.kind === "saved" && <span className="text-xs">This connection was deleted.</span>}
             </div>

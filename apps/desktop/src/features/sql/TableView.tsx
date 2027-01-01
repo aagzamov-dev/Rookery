@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { Code2, Columns3, Copy, Download, Eye, Filter, Hash, KeyRound, Link2, Loader2, PanelRight, Plus, RefreshCw, Search, Table2, X } from "lucide-react";
@@ -34,6 +34,7 @@ interface Props {
   table: string;
   /** From the schema tree (columns + indexes known at once, for the default sort). */
   info?: TableInfo;
+  onDetailsRefreshed?: (detail: TableDetail) => void;
   sub: TableSub;
   onSub: (s: TableSub) => void;
   visible: boolean;
@@ -72,29 +73,74 @@ export function filterText(f: ColumnFilter): string {
 
 /** One table: Structure (columns, keys, CREATE) and Data (filter, sort, columns, paging). */
 export function TableView(p: Props) {
-  const [detail, setDetail] = useState<TableDetail | null>(null);
-  const [detailErr, setDetailErr] = useState<string | null>(null);
-  const [detailBusy, setDetailBusy] = useState(false);
-  const wanted = p.visible && p.requestsActive !== false; // Structure and the data's foreign-key links both need it
+  return <TablePane key={JSON.stringify([p.sessionId, p.connKey, p.schema, p.table])} {...p} />;
+}
 
-  const loadDetail = useCallback(async () => {
-    setDetailBusy(true);
-    setDetailErr(null);
+function tableSessionBlocked(state: string | undefined) {
+  return state === "lost" || state === "reconnecting";
+}
+
+function TablePane(p: Props) {
+  const state = useSql((s) => s.sessions[p.sessionId]?.state);
+  const connectionVersion = useRef(0);
+  const [version, setVersion] = useState(0);
+  const mounted = useRef(false);
+  const [details, setDetails] = useState<{ version: number; detail: TableDetail | null; error: string | null } | null>(null);
+  const detailRequest = useRef<number | null>(null);
+  const [refreshing, setRefreshing] = useState<number | null>(null);
+  const wanted = p.visible && p.requestsActive !== false && !tableSessionBlocked(state);
+  const connectionIsCurrent = useCallback(() => connectionVersion.current === version, [version]);
+
+  useLayoutEffect(() => {
+    mounted.current = true;
+    // The store can deliver loss and reconnect before React renders either status.
+    const unsubscribe = useSql.subscribe((current, previous) => {
+      const next = current.sessions[p.sessionId]?.state;
+      const before = previous.sessions[p.sessionId]?.state;
+      if (next === before || !tableSessionBlocked(next)) return;
+      // A read started in the idle closed state can wake the existing session.
+      if (next === "reconnecting" && (before === "closed" || before === "lost")) return;
+      connectionVersion.current += 1;
+      setVersion(connectionVersion.current);
+    });
+    return () => {
+      mounted.current = false;
+      unsubscribe();
+    };
+  }, [p.sessionId]);
+
+  const currentDetails = details?.version === version ? details : null;
+  const detail = currentDetails?.detail ?? null;
+  const detailErr = currentDetails?.error ?? null;
+  const detailBusy = wanted && (refreshing === version || !currentDetails);
+
+  const loadDetail = useCallback(async (refresh = true) => {
+    if (!wanted || !connectionIsCurrent() || detailRequest.current === version || tableSessionBlocked(useSql.getState().sessions[p.sessionId]?.state)) return null;
+    detailRequest.current = version;
+    setRefreshing(version);
+    setDetails((current) => current?.version === version ? { ...current, error: null } : current);
     try {
-      setDetail(await api.sqlTableDetail(p.sessionId, p.schema, p.table));
+      const refreshed = await api.sqlTableDetail(p.sessionId, p.schema, p.table);
+      if (!mounted.current || !connectionIsCurrent()) return null;
+      setDetails({ version, detail: refreshed, error: null });
+      if (refresh) p.onDetailsRefreshed?.(refreshed);
+      return refreshed;
     } catch (e) {
-      setDetailErr(asCoreError(e).message);
+      if (mounted.current && connectionIsCurrent()) {
+        const error = asCoreError(e).message;
+        setDetails((current) => ({ version, detail: current?.version === version ? current.detail : null, error }));
+      }
+      return null;
     } finally {
-      setDetailBusy(false);
+      if (mounted.current && connectionIsCurrent()) {
+        detailRequest.current = null;
+        setRefreshing(null);
+      }
     }
-  }, [p.sessionId, p.schema, p.table]);
-  const asked = useRef(false);
+  }, [wanted, version, connectionIsCurrent, p.sessionId, p.schema, p.table, p.onDetailsRefreshed]);
   useEffect(() => {
-    if (wanted && !asked.current) {
-      asked.current = true;
-      void loadDetail();
-    }
-  }, [wanted, loadDetail]);
+    if (wanted && !currentDetails) void loadDetail(false);
+  }, [wanted, currentDetails, loadDetail]);
 
   return (
     <div className="absolute inset-0 flex flex-col bg-bg" style={{ display: p.visible ? "flex" : "none" }}>
@@ -103,6 +149,7 @@ export function TableView(p: Props) {
           <button
             key={s}
             onClick={() => p.onSub(s)}
+            aria-pressed={p.sub === s}
             className={clsx("flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[13px]", p.sub === s ? "bg-panel2 text-text" : "text-muted hover:text-text")}
           >
             {s === "data" ? <Table2 size={13} /> : <Columns3 size={13} />}
@@ -114,8 +161,8 @@ export function TableView(p: Props) {
         </span>
       </div>
       <div className="relative min-h-0 flex-1">
-        <DataPane {...p} visible={p.visible && p.sub === "data"} detail={detail} />
-        {p.sub === "structure" && <StructurePane detail={detail} error={detailErr} busy={detailBusy} onReload={() => void loadDetail()} onOpenTable={p.onOpenTable} onQuery={p.onQuery} schema={p.schema} table={p.table} fontFamily={p.fontFamily} />}
+        <DataPane {...p} visible={p.visible && p.sub === "data"} requestsActive={wanted} detail={detail} detailError={detailErr} detailBusy={detailBusy} refreshDetail={loadDetail} connectionVersion={version} connectionIsCurrent={connectionIsCurrent} />
+        {p.sub === "structure" && <StructurePane detail={detail} error={detailErr} busy={detailBusy} available={wanted} onReload={() => void loadDetail()} onOpenTable={p.onOpenTable} onQuery={p.onQuery} schema={p.schema} table={p.table} fontFamily={p.fontFamily} />}
       </div>
     </div>
   );
@@ -129,7 +176,35 @@ export function invalidateTableRows(previous?: TransactionStatus, current?: Tran
   return !!previous?.txOpen && (!current?.txOpen || current.txRows < previous.txRows);
 }
 
-function DataPane(p: Props & { detail: TableDetail | null }) {
+interface TablePage {
+  key: string;
+  columns: ResultColumn[];
+  rows: (string | null)[][];
+  hasMore: boolean;
+  elapsed: number | null;
+}
+
+interface PageRequest {
+  key: string;
+  offset: number;
+  queryId: string | null;
+}
+
+interface PageFailure {
+  key: string;
+  message: string;
+  offset: number;
+  needsReload?: boolean;
+}
+
+function DataPane(p: Props & {
+  detail: TableDetail | null;
+  detailError: string | null;
+  detailBusy: boolean;
+  refreshDetail: () => Promise<TableDetail | null>;
+  connectionVersion: number;
+  connectionIsCurrent: () => boolean;
+}) {
   const layoutKey = `${p.connKey}|${p.schema}.${p.table}`;
   const layout = useTableLayouts((s) => s.layouts[layoutKey]) ?? EMPTY_LAYOUT;
   const updateLayout = useTableLayouts((s) => s.update);
@@ -137,37 +212,43 @@ function DataPane(p: Props & { detail: TableDetail | null }) {
 
   const pk = useMemo(() => p.info?.indexes.find((i) => i.primary)?.columns ?? [], [p.info]);
   const [filters, setFilters] = useState<ColumnFilter[]>(p.initialFilter ? [p.initialFilter.filter] : []);
+  const [filterNonce, setFilterNonce] = useState(p.initialFilter?.nonce);
   const [search, setSearch] = useState("");
   const [searchQ, setSearchQ] = useState("");
   const [whereText, setWhereText] = useState("");
   const [where, setWhere] = useState("");
   const [showWhere, setShowWhere] = useState(false);
+  const whereId = useId();
   const [sort, setSort] = useState<SortKey[]>(() => pk.map((c) => ({ column: c, desc: false })));
   const [editor, setEditor] = useState<{ index: number | null; f: ColumnFilter } | null>(null);
-  const [rows, setRows] = useState<(string | null)[][]>([]);
-  const [columns, setColumns] = useState<ResultColumn[]>([]);
-  const [hasMore, setHasMore] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [lastSql, setLastSql] = useState("");
+  const [revision, setRevision] = useState(0);
+  const [page, setPage] = useState<TablePage | null>(null);
+  const [request, setRequest] = useState<PageRequest | null>(null);
+  const [failure, setFailure] = useState<PageFailure | null>(null);
+  const [recovery, setRecovery] = useState<{ failure: PageFailure; columns: string[] | null } | null>(null);
+  const [actionError, setActionError] = useState<{ key: string; message: string } | null>(null);
+  const [lastSql, setLastSql] = useState<{ key: string; text: string } | null>(null);
   const [showSql, setShowSql] = useState(false);
-  const [elapsed, setElapsed] = useState<number | null>(null);
-  const [count, setCount] = useState<number | null | "busy">(null);
-  const [queryId, setQueryId] = useState<string | null>(null);
-  const [append, setAppend] = useState(false);
+  const [count, setCount] = useState<{ key: string; value: number | "busy" } | null>(null);
   const [sel, setSel] = useState<{ r: number; c: number } | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
+  const mounted = useRef(false);
+  const inFlight = useRef<PageRequest | null>(null);
+  const pageVersion = useRef(p.connectionVersion);
+  const queryId = request?.queryId;
   const run = useSql((s) => (queryId ? s.runs[queryId] : undefined));
-  const loading = !!queryId;
   const colsMenu = useContextMenu();
   const meta = useSql((s) => s.sessions[p.sessionId]);
   const previousSession = useRef(meta);
 
   // A foreign-key jump into an already open tab replaces the filters.
-  const nonce = p.initialFilter?.nonce;
-  useEffect(() => {
-    if (p.initialFilter) setFilters([p.initialFilter.filter]);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nonce]);
+  if (filterNonce !== p.initialFilter?.nonce) {
+    setFilterNonce(p.initialFilter?.nonce);
+    if (p.initialFilter) {
+      setFilters([p.initialFilter.filter]);
+      setEditor(null);
+    }
+  }
 
   // Search waits until you stop typing.
   useEffect(() => {
@@ -175,8 +256,8 @@ function DataPane(p: Props & { detail: TableDetail | null }) {
     return () => clearTimeout(t);
   }, [search]);
 
-  const query = useCallback(
-    (offset: number): TableQuery => ({
+  const query = useMemo(
+    (): TableQuery => ({
       schema: p.schema,
       table: p.table,
       filters,
@@ -184,74 +265,150 @@ function DataPane(p: Props & { detail: TableDetail | null }) {
       where_sql: where || null,
       sort,
       limit: layout.pageSize,
-      offset,
+      offset: 0,
     }),
     [p.schema, p.table, filters, searchQ, where, sort, layout.pageSize],
   );
+  const key = JSON.stringify([p.connectionVersion, revision, query]);
+  const searchPending = search.trim() !== searchQ;
+  const available = p.visible && p.requestsActive !== false;
+  const problem = !searchPending && failure?.key === key ? failure : null;
+  const currentPage = page?.key === key ? page : null;
+  const data = searchPending ? null : currentPage;
+  const loading = !!request;
+  const pending = available && !data && !problem;
+  // The database session serializes metadata, count, and row requests.
+  const canQuery = available && !p.detailBusy && count?.value !== "busy";
+  const canReload = canQuery && !loading && !searchPending;
+  const editable = useRef<{ page: TablePage; detail: TableDetail | null } | null>(null);
+  const closeColumns = colsMenu.close;
+
+  useLayoutEffect(() => {
+    if (pageVersion.current === p.connectionVersion) return;
+    pageVersion.current = p.connectionVersion;
+    const id = inFlight.current?.queryId;
+    inFlight.current = null;
+    if (id) useSql.getState().forgetRun(id);
+    setRequest(null);
+    setPage(null);
+    setCount(null);
+    setSel(null);
+  }, [p.connectionVersion]);
+
+  useLayoutEffect(() => {
+    editable.current = canQuery && !loading && data ? { page: data, detail: p.detail } : null;
+    if (!data || !available) closeColumns();
+    return () => { editable.current = null; };
+  }, [available, canQuery, data, loading, p.detail, closeColumns]);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      const id = inFlight.current?.queryId;
+      if (id) useSql.getState().forgetRun(id);
+    };
+  }, []);
 
   const load = useCallback(
-    async (more: boolean) => {
-      setError(null);
+    async (offset = 0) => {
+      if (!canQuery || searchPending || inFlight.current || !p.connectionIsCurrent() || tableSessionBlocked(useSql.getState().sessions[p.sessionId]?.state)) return;
+      const next: PageRequest = { key, offset, queryId: null };
+      inFlight.current = next;
+      setRequest(next);
+      setFailure(null);
+      setRecovery(null);
+      setActionError(null);
+      if (!offset) {
+        setPage(null);
+        setCount(null);
+        setSel(null);
+      }
       try {
-        const started = await api.sqlTableRows(p.sessionId, query(more ? rows.length : 0));
-        useSql.getState().startRun({ queryId: started.query_id, sessionId: p.sessionId, sql: started.sql, offset: -1, rowLimit: layout.pageSize });
-        setLastSql(started.sql);
-        setAppend(more);
-        setQueryId(started.query_id);
-        if (!more) setCount(null);
+        const started = await api.sqlTableRows(p.sessionId, { ...query, offset });
+        const store = useSql.getState();
+        if (!mounted.current || !p.connectionIsCurrent() || inFlight.current !== next) {
+          store.forgetRun(started.query_id);
+          return;
+        }
+        const running = { ...next, queryId: started.query_id };
+        inFlight.current = running;
+        store.startRun({ queryId: started.query_id, sessionId: p.sessionId, sql: started.sql, offset: -1, rowLimit: query.limit });
+        setLastSql({ key, text: started.sql });
+        setRequest(running);
       } catch (e) {
-        setError(asCoreError(e).message);
+        if (!mounted.current || !p.connectionIsCurrent() || inFlight.current !== next) return;
+        inFlight.current = null;
+        setFailure({ key, offset, message: asCoreError(e).message });
+        setRequest(null);
       }
     },
-    [p.sessionId, query, rows.length, layout.pageSize],
+    [canQuery, searchPending, key, p.sessionId, p.connectionIsCurrent, query],
   );
 
   // A chained rollback or savepoint rollback can undo edits while the transaction stays open.
   useEffect(() => {
-    if (invalidateTableRows(previousSession.current, meta)) loadedKey.current = null;
+    if (invalidateTableRows(previousSession.current, meta)) setRevision((v) => v + 1);
     previousSession.current = meta;
   }, [meta]);
 
   // Load when the Data tab is shown, and again whenever filters / sort / page size change.
-  const key = JSON.stringify(query(0));
-  const loadedKey = useRef<string | null>(null);
   useEffect(() => {
-    if (!p.visible || p.requestsActive === false || loadedKey.current === key || loading) return;
-    loadedKey.current = key;
-    void load(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [p.visible, p.requestsActive, key, loading, meta?.txOpen, meta?.txRows]);
+    if (!canReload || currentPage || problem) return;
+    void load();
+  }, [canReload, currentPage, problem, load]);
 
   // A page finished: take its rows and free the run.
   useEffect(() => {
-    if (!run?.finished || !queryId) return;
+    if (!run?.finished || !queryId || !request || inFlight.current !== request || !p.connectionIsCurrent()) return;
+    const store = useSql.getState();
     const set = run.sets.find((s) => s.error) ?? run.sets.find((s) => s.columns);
-    if (set?.error) setError(set.error);
-    else if (set) {
-      setColumns(set.columns ?? []);
-      setRows((prev) => (append ? prev.concat(set.rows) : set.rows));
-      setHasMore(set.truncated);
-      setElapsed(set.elapsedMs);
-      if (!append) setSel(null);
+    if (request.key === key) {
+      const notice = run.notices.at(-1);
+      // The final result event can arrive even when the app missed an earlier row chunk.
+      const eventGap = run.notices.find((message) => /^\d+ application events were missed\. Results may be incomplete; no operation was replayed\.$/.test(message));
+      let error = set?.error ?? eventGap;
+      if (!error && !set?.columns) error = notice ?? "The query finished without returning table rows.";
+      if (!error && !set?.done) error = notice ?? "The query finished before the table rows were fully received.";
+      if (!error && set?.truncated && !set.rows.length) error = notice ?? "The table result was truncated before any rows could be displayed.";
+      if (error) {
+        setFailure({ key, offset: request.offset, message: error });
+      } else if (set?.columns) {
+        const columns = set.columns;
+        if (request.offset && (!currentPage || columns.length !== currentPage.columns.length || columns.some((c, i) => c.name !== currentPage.columns[i].name))) {
+          setFailure({ key, offset: request.offset, message: "The table columns changed while paging.", needsReload: true });
+        } else {
+          setPage({ key, columns, rows: request.offset && currentPage ? currentPage.rows.concat(set.rows) : set.rows, hasMore: set.truncated, elapsed: set.elapsedMs });
+        }
+      }
     }
-    useSql.getState().forgetRun(queryId);
-    setQueryId(null);
-  }, [run?.finished, queryId, run, append]);
+    store.forgetRun(queryId);
+    inFlight.current = null;
+    setRequest(null);
+  }, [queryId, request, run, key, currentPage, p.connectionIsCurrent]);
 
+  const columns = data?.columns ?? [];
+  const rows = data?.rows ?? [];
   const names = useMemo(() => columns.map((c) => c.name), [columns]);
   const editReason = (row: (string | null)[], column: string) => {
     if (!meta || meta.readOnly) return "Read-only: enable Edit mode in the connection toolbar to change values.";
-    if (loading) return "Wait for the table to finish loading.";
+    if (!p.detail && p.detailError) return "Retry table details to edit values.";
+    if (!canQuery || loading) return "Wait for the table to finish loading.";
     return cellIdentity(p.detail, meta.engine, names, row, column).reason;
   };
   const saveCell = async (row: (string | null)[], column: string, value: string | null) => {
-    const reason = editReason(row, column);
-    if (reason || !meta) throw new Error(reason ?? "Connection is unavailable.");
-    const identity = cellIdentity(p.detail, meta.engine, names, row, column);
+    if (!p.connectionIsCurrent() || !data || editable.current?.page !== data || editable.current.detail !== p.detail || inFlight.current) {
+      throw new Error("The table changed. Open the current row to edit it.");
+    }
+    const current = useSql.getState().sessions[p.sessionId];
+    if (!current || current.readOnly || tableSessionBlocked(current.state)) throw new Error("Edit mode is unavailable.");
+    const identity = cellIdentity(p.detail, current.engine, names, row, column);
+    if (identity.reason) throw new Error(identity.reason);
     const update = { schema: p.schema, table: p.table, column, keys: identity.keys, original: row[names.indexOf(column)], value };
     await api.sqlTableUpdateCell(p.sessionId, update);
+    if (!p.connectionIsCurrent()) return;
     useTransactionReview.getState().recordCell(p.sessionId, update);
-    await load(false);
+    if (mounted.current) setRevision((v) => v + 1);
   };
   const order = useMemo(() => columnOrder(names, layout), [names, layout]);
   const fkOut = useMemo(() => {
@@ -342,90 +499,100 @@ function DataPane(p: Props & { detail: TableDetail | null }) {
   ];
 
   const exportCsv = async () => {
-    const path = await saveDialog({ defaultPath: `${p.table}.csv`, filters: [{ name: "CSV", extensions: ["csv"] }] });
-    if (!path) return;
+    setActionError(null);
     try {
+      const path = await saveDialog({ defaultPath: `${p.table}.csv`, filters: [{ name: "CSV", extensions: ["csv"] }] });
+      if (!path) return;
       await api.fileWriteText(path, toCsv(order.map((i) => names[i]), rows.map((r) => order.map((i) => r[i]))));
     } catch (e) {
-      setError(asCoreError(e).message);
+      setActionError({ key, message: `CSV export failed: ${asCoreError(e).message}` });
     }
   };
 
   const doCount = async () => {
-    setCount("busy");
+    if (!canReload || inFlight.current || !p.connectionIsCurrent() || tableSessionBlocked(useSql.getState().sessions[p.sessionId]?.state)) return;
+    const waiting = { key, value: "busy" } as const;
+    setCount(waiting);
+    setActionError(null);
     try {
-      setCount(await api.sqlTableCount(p.sessionId, query(0)));
+      const value = await api.sqlTableCount(p.sessionId, query);
+      setCount((current) => current === waiting ? { key, value } : current);
     } catch (e) {
-      setCount(null);
-      setError(asCoreError(e).message);
+      if (!p.connectionIsCurrent()) return;
+      setCount((current) => current === waiting ? null : current);
+      setActionError({ key, message: `Count failed: ${asCoreError(e).message}` });
     }
   };
 
+  const refreshDetails = async () => {
+    if (!canReload || inFlight.current) return;
+    const refreshed = await p.refreshDetail();
+    if (p.connectionIsCurrent() && columnProblem && problem) {
+      setRecovery({ failure: problem, columns: refreshed?.columns.map((c) => c.name) ?? null });
+    }
+  };
+  const checkedColumns = recovery?.failure === problem ? recovery.columns : null;
+  const filterColumns = checkedColumns ?? (data?.columns ?? p.detail?.columns ?? page?.columns ?? p.info?.columns ?? []).map((c) => c.name);
+  const missingColumns = checkedColumns ? [...new Set([...filters, ...sort].map((item) => item.column).filter((column) => !checkedColumns.includes(column)))] : [];
+  const columnProblem = problem && (problem.needsReload || /unknown column|no such column|column .+ does not exist/i.test(problem.message));
+  const removeUnavailable = () => {
+    setFilters((current) => current.filter((f) => !missingColumns.includes(f.column)));
+    setSort((current) => current.filter((s) => !missingColumns.includes(s.column)));
+    setEditor(null);
+  };
+  const clearSearch = () => {
+    setSearch("");
+    setSearchQ("");
+  };
+  const clearWhere = () => {
+    setWhere("");
+    setWhereText("");
+  };
+  const clearFilters = () => {
+    setFilters([]);
+    setEditor(null);
+    clearSearch();
+    clearWhere();
+  };
   const active = filters.length + (searchQ ? 1 : 0) + (where ? 1 : 0);
   const row = sel ? rows[sel.r] : undefined;
+  const currentCount = count?.key === key ? count.value : null;
+  const sql = lastSql?.key === key && !searchPending ? lastSql.text : null;
 
   return (
     <div className="absolute inset-0 flex flex-col" style={{ display: p.visible ? "flex" : "none" }}>
-      {/* filter bar */}
-      <div className="flex min-h-10 flex-wrap items-center gap-1.5 border-b border-line bg-term px-2 py-1">
+      <div className="flex min-h-10 flex-wrap items-center gap-2 border-b border-line bg-term px-2 py-1">
         <label className="flex h-7 w-56 items-center gap-1.5 rounded-md border border-line bg-bg px-2 text-muted focus-within:border-accent-line">
           <Search size={12} />
-          <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search text columns" aria-label="Search rows" className="min-w-0 flex-1 bg-transparent text-xs text-text outline-none" />
+          <input value={search} onChange={(e) => e.target.value ? setSearch(e.target.value) : clearSearch()} placeholder="Search text columns" aria-label="Search rows" className="min-w-0 flex-1 bg-transparent text-xs text-text outline-none" />
           {search && (
-            <button aria-label="Clear search" onClick={() => setSearch("")}>
+            <button aria-label="Clear search" onClick={clearSearch}>
               <X size={11} />
             </button>
           )}
         </label>
-        <Button className="h-7 px-2 text-xs" onClick={() => setEditor({ index: null, f: { column: names[order[0]] ?? p.info?.columns[0]?.name ?? "", op: "contains", value: "" } })} disabled={!names.length && !p.info}>
-          <Plus size={12} /> Filter
+        <Button className="h-7 px-2 text-xs" onClick={() => setEditor({ index: null, f: { column: names[order[0]] ?? filterColumns[0] ?? "", op: "contains", value: "" } })} disabled={!filterColumns.length} aria-expanded={!!editor}>
+          <Plus size={12} /> Add filter
         </Button>
-        <Button className={clsx("h-7 px-2 font-mono text-xs", (showWhere || where) && "border-accent-line bg-accent-bg")} onClick={() => setShowWhere((x) => !x)} title="Write the condition yourself (what comes after WHERE)">
+        <Button className={clsx("h-7 px-2 font-mono text-xs", (showWhere || where) && "border-accent-line bg-accent-bg")} onClick={() => setShowWhere((x) => !x)} aria-expanded={showWhere} title="Write the condition yourself (what comes after WHERE)">
           WHERE
         </Button>
-        {filters.map((f, i) => (
-          <span key={i} className="flex h-6 items-center gap-1 rounded-full border border-accent-line bg-accent-bg pr-1 pl-2.5 text-xs">
-            <button onClick={() => setEditor({ index: i, f })} title="Edit filter" className="max-w-[260px] truncate">
-              {filterText(f)}
-            </button>
-            <button aria-label="Remove filter" onClick={() => setFilters((fs) => fs.filter((_, j) => j !== i))} className="grid h-4 w-4 place-items-center rounded-full hover:bg-panel2">
-              <X size={10} />
-            </button>
-          </span>
-        ))}
-        {where && !showWhere && (
-          <span className="flex h-6 items-center gap-1 rounded-full border border-accent-line bg-accent-bg pr-1 pl-2.5 font-mono text-xs">
-            <button onClick={() => setShowWhere(true)} className="max-w-[260px] truncate">WHERE {where}</button>
-            <button aria-label="Remove condition" onClick={() => { setWhere(""); setWhereText(""); }} className="grid h-4 w-4 place-items-center rounded-full hover:bg-panel2">
-              <X size={10} />
-            </button>
-          </span>
-        )}
-        {active > 1 && (
-          <button className="text-xs text-muted hover:text-text" onClick={() => { setFilters([]); setSearch(""); setWhere(""); setWhereText(""); }}>
-            Clear all
-          </button>
-        )}
-        <span className="ml-auto flex items-center gap-1.5 text-xs text-muted">
-          {loading ? (
-            <span className="flex items-center gap-1 text-accent">
-              <Loader2 size={12} className="animate-spin" /> loading…
-            </span>
-          ) : (
+        <div className="ml-auto flex flex-wrap items-center gap-1.5 text-xs text-muted">
+          {data && (
             <span>
               {rows.length}
-              {hasMore ? "+" : ""} rows{elapsed != null ? ` · ${elapsed} ms` : ""}
+              {data.hasMore ? "+" : ""} {rows.length === 1 && !data.hasMore ? "row" : "rows"}{data.elapsed != null ? ` · ${data.elapsed} ms` : ""}
             </span>
           )}
-          {count === "busy" ? (
-            <Loader2 size={12} className="animate-spin" />
-          ) : count != null ? (
-            <span className="text-text">of {count.toLocaleString()}</span>
+          {data && (currentCount === "busy" ? (
+            <span role="status" className="flex items-center gap-1"><Loader2 size={12} className="animate-spin" /> Counting</span>
+          ) : currentCount != null ? (
+            <span className="text-text">of {currentCount.toLocaleString()}</span>
           ) : (
-            <button className="flex items-center gap-0.5 hover:text-text" onClick={() => void doCount()} title="Count all matching rows (can be slow on big tables)">
+            <button className="flex items-center gap-0.5 hover:text-text disabled:opacity-50" onClick={() => void doCount()} disabled={!canReload} title="Count all matching rows (can be slow on big tables)">
               <Hash size={11} /> Count
             </button>
-          )}
+          ))}
           <Select className="h-7 w-[74px] text-xs" value={layout.pageSize} onChange={(e) => updateLayout(layoutKey, { pageSize: Number(e.target.value) })} aria-label="Rows per page">
             {PAGE_SIZES.map((n) => (
               <option key={n} value={n}>
@@ -433,27 +600,52 @@ function DataPane(p: Props & { detail: TableDetail | null }) {
               </option>
             ))}
           </Select>
-          <IconButton label="Reload" className="h-7 w-7" onClick={() => void load(false)} disabled={loading}>
+          <IconButton label="Reload" className="h-7 w-7" onClick={() => void load()} disabled={!canReload || !data}>
             <RefreshCw size={13} />
           </IconButton>
-          <IconButton label="Columns" className="h-7 w-7" onClick={(e) => colsMenu.open(columnsMenu)(e)}>
+          <IconButton label="Columns" className="h-7 w-7" onClick={(e) => colsMenu.below(columnsMenu)(e)} disabled={!columns.length}>
             <Columns3 size={13} />
           </IconButton>
           <IconButton label={detailOpen ? "Hide row details" : "Show row details"} className={clsx("h-7 w-7", detailOpen && "bg-accent-bg text-text")} onClick={() => setDetailOpen((x) => !x)}>
             <PanelRight size={13} />
           </IconButton>
-          <IconButton label="Show the SQL" className={clsx("h-7 w-7", showSql && "bg-accent-bg text-text")} onClick={() => setShowSql((x) => !x)}>
+          <IconButton label="Show the SQL" className={clsx("h-7 w-7", showSql && "bg-accent-bg text-text")} onClick={() => setShowSql((x) => !x)} aria-expanded={showSql}>
             <Code2 size={13} />
           </IconButton>
           <IconButton label="Save these rows as CSV" className="h-7 w-7" onClick={() => void exportCsv()} disabled={!rows.length}>
             <Download size={13} />
           </IconButton>
-        </span>
+        </div>
       </div>
 
+      {(filters.length > 0 || where && !showWhere || active > 1) && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-2 py-1">
+          <Filter size={13} className="text-muted" aria-hidden />
+          {filters.map((f, i) => (
+            <span key={i} className="flex h-6 max-w-full items-center gap-1 rounded-md border border-accent-line bg-accent-bg pr-1 pl-2 text-xs">
+              <button onClick={() => setEditor({ index: i, f })} title={filterText(f)} aria-label={`Edit filter: ${filterText(f)}`} className="max-w-64 truncate">
+                {filterText(f)}
+              </button>
+              <button aria-label={`Remove filter: ${filterText(f)}`} onClick={() => { setEditor(null); setFilters((fs) => fs.filter((_, j) => j !== i)); }} className="grid h-4 w-4 shrink-0 place-items-center rounded hover:bg-panel2">
+                <X size={10} />
+              </button>
+            </span>
+          ))}
+          {where && !showWhere && (
+            <span className="flex h-6 max-w-full items-center gap-1 rounded-md border border-accent-line bg-accent-bg pr-1 pl-2 font-mono text-xs">
+              <button onClick={() => setShowWhere(true)} title={where} className="max-w-64 truncate">WHERE {where}</button>
+              <button aria-label="Remove WHERE condition" onClick={clearWhere} className="grid h-4 w-4 shrink-0 place-items-center rounded hover:bg-panel2">
+                <X size={10} />
+              </button>
+            </span>
+          )}
+          {active > 1 && <button className="text-xs text-muted hover:text-text" onClick={clearFilters}>Clear all</button>}
+        </div>
+      )}
       {editor && (
         <FilterEditor
-          columns={names.length ? names : (p.info?.columns.map((c) => c.name) ?? [])}
+          key={JSON.stringify(editor)}
+          columns={filterColumns}
           value={editor.f}
           editing={editor.index != null}
           onCancel={() => setEditor(null)}
@@ -471,8 +663,9 @@ function DataPane(p: Props & { detail: TableDetail | null }) {
             setWhere(whereText.trim());
           }}
         >
-          <span className="font-mono text-xs text-muted">WHERE</span>
+          <label htmlFor={whereId} className="font-mono text-xs text-muted">WHERE</label>
           <input
+            id={whereId}
             autoFocus
             value={whereText}
             onChange={(e) => setWhereText(e.target.value)}
@@ -488,31 +681,70 @@ function DataPane(p: Props & { detail: TableDetail | null }) {
           </Button>
         </form>
       )}
-      {showSql && lastSql && (
+      {showSql && sql && (
         <div className="flex items-center gap-2 border-b border-line bg-panel px-2 py-1.5">
-          <code className="min-w-0 flex-1 truncate text-xs text-muted" style={{ fontFamily: p.fontFamily }} title={lastSql}>
-            {lastSql}
+          <code className="min-w-0 flex-1 truncate text-xs text-muted" style={{ fontFamily: p.fontFamily }} title={sql}>
+            {sql}
           </code>
-          <Button className="h-7 text-xs" onClick={() => void api.clipboardWrite(lastSql)}>
+          <Button className="h-7 text-xs" onClick={() => void api.clipboardWrite(sql)}>
             <Copy size={12} /> Copy
           </Button>
-          <Button className="h-7 text-xs" onClick={() => p.onQuery(`${lastSql.replace(/ LIMIT \d+( OFFSET \d+)?$/, ` LIMIT ${layout.pageSize}`)};`)}>
+          <Button className="h-7 text-xs" onClick={() => p.onQuery(`${sql.replace(/ LIMIT \d+( OFFSET \d+)?$/, ` LIMIT ${layout.pageSize}`)};`)}>
             Open in Query
           </Button>
         </div>
       )}
-      {error && (
-        <div className="flex items-center gap-2 border-b border-[#5A2D33] bg-[#33232A] px-3 py-1.5 text-xs whitespace-pre-wrap text-prod-fg">
-          <span className="flex-1">{error}</span>
-          <button className="text-muted hover:text-text" onClick={() => void load(false)}>
-            Retry
-          </button>
+      {problem && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-line bg-prod-bg px-3 py-2 text-xs text-prod-fg">
+          <div role="alert" className="min-w-40 flex-1 break-words whitespace-pre-wrap">
+            <p className="m-0 font-medium">{problem.offset ? "Could not load the next page" : "Could not load table rows"}</p>
+            <p className="mt-1 mb-0">{problem.message}</p>
+            {recovery?.failure === problem && (
+              <p className="mt-1 mb-0">
+                {missingColumns.length
+                  ? `Unavailable columns: ${missingColumns.join(", ")}`
+                  : checkedColumns ? "Columns refreshed." : "Could not refresh columns. Try again."}
+              </p>
+            )}
+          </div>
+          <Button className="h-7 text-xs" disabled={!canReload} onClick={() => void load(problem.needsReload ? 0 : problem.offset)}>
+            {problem.needsReload ? "Reload rows" : problem.offset ? "Retry page" : "Retry"}
+          </Button>
+          {columnProblem && !p.detailError && (
+            <Button className="h-7 text-xs" disabled={!canReload} onClick={() => void refreshDetails()}>
+              {p.detailBusy ? "Refreshing columns…" : "Refresh columns"}
+            </Button>
+          )}
+          {missingColumns.length > 0 && (
+            <Button className="h-7 text-xs" disabled={!canReload} onClick={removeUnavailable}>
+              Remove unavailable filters and sorting
+            </Button>
+          )}
+          {where && !showWhere && (
+            <Button className="h-7 text-xs" onClick={() => setShowWhere(true)}>Edit WHERE</Button>
+          )}
         </div>
+      )}
+      {p.detailError ? (
+        <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-3 py-2 text-xs">
+          <div role="alert" className="min-w-40 flex-1 break-words whitespace-pre-wrap">
+            <p className="m-0 font-medium">Could not {p.detail ? "refresh" : "load"} table details</p>
+            <p className="mt-1 mb-0 text-muted">{p.detailError}</p>
+          </div>
+          <Button className="h-7 text-xs" disabled={!canReload} onClick={() => void refreshDetails()}>Retry details</Button>
+        </div>
+      ) : p.detailBusy && data && !columnProblem && (
+        <div role="status" className="flex items-center gap-2 border-b border-line bg-panel px-3 py-2 text-xs text-muted">
+          <Loader2 size={13} className="animate-spin" /> Loading table details…
+        </div>
+      )}
+      {actionError?.key === key && !problem && (
+        <div role="alert" className="border-b border-line bg-prod-bg px-3 py-2 text-xs whitespace-pre-wrap text-prod-fg">{actionError.message}</div>
       )}
 
       <div className="flex min-h-0 flex-1">
         <div className="relative min-w-0 flex-1">
-          <DataGrid
+          {data ? <DataGrid
             columns={columns}
             rows={rows}
             fontFamily={p.fontFamily}
@@ -534,19 +766,29 @@ function DataPane(p: Props & { detail: TableDetail | null }) {
             selected={sel}
             onSelect={setSel}
             linked={linked}
-            empty={loading ? "Loading…" : active ? "No rows match the filters." : "The table is empty."}
+            empty={active ? "No rows match the filters." : "The table is empty."}
             footer={
-              hasMore && !loading ? (
+              request?.offset ? (
+                <div role="status" className="flex items-center gap-2 px-3 py-2 text-xs text-muted">
+                  <Loader2 size={13} className="animate-spin" /> Loading more rows…
+                </div>
+              ) : data.hasMore && rows.length > 0 && !problem ? (
                 <div className="px-3 py-2">
-                  <button className="text-xs text-accent hover:underline" onClick={() => void load(true)}>
+                  <button className="text-xs text-accent hover:underline disabled:opacity-50" disabled={!canReload} onClick={() => void load(rows.length)}>
                     Load {layout.pageSize} more
                   </button>
                 </div>
               ) : null
             }
-          />
+          /> : pending ? (
+            <div role="status" className="flex items-center gap-2 px-3 py-3 text-xs text-muted">
+              <Loader2 size={13} className="animate-spin" /> Loading rows…
+            </div>
+          ) : !problem && (
+            <div className="px-3 py-3 text-xs text-muted">Rows will load when the connection is active.</div>
+          )}
         </div>
-        {detailOpen && (
+        {detailOpen && data && (
           <aside className="flex w-[320px] flex-none flex-col border-l border-line bg-panel">
             <div className="flex items-center gap-2 border-b border-line px-3 py-2 text-xs font-semibold text-muted">
               <Eye size={13} /> Row {sel ? sel.r + 1 : ""}
@@ -585,17 +827,21 @@ function DataPane(p: Props & { detail: TableDetail | null }) {
 function FilterEditor({ columns, value, editing, onApply, onCancel }: { columns: string[]; value: ColumnFilter; editing: boolean; onApply: (f: ColumnFilter) => void; onCancel: () => void }) {
   const [f, setF] = useState<ColumnFilter>({ ...value, column: value.column || columns[0] || "" });
   const valueNeeded = needsValue(f.op);
+  const validColumn = columns.includes(f.column);
   return (
     <form
       className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-2 py-1.5"
+      aria-label={editing ? "Edit filter" : "Add filter"}
+      onKeyDown={(e) => { if (e.key === "Escape") onCancel(); }}
       onSubmit={(e) => {
         e.preventDefault();
-        if (!f.column) return;
+        if (!validColumn) return;
         onApply({ ...f, value: valueNeeded ? (f.value ?? "") : null });
       }}
     >
       <Filter size={13} className="text-muted" />
       <Select className="h-7 max-w-[220px] text-xs" value={f.column} onChange={(e) => setF({ ...f, column: e.target.value })} aria-label="Column">
+        {!validColumn && <option value={f.column} disabled>{f.column ? `${f.column} (unavailable)` : "Select a column"}</option>}
         {columns.map((c) => (
           <option key={c} value={c}>
             {c}
@@ -614,12 +860,12 @@ function FilterEditor({ columns, value, editing, onApply, onCancel }: { columns:
           autoFocus
           value={f.value ?? ""}
           onChange={(e) => setF({ ...f, value: e.target.value })}
-          placeholder="value"
+          placeholder="Filter value"
           aria-label="Value"
-          className="h-7 w-60 rounded-md border border-line bg-bg px-2 text-xs text-text outline-none focus:border-accent-line"
+          className="h-7 w-48 min-w-0 rounded-md border border-line bg-bg px-2 text-xs text-text outline-none focus:border-accent-line"
         />
       )}
-      <Button className="h-7 text-xs" variant="primary" type="submit">
+      <Button className="h-7 text-xs" variant="primary" type="submit" disabled={!validColumn}>
         {editing ? "Update" : "Add filter"}
       </Button>
       <Button className="h-7 text-xs" variant="ghost" type="button" onClick={onCancel}>
@@ -635,6 +881,7 @@ function StructurePane({
   detail,
   error,
   busy,
+  available,
   onReload,
   onOpenTable,
   onQuery,
@@ -645,6 +892,7 @@ function StructurePane({
   detail: TableDetail | null;
   error: string | null;
   busy: boolean;
+  available: boolean;
   onReload: () => void;
   onOpenTable: OpenTable;
   onQuery: (sql: string) => void;
@@ -672,14 +920,14 @@ function StructurePane({
         {detail?.engine && <span className="text-xs text-muted">· {detail.engine}</span>}
         {detail?.collation && <span className="text-xs text-muted">· {detail.collation}</span>}
         <span className="ml-auto flex gap-1.5">
-          <Button className="h-7 text-xs" onClick={onReload} disabled={busy}>
+          <Button className="h-7 text-xs" onClick={onReload} disabled={busy || !available}>
             {busy ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />} Reload
           </Button>
         </span>
       </div>
       {detail?.comment && <p className="m-0 mb-3 text-xs text-muted">{detail.comment}</p>}
       {error && <div className="mb-3 rounded-md border border-[#5A2D33] bg-[#33232A] px-3 py-2 text-xs text-prod-fg">{error}</div>}
-      {!detail && !error && <p className="text-xs text-muted">Loading the structure…</p>}
+      {!detail && !error && <p className="text-xs text-muted">{available ? "Loading the structure…" : "Structure will load when the connection is active."}</p>}
       {detail && (
         <>
           <Section title={`Columns · ${detail.columns.length}`}>
