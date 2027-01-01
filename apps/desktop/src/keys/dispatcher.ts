@@ -6,7 +6,7 @@ import { COMPUTER_ID } from "../features/local/target";
 import { useLocalShells } from "../features/local/LocalTab";
 import { terminalRegistry } from "../features/server-tab/terminal/registry";
 import { sqlRegistry } from "../features/sql/registry";
-import { findAlias, resolveCommand, runSnippet } from "../features/snippets/run";
+import { canTypeSnippet, findAlias, resolveCommand, runSnippet } from "../features/snippets/run";
 import { copyText } from "../ipc/clipboard";
 import { useFiles } from "../stores/files";
 import type { Group } from "../ipc/bindings/Group";
@@ -326,7 +326,7 @@ export function installKeyDispatcher(): () => void {
     if (!s) return false;
     void (async () => {
       const cmd = await resolveCommand(s, useHosts.getState().hostById(hostId)?.name);
-      if (cmd != null) terminalRegistry.replaceInput(key, erase, cmd);
+      if (cmd != null && canTypeSnippet(cmd)) terminalRegistry.replaceInput(key, erase, cmd);
       terminalRegistry.focus(key);
     })();
     return true;

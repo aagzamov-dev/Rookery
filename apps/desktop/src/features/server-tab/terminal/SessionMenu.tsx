@@ -27,8 +27,9 @@ export function SessionMenu({ hostId }: { hostId: string }) {
     <>
       <IconButton
         label="Terminal options"
+        aria-haspopup="menu"
         disabled={!available}
-        className="-ml-2 w-5 shrink-0"
+        className="h-7 w-5 shrink-0"
         onClick={menu.below([
           { label: "New tmux session", onClick: () => useTabs.getState().addTerminal(hostId, { mode: "persistent", cwd }) },
           { label: "New standard SSH terminal", onClick: () => useTabs.getState().addTerminal(hostId, { mode: "standard", cwd }) },
@@ -36,17 +37,18 @@ export function SessionMenu({ hostId }: { hostId: string }) {
           { label: "Manage tmux sessions", disabled: !available, onClick: () => setOpen(true) },
         ])}
       >
-        <ChevronDown size={14} />
+        <ChevronDown size={14} aria-hidden />
       </IconButton>
       {menu.node}
       <Button
         className="h-7 shrink-0 px-2 text-xs"
         title="Manage tmux sessions"
         aria-label="tmux"
+        aria-haspopup="dialog"
         disabled={!available}
         onClick={() => setOpen(true)}
       >
-        <PanelsTopLeft size={14} />
+        <PanelsTopLeft size={14} aria-hidden />
         tmux
       </Button>
       {open && available && <SessionList hostId={hostId} onClose={() => setOpen(false)} />}
@@ -114,8 +116,8 @@ function SessionList({ hostId, onClose }: { hostId: string; onClose: () => void 
       if (
         action === "terminate" &&
         !(await askConfirm({
-          title: "Terminate “" + row.name + "” on " + host?.name + "?",
-          body: "This closes all windows in this tmux session and may stop running commands for everyone attached. Close the tab to detach instead.",
+          title: `Terminate “${row.name}” on ${host?.name ?? "this server"}?`,
+          body: "This ends the tmux session for everyone attached and may stop running commands. Detach the tab to leave the session running.",
           danger: true,
           confirmLabel: "Terminate session",
         }))
@@ -141,7 +143,7 @@ function SessionList({ hostId, onClose }: { hostId: string; onClose: () => void 
 
   return (
     <Modal
-      title={"tmux sessions · " + host?.name}
+      title={host ? `tmux sessions · ${host.name}` : "tmux sessions"}
       onClose={onClose}
       width={640}
       footer={
@@ -161,7 +163,7 @@ function SessionList({ hostId, onClose }: { hostId: string; onClose: () => void 
       }
     >
       <div className="flex items-center justify-between gap-3 text-xs text-muted">
-        Closing a persistent tab detaches it. Its work continues on the server.
+        Detach a tab to keep the session running on the server.
         <IconButton label="Refresh sessions" disabled={busy} onClick={() => refresh((n) => n + 1)}>
           <RefreshCw size={14} />
         </IconButton>
@@ -197,15 +199,16 @@ function SessionList({ hostId, onClose }: { hostId: string; onClose: () => void 
                   onClose();
                 }}
               >
-                Detach
+                Detach tab
               </Button>
             )}
-            <IconButton label={"Rename " + row.name} disabled={busy} onClick={() => void change(row, "rename")}>
-              <Pencil size={14} />
+            <IconButton label={"Rename " + row.name} title="Rename tmux session" disabled={busy} onClick={() => void change(row, "rename")}>
+              <Pencil size={14} aria-hidden />
             </IconButton>
-            <IconButton label={"Terminate " + row.name} disabled={busy} onClick={() => void change(row, "terminate")}>
-              <Trash2 size={14} />
-            </IconButton>
+            <Button variant="danger" aria-label={"Terminate " + row.name} disabled={busy} onClick={() => void change(row, "terminate")}>
+              <Trash2 size={14} aria-hidden />
+              Terminate
+            </Button>
           </div>
         );
       })}

@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import clsx from "clsx";
-import { AlertTriangle, FolderOpen, Loader2, MoreHorizontal, Plus, Radio, ShieldAlert, ShieldQuestion, Terminal as TermIcon, X } from "lucide-react";
+import { AlertTriangle, FolderOpen, Loader2, MoreHorizontal, Radio, ShieldAlert, ShieldQuestion, Terminal as TermIcon } from "lucide-react";
 import { COMPUTER_ID } from "../local/target";
 import { ComputerDatabases } from "../local/ComputerDatabases";
 import { useLocalShells } from "../local/LocalTab";
@@ -37,7 +37,8 @@ import { BroadcastBanner } from "./terminal/BroadcastBanner";
 import { SessionMenu } from "./terminal/SessionMenu";
 import { TerminalPane } from "./terminal/TerminalPane";
 import { SnippetBar } from "../snippets/SnippetBar";
-import { terminalRegistry } from "./terminal/registry";
+import { ShellTabs } from "./terminal/ShellTabs";
+import { TerminalCopy } from "./terminal/TerminalCopy";
 const GitView = lazy(() => import("../git/GitView").then((module) => ({ default: module.GitView })));
 
 const VIEWS: { id: View; label: string }[] = [
@@ -110,13 +111,18 @@ export function ServerTab({ hostId, active, onEditHost }: Props) {
 
   return (
     <div className="absolute inset-0 flex-col" style={{ display: active ? "flex" : "none" }}>
-      <ViewBar hostId={hostId} current={views.active} disconnected={disconnected} onSelect={(v) => (v === "settings" && host ? onEditHost(host) : setView(hostId, v))} />
+      <ViewBar hostId={hostId} current={views.active} onSelect={(v) => (v === "settings" && host ? onEditHost(host) : setView(hostId, v))} />
       {!local && <ConnectionBanner hostId={hostId} host={host} cached={everConnected} onEditHost={onEditHost} />}
       {views.active !== "docker" && <ImageImportStatus hostId={hostId} disconnected={disconnected} activeOnly />}
       {!local && views.active !== "files" && <TransfersStrip hostId={hostId} activeUploadsOnly />}
       {local && deferred && enabled && <div className="flex items-center gap-3 border-b border-line bg-panel px-4 py-2 text-muted">This computer is paused after restoring tabs.<Button onClick={() => useTabs.getState().setDeferred(COMPUTER_ID, false)}>Open This computer</Button></div>}
       {local && !enabled && <div className="border-b border-line bg-panel px-4 py-2 text-muted">This computer is disabled in Settings. Local requests are paused; drafts and running terminals are retained.</div>}
-      {!local && views.active === "terminal" && <SnippetBar hostId={hostId} disconnected={disconnected} />}
+      {views.active === "terminal" && (
+        <>
+          <TerminalControls hostId={hostId} disconnected={disconnected} active={active && unlocked && !deferred && (!local || enabled)} />
+          <BroadcastBanner hostId={hostId} />
+        </>
+      )}
       <div ref={(element) => { if (element && local) element.inert = !resourceActive; }} className="relative min-h-0 flex-1 bg-term">
         {mounted("terminal") && everConnected && <TerminalView hostId={hostId} visible={show("terminal")} active={visible("terminal")} disconnected={disconnected} />}
         {views.opened.includes("terminal") && !everConnected && show("terminal") && <Waiting hostId={hostId} />}
@@ -181,17 +187,10 @@ export function ServerTab({ hostId, active, onEditHost }: Props) {
 const TAB_GAP = 2;
 const MORE_WIDTH = 36;
 
-function ViewBar({ hostId, current, disconnected, onSelect }: { hostId: string; current: View; disconnected: boolean; onSelect: (v: View) => void }) {
+function ViewBar({ hostId, current, onSelect }: { hostId: string; current: View; onSelect: (v: View) => void }) {
   const views = useTabs((s) => s.views[hostId]);
-  const panelOpen = useFiles((s) => s.byHost[hostId]?.panelOpen ?? false);
-  const patchFiles = useFiles((s) => s.patch);
   const editorDirty = useEditor((s) => (s.byHost[hostId]?.docs ?? []).some((d) => d.dirty));
   const dockerProblem = useDocker((s) => (s.byHost[hostId]?.containers ?? []).some(isProblem));
-  const broadcast = useTermUi((s) => s.broadcast);
-  const setBroadcast = useTermUi((s) => s.setBroadcast);
-  const addTerminal = useTabs((s) => s.addTerminal);
-  const closeTerminal = useTabs((s) => s.closeTerminal);
-  const setActiveTerminal = useTabs((s) => s.setActiveTerminal);
   const list = VIEWS.filter((v) => hostId !== COMPUTER_ID || !["services", "processes", "logs", "settings"].includes(v.id));
   const activeIndex = list.findIndex((v) => v.id === current);
   const box = useRef<HTMLDivElement>(null);
@@ -277,65 +276,62 @@ function ViewBar({ hostId, current, disconnected, onSelect }: { hostId: string; 
         )}
         {more.node}
       </div>
-      {current === "terminal" && views && (
-        <div className="flex min-w-0 flex-shrink items-center gap-0.5 overflow-x-auto rounded-[7px] border border-line p-0.5 [scrollbar-width:none]">
-          {views.terminals.map((t) => (
-            <span key={t.key} className={clsx("group/s flex h-6 flex-none items-center rounded-[5px] font-mono text-[11px] whitespace-nowrap", views.activeTerminal === t.key ? "bg-panel2 text-text" : "text-muted")}>
-              <button title={t.tmuxId ? "Persistent tmux session" : t.title} className="max-w-44 truncate pl-2.5 pr-1" onClick={() => setActiveTerminal(hostId, t.key)}>
-                {t.tmuxId && <span className="mr-1 text-accent">tmux</span>}
-                {t.title}
-              </button>
-              <button
-                aria-label={`${t.tmuxId ? "Detach" : "Close"} ${t.title}`}
-                title={t.tmuxId ? "Detach and keep running" : "Close terminal"}
-                className="grid h-5 w-5 place-items-center rounded opacity-0 group-hover/s:opacity-100 hover:text-text"
-                onClick={() => {
-                  terminalRegistry.dispose(t.key);
-                  closeTerminal(hostId, t.key);
-                }}
-              >
-                <X size={10} />
-              </button>
-            </span>
-          ))}
-          <button aria-label="New terminal on this server" title={disconnected ? "Reconnect to open a terminal" : "New terminal"} disabled={disconnected} onClick={() => addTerminal(hostId)} className="grid h-6 w-6 flex-none place-items-center rounded-[5px] text-muted hover:text-text">
-            <Plus size={12} />
-          </button>
-        </div>
-      )}
-      {hostId !== COMPUTER_ID && current === "terminal" && <SessionMenu hostId={hostId} />}
-      {hostId !== COMPUTER_ID && current === "terminal" && (
+    </div>
+  );
+}
+
+function TerminalControls({ hostId, disconnected, active }: { hostId: string; disconnected: boolean; active: boolean }) {
+  const local = hostId === COMPUTER_ID;
+  const termKey = useTabs((s) => s.views[hostId]?.activeTerminal);
+  const panelOpen = useFiles((s) => s.byHost[hostId]?.panelOpen ?? false);
+  const patchFiles = useFiles((s) => s.patch);
+  const broadcast = useTermUi((s) => s.broadcast);
+  const setBroadcast = useTermUi((s) => s.setBroadcast);
+  const menu = useContextMenu();
+  const sending = broadcast.mode === "all" || (broadcast.mode === "tab" && broadcast.hostId === hostId);
+
+  return (
+    <div role="group" aria-label="Terminal controls" className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-line bg-term px-2 py-1">
+      <ShellTabs hostId={hostId} />
+      {!local && <SessionMenu hostId={hostId} />}
+      <div className="min-w-[120px] flex-1 px-1">
+        {!local && <SnippetBar hostId={hostId} disconnected={disconnected} />}
+      </div>
+      {active && termKey && <TerminalCopy key={termKey} termKey={termKey} />}
+      {!local && (
         <button
           disabled={disconnected}
-          onClick={() => setBroadcast(broadcast.mode === "off" ? "tab" : broadcast.mode === "tab" ? "all" : "off", hostId)}
-          aria-pressed={broadcast.mode !== "off"}
+          onClick={menu.below([
+            { label: "Broadcast to this server’s terminals", checked: broadcast.mode === "tab" && sending, onClick: () => setBroadcast("tab", hostId) },
+            { label: "Broadcast to all tabs, including local terminals", checked: broadcast.mode === "all", onClick: () => setBroadcast("all", hostId) },
+            { label: "Stop broadcasting", disabled: broadcast.mode === "off", onClick: () => setBroadcast("off", null) },
+          ])}
+          aria-haspopup="menu"
           aria-label="Broadcast"
-          title="Broadcast: type into several terminals at once (off → this tab → all tabs)"
+          title="Choose which terminals receive your typing"
           className={clsx(
-            "flex h-7 flex-none items-center gap-1.5 rounded-md border px-2.5 text-xs whitespace-nowrap",
-            broadcast.mode !== "off" ? "border-[#6A5828] bg-[#352F20] text-[#F7CB6A]" : "border-line text-muted hover:text-text",
+            "flex h-7 flex-none items-center gap-1.5 rounded-md border px-2 text-xs whitespace-nowrap",
+            sending ? "border-warn text-warn" : "border-line text-muted hover:text-text",
           )}
         >
           <Radio size={13} />
-          {/* Text only on wide windows; the icon (and its tooltip) stays. */}
-          <span className="hidden xl:inline">{broadcast.mode === "off" ? "Broadcast" : broadcast.mode === "tab" ? "Broadcast: this tab" : "Broadcast: all tabs"}</span>
+          <span className="hidden lg:inline">Broadcast</span>
         </button>
       )}
-      {current === "terminal" && (
-        <button
-          onClick={() => patchFiles(hostId, { panelOpen: !panelOpen })}
-          aria-pressed={panelOpen}
-          aria-label="Files panel"
-          title="Files panel"
-          className={clsx(
-            "flex h-7 flex-none items-center gap-1.5 rounded-md border px-2.5 text-xs whitespace-nowrap",
-            panelOpen ? "border-accent-line bg-accent-bg text-text" : "border-line text-muted hover:text-text",
-          )}
-        >
-          <FolderOpen size={13} />
-          <span className="hidden xl:inline">Files panel</span>
-        </button>
-      )}
+      {menu.node}
+      <button
+        onClick={() => patchFiles(hostId, { panelOpen: !panelOpen })}
+        aria-pressed={panelOpen}
+        aria-label="Files panel"
+        title="Files panel"
+        className={clsx(
+          "flex h-7 flex-none items-center gap-1.5 rounded-md border px-2.5 text-xs whitespace-nowrap",
+          panelOpen ? "border-accent-line bg-accent-bg text-text" : "border-line text-muted hover:text-text",
+        )}
+      >
+        <FolderOpen size={13} />
+        <span className="hidden lg:inline">Files panel</span>
+      </button>
     </div>
   );
 }
@@ -347,7 +343,6 @@ function TerminalView({ hostId, visible, active, disconnected }: { hostId: strin
   return (
     <div className="absolute inset-0 flex" style={{ display: visible ? "flex" : "none" }}>
       <div className="relative min-w-0 flex-1">
-        <BroadcastBanner hostId={hostId} />
         {views.terminals.map((t) => (
           hostId === COMPUTER_ID ? <ComputerTerminal key={t.key} termKey={t.key} visible={visible && views.activeTerminal === t.key} active={active && views.activeTerminal === t.key} cwd={t.cwd} container={t.container} /> : <TerminalPane key={t.key} termKey={t.key} hostId={hostId} visible={visible && views.activeTerminal === t.key} active={active && views.activeTerminal === t.key} disconnected={disconnected} opts={{ cwd: t.cwd, container: t.container, mode: t.mode, tmuxId: t.tmuxId }} />
         ))}

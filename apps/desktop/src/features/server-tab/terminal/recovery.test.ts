@@ -9,6 +9,7 @@ import { useTabs } from "../../../stores/tabs";
 import { useNotifications } from "../../../stores/notifications";
 import { useDialogs } from "../../../stores/dialogs";
 import { useVault } from "../../../stores/vault";
+import { readSelection } from "./output";
 import { terminalRegistry as registry, type TermOptions } from "./registry";
 
 const ipc = vi.hoisted(() => ({
@@ -23,16 +24,22 @@ const ipc = vi.hoisted(() => ({
   termClose: vi.fn(async () => {}),
   termWrite: vi.fn(async (_id: string, _data: string) => {}),
 }));
+const hasSelection = vi.hoisted(() => vi.fn(() => false));
 vi.mock("../../../ipc/api", () => ({ api: ipc, asCoreError: (e: Error) => e }));
+vi.mock("./output", async (importOriginal) => {
+  const output = await importOriginal<typeof import("./output")>();
+  return { ...output, readSelection: vi.fn(output.readSelection) };
+});
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {
     unicode = {};
     options = { disableStdin: false };
     parser = { registerOscHandler() {} };
-    open() {}
+    open(wrapper: HTMLElement) { wrapper.appendChild(document.createElement("textarea")); }
     loadAddon() {}
     onResize() {}
     onSelectionChange() {}
+    hasSelection = hasSelection;
     private input?: (data: string) => void;
     onData(handler: (data: string) => void) { this.input = handler; }
     paste(data: string) { this.input?.(data); }
@@ -49,9 +56,11 @@ vi.mock("@xterm/addon-webgl", () => ({
 async function open(auto = true, options: TermOptions = {}) {
   useHosts.setState({ hosts: [{ ...emptyHost(null), id: "h", auto_reconnect: auto, terminal_mode: "standard" }] });
   useSessions.getState().setInfo({ host_id: "h", state: "connected", leases: 1, error: null, latency_ms: 5 });
-  registry.attach("k", "h", document.createElement("div"), options);
+  const container = document.createElement("div");
+  registry.attach("k", "h", container, options);
   registry.setVisible("k", true);
   await vi.waitFor(() => expect(ipc.termOpen).toHaveBeenCalledTimes(1));
+  return container;
 }
 afterEach(() => {
   registry.dispose("k");
@@ -59,6 +68,34 @@ afterEach(() => {
 });
 
 const unlocked = { initialised: true, unlocked: true, pin_set: true, pin_disabled: false, pin_length: 4, pin_attempts_left: 5 };
+
+it.each([
+  { label: "concealed terminal text", selection: null, workspaceUnlocked: true, blocked: true },
+  { label: "terminal text while locked", selection: "visible", workspaceUnlocked: false, blocked: true },
+  { label: "terminal text before vault status loads", selection: "visible", workspaceUnlocked: null, blocked: true },
+  { label: "visible terminal text", selection: "visible", workspaceUnlocked: true, blocked: false },
+  { label: "no terminal selection while locked", selection: "", workspaceUnlocked: false, blocked: false },
+])("handles native copy of $label", async ({ selection, workspaceUnlocked, blocked }) => {
+  const container = await open();
+  const target = container.querySelector("textarea");
+  if (!target) throw new Error("Expected the terminal input element");
+  const nativeCopy = vi.fn();
+  target.addEventListener("copy", nativeCopy);
+  useVault.setState({ status: workspaceUnlocked === null ? null : { ...unlocked, unlocked: workspaceUnlocked } });
+  hasSelection.mockReturnValueOnce(selection !== "");
+  vi.mocked(readSelection).mockReturnValueOnce(selection);
+
+  try {
+    const event = new Event("copy", { bubbles: true, cancelable: true });
+    target.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(blocked);
+    expect(nativeCopy).toHaveBeenCalledTimes(blocked ? 0 : 1);
+  } finally {
+    hasSelection.mockReset();
+    vi.mocked(readSelection).mockReset();
+    useVault.setState({ status: null });
+  }
+});
 
 it.each([false, true])("drops clipboard data read across a vault lock (unlocked again: %s)", async (again) => {
   await open();
@@ -300,6 +337,7 @@ it("excludes paused computer terminals from the broadcast count and delivery", a
     registry.sendRaw("k", "deploy");
     expect(ipc.localTermWrite).not.toHaveBeenCalled();
     expect(registry.broadcastTargets()).toBe(1);
+    expect(registry.broadcastRecipients()).toEqual([{ key: "k", hostId: "h" }]);
     useKeys.setState({ app: { ...previous.app, showThisComputer: true } });
     registry.sendRaw("k", "deploy");
     expect(ipc.localTermWrite).not.toHaveBeenCalled();
@@ -364,6 +402,28 @@ it("stops Enter after overflow and resumes only after explicit Ctrl+C", async ()
   await Promise.resolve();
   registry.sendRaw("k", "new");
   expect(ipc.termWrite.mock.calls).toEqual([["channel", "overflow"], ["channel", "\x03"], ["channel", "new"]]);
+});
+
+it.each([
+  { mode: "all", hostId: "h", expected: { mode: "off", hostId: null } },
+  { mode: "tab", hostId: "h", expected: { mode: "off", hostId: null } },
+  { mode: "tab", hostId: "other-host", expected: { mode: "tab", hostId: "other-host" } },
+] as const)("handles $mode broadcast for $hostId when Ctrl+C clears overflow", async ({ mode, hostId, expected }) => {
+  await open();
+  ipc.termWrite.mockRejectedValueOnce({ kind: "other", message: "terminal input queue is full" });
+  registry.sendRaw("k", "overflow");
+  await Promise.resolve();
+
+  try {
+    useTermUi.getState().setBroadcast(mode, hostId);
+    expect(registry.broadcastRecipients()).toEqual([]);
+    registry.sendRaw("k", "\x03");
+    expect(ipc.termWrite).toHaveBeenLastCalledWith("channel", "\x03");
+    await Promise.resolve();
+    expect(useTermUi.getState().broadcast).toEqual(expected);
+  } finally {
+    useTermUi.getState().setBroadcast("off", null);
+  }
 });
 
 it("drops pending commands on lock, including while a write is in flight", async () => {

@@ -52,7 +52,7 @@ export async function restoreSession() {
     const restore = hosts.find((h) => h.id === t.hostId)?.restore_terminals !== false;
     const slots = restore ? v?.terminals : undefined;
     const terminals = (slots ?? [{ title: "shell 1" }]).map((x) => ({
-      key: `r${Date.now().toString(36)}${n++}`, title: x.title, cwd: x.cwd, mode: x.mode, tmuxId: x.tmuxId,
+      key: `r${Date.now().toString(36)}${n++}`, title: x.title, label: x.label, cwd: x.cwd, mode: x.mode, tmuxId: x.tmuxId,
     }));
     const active = v?.active === "settings" ? "terminal" : (v?.active ?? "terminal");
     views[t.hostId] = { active, opened: [active, "terminal"].filter((x, i, a) => a.indexOf(x) === i) as ServerViews["opened"], terminals, activeTerminal: terminals[v?.selected ?? 0]?.key ?? terminals[0]?.key ?? null, termCounter: terminals.length };
@@ -83,7 +83,7 @@ export function useSessionPersistence() {
             // Saved as Files: Rookery 1.0.0 shares this setting and has no Search view.
             active: v.active === "search" ? "files" : v.active,
             // Container shells are not restored (the container may be gone).
-            terminals: saved.map(({ title, cwd, mode, tmuxId }) => ({ title, cwd, mode, tmuxId })),
+            terminals: saved.map(({ title, label, cwd, mode, tmuxId }) => ({ title, label, cwd, mode, tmuxId })),
           };
         }
         void api.settingSet(KEY, { tabs: s.tabs.map(tabForSave), activeTabId: s.activeTabId, views } satisfies Saved);

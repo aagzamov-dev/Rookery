@@ -49,10 +49,12 @@ it("opens one cohesive computer workspace with lazy views and no remote-only tab
     expect(element.textContent).toContain("Local file browser");
     expect(ipc.files).toHaveBeenLastCalledWith(false);
     await click("Terminal");
+    expect(element.querySelector('[aria-label="Terminal controls"]')).toBeTruthy();
     expect(ipc.shells).toHaveBeenCalledTimes(1);
     expect(ipc.attach).not.toHaveBeenCalled();
     expect(ipc.detect).not.toHaveBeenCalled();
     await click("Database");
+    expect(element.querySelector('[aria-label="Terminal controls"]')).toBeNull();
     expect(ipc.detect).toHaveBeenCalledTimes(1);
     expect(element.textContent).toContain("MySQL");
     const found = [...element.querySelectorAll("button")].find((button) => button.textContent?.includes("PostgreSQL"));

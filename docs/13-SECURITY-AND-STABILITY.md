@@ -356,9 +356,20 @@ Keep the existing commands, session state, shortcuts and safety checks as each s
 
 All 467 desktop tests, TypeScript checks and the desktop production build passed. Vite still warns about large chunks. Native macOS checks used seven sample records and stored metrics in an isolated profile. Screenshots cover the default list, Classic settings, Light grid and a custom preview. Verified all three spacing modes, preference reload, preview cancellation and accessible rail labels. Independent review identified Light theme contrast and accessible name issues. Both were corrected and rechecked.
 
+### M3 — Terminal and tmux complete locally
+
+The compact toolbar keeps shell tabs, tmux sessions, snippets, output copying, broadcast and the file panel together. A local tab label survives session restore independently of the server's tmux name. Detach leaves the session running. Terminate requires confirmation. The broadcast menu distinguishes one server from all terminals, including local shells. The banner lists eligible recipients and lets the user stop broadcasting.
+
+Copy output uses the current xterm buffer on demand. A selection copies directly. Otherwise users can preview command blocks, choose commands or output, and copy or save checked parts as Markdown. Command grouping relies on recognizable printed prompts. For other shells, use visible output, recent lines or retained scrollback and split by lines or characters. Only existing bracketed log times can be removed. Review visible secrets before exporting. The native text writer limits exports to 5 MiB.
+
+Native macOS verification used an isolated profile and a loopback OpenSSH container with tmux 3.8b. Attached, detached and reattached a persistent session. Verified three selected commands in the clipboard and saved Markdown with two unchecked commands excluded. Captured the terminal, session manager and copy preview. All 11 terminal and tmux checks passed using the existing core test binary, including five SSH recovery tests and a private tmux lifecycle. No Rust sources changed.
+
+The native snippet preview left a single-line command at the prompt without executing it. Verified the broadcast recipient and Stop action without broadcasting input. After independent review, Type only and alias expansion reject multiline and control input before dispatch. Use explicit Run for reviewed multiline commands. Splitting output again clears the selection, and invalid sizes block copying and export. Direct copy scans only selected rows and blocks concealed cells.
+
+The second review corrected broadcast recovery after input overflow and command detection above a tmux status bar. Replaying two real SSH streams through xterm confirmed that command-based Markdown omits both single-line and wrapped drafts. Raw output still includes text visible at the prompt. Event tests cover native copy while locked, before unlock status loads and with concealed text. All 512 desktop tests, 11 terminal and tmux checks, typecheck, production build and whitespace checks passed. Vite still reports large chunks. Windows and Linux desktop checks remain in M9.
+
 ### Remaining milestones — Not started
 
-- **M3** — Terminal, tmux, snippets and selective copy with Markdown download.
 - **M4** — Files, selection actions and transfers.
 - **M5** — Git and Docker, including right-side container logs.
 - **M6** — SQL tables, filters and error recovery.

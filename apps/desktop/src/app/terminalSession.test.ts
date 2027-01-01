@@ -16,7 +16,7 @@ it("restores persistent IDs and selection, respects opt-out and waits for explic
   const view = {
     active: "terminal",
     selected: 1,
-    terminals: [{ title: "old shell" }, { title: "deploy", mode: "persistent", tmuxId: "1-100-$4" }],
+    terminals: [{ title: "old shell" }, { title: "deploy", label: "Production", mode: "persistent", tmuxId: "1-100-$4" }],
   };
   get.mockResolvedValue({
     tabs: hosts.map(({ id }) => ({ id: serverTabId(id), kind: "server", hostId: id })),

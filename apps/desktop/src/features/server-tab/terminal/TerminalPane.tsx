@@ -53,7 +53,7 @@ export function TerminalPane({ termKey, hostId, visible, active = visible, disco
 
   return (
     <div className="absolute inset-0" style={{ display: visible ? "block" : "none" }}>
-      <div ref={ref} className="relative z-0 h-full w-full" />
+      <div ref={ref} className="terminal-pane relative z-0 h-full w-full" />
       {findOpen && <FindBar termKey={termKey} />}
       {sudo && (
         <button

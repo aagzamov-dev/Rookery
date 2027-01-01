@@ -21,6 +21,7 @@ import { COMPUTER_ID } from "../../local/target";
 import { useSessions } from "../../../stores/sessions";
 import { useVault } from "../../../stores/vault";
 import { useTermUi } from "../../../stores/termui";
+import { readOutputLines, readSelection } from "./output";
 import { resolveTheme } from "./themes";
 import { compileTriggers, scanTerminal } from "./triggers";
 
@@ -382,9 +383,21 @@ class TerminalRegistry {
       if (!useKeys.getState().terminal.copyOnSelect) return;
       if (selTimer) clearTimeout(selTimer);
       selTimer = setTimeout(() => {
-        if (term.hasSelection()) void copyText(term.getSelection()).catch(() => {});
+        if (term.hasSelection() && this.byKey.get(key) === entry) void this.copySelection(key).catch(() => {});
       }, 150);
     });
+
+    // Intercept protected selections before xterm's native copy handler reads them.
+    el.addEventListener(
+      "copy",
+      (ev) => {
+        if (!term.hasSelection()) return;
+        if (useVault.getState().status?.unlocked === true && readSelection(term) !== null) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+      },
+      true,
+    );
 
     // Any native paste (menu, platform shortcut) goes through the same warning.
     el.addEventListener(
@@ -469,7 +482,10 @@ class TerminalRegistry {
     void api.termWrite(id, data).then(() => {
       if (e.writing !== write) return;
       e.writing = undefined;
-      if (clearingOverflow) e.overflow = false;
+      if (clearingOverflow) {
+        this.stopBroadcastFor(e.hostId);
+        e.overflow = false;
+      }
       if (write.next) this.write(e, write.next);
     }, (error) => {
       if (e.writing !== write) return;
@@ -510,10 +526,16 @@ class TerminalRegistry {
     }
   }
 
+  broadcastRecipients(): { key: string; hostId: string }[] {
+    const recipients = [];
+    for (const e of this.byTermId.values()) {
+      if (this.broadcastMember(e)) recipients.push({ key: e.key, hostId: e.hostId });
+    }
+    return recipients;
+  }
+
   broadcastTargets(): number {
-    let n = 0;
-    for (const e of this.byTermId.values()) if (this.broadcastMember(e)) n++;
-    return n;
+    return this.broadcastRecipients().length;
   }
 
   private commandFinished(e: Entry, code: number | null) {
@@ -784,13 +806,33 @@ class TerminalRegistry {
 
   // ---------------------------------------------------------------- clipboard
 
+  outputSnapshot(key: string) {
+    const entry = this.byKey.get(key);
+    const workspace = useVault.getState().status;
+    if (!entry?.opened || !entry.el.isConnected || !workspace?.unlocked) return null;
+    const term = entry.term;
+    const buffer = term.buffer.active;
+    const selection = readSelection(term);
+    // A direct copy only needs the selected rows, even with full scrollback.
+    const output = selection ? undefined : readOutputLines(buffer, term.cols);
+    return {
+      selection: selection ?? "",
+      concealedSelection: selection === null,
+      lines: output?.lines ?? [],
+      cursorLine: output?.cursorLine,
+      visible: selection ? "" : readOutputLines(buffer, term.cols, buffer.viewportY, buffer.viewportY + term.rows).lines.join("\n"),
+      isCurrent: () => this.byKey.get(key) === entry && entry.el.isConnected && useVault.getState().status === workspace,
+    };
+  }
+
   hasSelection(key: string): boolean {
     return !!this.byKey.get(key)?.term.hasSelection();
   }
 
   async copySelection(key: string): Promise<boolean> {
     const e = this.byKey.get(key);
-    const sel = e?.term.getSelection();
+    if (!e || !useVault.getState().status?.unlocked) return false;
+    const sel = readSelection(e.term);
     if (!sel) return false;
     await copyText(sel);
     return true;

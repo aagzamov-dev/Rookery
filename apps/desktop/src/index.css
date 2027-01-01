@@ -69,6 +69,10 @@ textarea {
   height: 100%;
 }
 
+.terminal-pane .xterm {
+  padding: 4px 8px;
+}
+
 @keyframes shake {
   10%, 90% { transform: translateX(-2px); }
   20%, 80% { transform: translateX(4px); }

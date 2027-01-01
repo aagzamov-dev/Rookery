@@ -5,11 +5,13 @@ import type { Snippet } from "../../ipc/bindings/Snippet";
 import { askConfirm, askVars } from "../../stores/dialogs";
 import { dockerCli } from "../../stores/docker";
 import { useHosts } from "../../stores/hosts";
+import { notify } from "../../stores/notifications";
 import { appliesTo, isWorkflow, useSnippets, workflowCommand } from "../../stores/snippets";
 import { shellQuote } from "../files/quote";
 import { useTabs } from "../../stores/tabs";
 import { useVault } from "../../stores/vault";
 import { terminalRegistry } from "../server-tab/terminal/registry";
+import { useSnippetQuickAccess } from "./quickAccess";
 import { fillCommand, syncVars } from "./vars";
 
 /** Ask for variables (if any). Returns the final command, or null if cancelled. */
@@ -28,6 +30,19 @@ export async function resolveCommand(s: Snippet, hostName?: string): Promise<str
     Object.assign(values, got);
   }
   return fillCommand(base, values);
+}
+
+/** Type-only input must be safe before a channel opens and after it reconnects. */
+export function canTypeSnippet(command: string): boolean {
+  if (/[\r\n]/.test(command)) {
+    notify("Snippet not typed", "This command contains multiple lines. Review it in Snippets and use Run when ready.");
+    return false;
+  }
+  if (/[\x00-\x1f\x7f-\x9f]/.test(command)) {
+    notify("Snippet not typed", "Remove control characters from the snippet or its variables before using Type only.");
+    return false;
+  }
+  return true;
 }
 
 /** Run a container-scoped snippet inside a container, in a new terminal of the server tab. */
@@ -61,6 +76,7 @@ export async function runSnippet(s: Snippet, hostId: string, mode?: RunMode): Pr
   const command = await resolveCommand(s, host.name);
   if (command == null || !stillSelected()) return;
   const runMode = mode ?? s.run_mode;
+  if (runMode === "paste" && !canTypeSnippet(command)) return;
 
   if (host.env_label === "prod" && runMode !== "paste") {
     const ok = await askConfirm({
@@ -85,6 +101,7 @@ export async function runSnippet(s: Snippet, hostId: string, mode?: RunMode): Pr
   if (runMode === "paste") terminalRegistry.typeText(key, command);
   else terminalRegistry.runCommand(key, command);
   terminalRegistry.focus(key);
+  useSnippetQuickAccess.getState().recordUse(s.id);
 }
 
 /** Snippets that apply to a host, in library order. */

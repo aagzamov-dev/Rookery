@@ -18,6 +18,8 @@ export type Tab =
 export interface TerminalSlot {
   key: string;
   title: string;
+  /** User-assigned tab label, independent of the tmux session name. */
+  label?: string;
   mode?: TerminalMode;
   tmuxId?: string;
   container?: string;
@@ -56,7 +58,7 @@ interface TabsState {
   setView: (hostId: string, view: View) => void;
   /** Returns the new terminal's key (null if the host has no open tab). */
   addTerminal: (hostId: string, opts?: Partial<Omit<TerminalSlot, "key">>) => string | null;
-  updateTerminal: (hostId: string, key: string, patch: Partial<Pick<TerminalSlot, "title" | "mode" | "tmuxId">>) => void;
+  updateTerminal: (hostId: string, key: string, patch: Partial<Pick<TerminalSlot, "title" | "label" | "mode" | "tmuxId">>) => void;
   closeTerminal: (hostId: string, key: string) => void;
   setActiveTerminal: (hostId: string, key: string) => void;
 }
@@ -206,6 +208,7 @@ export const useTabs = create<TabsState>((set, get) => ({
     const slot: TerminalSlot = {
       key: newKey(),
       title: opts?.title ?? opts?.container ?? `shell ${termCounter}`,
+      label: opts?.label,
       mode: opts?.mode,
       tmuxId: opts?.tmuxId,
       container: opts?.container,

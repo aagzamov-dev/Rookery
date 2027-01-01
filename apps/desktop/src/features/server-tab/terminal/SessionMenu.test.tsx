@@ -50,7 +50,7 @@ it("attaches a discovered session, keeps its ID across rename, detaches locally 
     mock.askText.mockResolvedValueOnce("build");
     await click("Rename deploy");
     expect(useTabs.getState().views.h.terminals[1]).toMatchObject({ title: "build", tmuxId: row.id });
-    await click("Detach");
+    await click("Detach tab");
     expect(mock.dispose).toHaveBeenCalledWith(slot.key);
     expect(useTabs.getState().views.h.terminals).toHaveLength(1);
     await click("tmux");
