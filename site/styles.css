@@ -290,14 +290,15 @@ h3 {
 }
 .tour-tabs {
   display: flex;
-  justify-content: center;
-  flex-wrap: wrap;
+  justify-content: safe center;
+  overflow-x: auto;
   gap: 4px;
   padding: 4px;
 }
 .tour-tabs button {
+  flex: none;
   height: 36px;
-  padding: 0 14px;
+  padding: 0 7px;
   border-radius: 8px;
   border: 1px solid transparent;
   background: transparent;
@@ -833,14 +834,11 @@ h3 {
     padding-top: 32px;
   }
   .tour-tabs {
-    justify-content: flex-start;
-    flex-wrap: nowrap;
-    overflow-x: auto;
     margin-inline: -20px;
     padding-inline: 20px;
   }
   .tour-tabs button {
-    flex: none;
+    padding-inline: 12px;
   }
   .tour-arrow {
     display: none;

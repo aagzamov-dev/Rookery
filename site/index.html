@@ -113,51 +113,87 @@
 <!-- Slider: a tour of the app -->
 <section class="tour wrap" aria-roledescription="carousel" aria-label="A tour of Rookery">
   <div class="tour-tabs" role="tablist" aria-label="Rookery screens">
-    <button type="button" role="tab" id="tour-terminal-tab" aria-controls="tour-terminal" aria-selected="true">Terminal</button>
-    <button type="button" role="tab" id="tour-dashboard-tab" aria-controls="tour-dashboard" aria-selected="false" tabindex="-1">Dashboard</button>
+    <button type="button" role="tab" id="tour-dashboard-tab" aria-controls="tour-dashboard" aria-selected="true">Dashboard</button>
+    <button type="button" role="tab" id="tour-terminal-tab" aria-controls="tour-terminal" aria-selected="false" tabindex="-1">Terminal</button>
     <button type="button" role="tab" id="tour-files-tab" aria-controls="tour-files" aria-selected="false" tabindex="-1">Files</button>
-    <button type="button" role="tab" id="tour-docker-tab" aria-controls="tour-docker" aria-selected="false" tabindex="-1">Docker</button>
     <button type="button" role="tab" id="tour-editor-tab" aria-controls="tour-editor" aria-selected="false" tabindex="-1">Editor</button>
+    <button type="button" role="tab" id="tour-search-tab" aria-controls="tour-search" aria-selected="false" tabindex="-1">Search</button>
+    <button type="button" role="tab" id="tour-git-tab" aria-controls="tour-git" aria-selected="false" tabindex="-1">Git</button>
+    <button type="button" role="tab" id="tour-docker-tab" aria-controls="tour-docker" aria-selected="false" tabindex="-1">Docker</button>
     <button type="button" role="tab" id="tour-sql-table-tab" aria-controls="tour-sql-table" aria-selected="false" tabindex="-1">Databases</button>
+    <button type="button" role="tab" id="tour-services-tab" aria-controls="tour-services" aria-selected="false" tabindex="-1">Services</button>
+    <button type="button" role="tab" id="tour-processes-tab" aria-controls="tour-processes" aria-selected="false" tabindex="-1">Processes</button>
+    <button type="button" role="tab" id="tour-logs-tab" aria-controls="tour-logs" aria-selected="false" tabindex="-1">Logs</button>
     <button type="button" role="tab" id="tour-snippets-tab" aria-controls="tour-snippets" aria-selected="false" tabindex="-1">Snippets</button>
     <button type="button" role="tab" id="tour-server-login-tab" aria-controls="tour-server-login" aria-selected="false" tabindex="-1">Server login</button>
+    <button type="button" role="tab" id="tour-settings-tab" aria-controls="tour-settings" aria-selected="false" tabindex="-1">Settings</button>
   </div>
   <div class="tour-frame">
     <div class="tour-track" role="group" tabindex="0" aria-label="Screen previews" aria-live="polite">
-      <div class="slide" role="tabpanel" id="tour-terminal" aria-labelledby="tour-terminal-tab">
+      <div class="slide" role="tabpanel" id="tour-dashboard" aria-labelledby="tour-dashboard-tab">
         <figure>
-          <img src="screenshots/terminal.png" width="1440" height="900" alt="Rookery server workspace with shell tabs, command output, and terminal actions" fetchpriority="high">
-          <figcaption><b>Terminal</b> <span>Open a shell, attach to tmux, or copy selected command output as Markdown.</span></figcaption>
+          <img src="screenshots/dashboard.png" width="1440" height="900" alt="Rookery dashboard with a server list, resource metrics, and an attention panel" fetchpriority="high">
+          <figcaption><b>Dashboard</b> <span>See which servers need attention and open their tools.</span></figcaption>
         </figure>
       </div>
-      <div class="slide" role="tabpanel" id="tour-dashboard" aria-labelledby="tour-dashboard-tab" aria-hidden="true">
+      <div class="slide" role="tabpanel" id="tour-terminal" aria-labelledby="tour-terminal-tab" aria-hidden="true">
         <figure>
-          <img src="screenshots/dashboard.png" width="1440" height="900" alt="Rookery dashboard with a server list, resource metrics, and an attention panel" loading="lazy">
-          <figcaption><b>Dashboard</b> <span>Find servers and see which ones need attention. Switch between list and grid views.</span></figcaption>
+          <img src="screenshots/terminal.png" width="1440" height="900" alt="Rookery server workspace with shell tabs, command output, and terminal actions" loading="lazy">
+          <figcaption><b>Terminal</b> <span>Open a shell, attach to tmux or save selected output as Markdown.</span></figcaption>
         </figure>
       </div>
       <div class="slide" role="tabpanel" id="tour-files" aria-labelledby="tour-files-tab" aria-hidden="true">
         <figure>
           <img src="screenshots/files.png" width="1440" height="900" alt="Rookery Files view showing the remote folder path and file list" loading="lazy">
-          <figcaption><b>Files</b> <span>Browse files over SFTP and follow uploads and downloads in transfer history.</span></figcaption>
-        </figure>
-      </div>
-      <div class="slide" role="tabpanel" id="tour-docker" aria-labelledby="tour-docker-tab" aria-hidden="true">
-        <figure>
-          <img src="screenshots/docker.png" width="1440" height="900" alt="Rookery Docker view with container groups, resource columns, and a log panel" loading="lazy">
-          <figcaption><b>Docker</b> <span>Filter containers by status, inspect CPU and memory use, and read logs alongside the list.</span></figcaption>
+          <figcaption><b>Files</b> <span>Transfer files over SFTP and check upload and download progress.</span></figcaption>
         </figure>
       </div>
       <div class="slide" role="tabpanel" id="tour-editor" aria-labelledby="tour-editor-tab" aria-hidden="true">
         <figure>
           <img src="screenshots/editor.png" width="1440" height="900" alt="Rookery remote editor with file tabs and a file open" loading="lazy">
-          <figcaption><b>Editor</b> <span>Open search matches at the right line. See the remote path and save state as you edit.</span></figcaption>
+          <figcaption><b>Editor</b> <span>Edit remote files and review conflicting changes before saving.</span></figcaption>
+        </figure>
+      </div>
+      <div class="slide" role="tabpanel" id="tour-search" aria-labelledby="tour-search-tab" aria-hidden="true">
+        <figure>
+          <img src="screenshots/search.png" width="2880" height="1770" alt="Search results for retry_limit grouped by file with matching lines" loading="lazy">
+          <figcaption><b>Search</b> <span>Find files by name or content and open a match at the right line.</span></figcaption>
+        </figure>
+      </div>
+      <div class="slide" role="tabpanel" id="tour-git" aria-labelledby="tour-git-tab" aria-hidden="true">
+        <figure>
+          <img src="screenshots/git.png" width="2880" height="1770" alt="Git on the main branch with a side-by-side comparison of notes.txt" loading="lazy">
+          <figcaption><b>Git</b> <span>Compare changes side by side and stage files for your next commit.</span></figcaption>
+        </figure>
+      </div>
+      <div class="slide" role="tabpanel" id="tour-docker" aria-labelledby="tour-docker-tab" aria-hidden="true">
+        <figure>
+          <img src="screenshots/docker.png" width="1440" height="900" alt="Rookery Docker view with container groups, resource columns, and a log panel" loading="lazy">
+          <figcaption><b>Docker</b> <span>Filter containers, check resource use and read logs beside the list.</span></figcaption>
         </figure>
       </div>
       <div class="slide" role="tabpanel" id="tour-sql-table" aria-labelledby="tour-sql-table-tab" aria-hidden="true">
         <figure>
           <img src="screenshots/sql-table.png" width="1440" height="900" alt="Rookery database table with rows, column headings, and filter controls" loading="lazy">
-          <figcaption><b>Databases</b> <span>Filter and sort rows, pin tables you revisit, and inspect their structure.</span></figcaption>
+          <figcaption><b>Databases</b> <span>Filter and sort rows, pin tables and inspect their structure.</span></figcaption>
+        </figure>
+      </div>
+      <div class="slide" role="tabpanel" id="tour-services" aria-labelledby="tour-services-tab" aria-hidden="true">
+        <figure>
+          <img src="screenshots/services.png" width="2880" height="1770" alt="System services with the selected service’s journal open on the right" loading="lazy">
+          <figcaption><b>Services</b> <span>Check service status and read the journal to see why a service failed.</span></figcaption>
+        </figure>
+      </div>
+      <div class="slide" role="tabpanel" id="tour-processes" aria-labelledby="tour-processes-tab" aria-hidden="true">
+        <figure>
+          <img src="screenshots/processes.png" width="2880" height="1770" alt="Processes with IDs, users, CPU and memory usage, and uptime" loading="lazy">
+          <figcaption><b>Processes</b> <span>Sort processes by CPU or memory to find what’s using server resources.</span></figcaption>
+        </figure>
+      </div>
+      <div class="slide" role="tabpanel" id="tour-logs" aria-labelledby="tour-logs-tab" aria-hidden="true">
+        <figure>
+          <img src="screenshots/logs.png" width="2880" height="1770" alt="Live order log with a queue warning and a failed retry highlighted" loading="lazy">
+          <figcaption><b>Logs</b> <span>Follow a log file, filter errors and download matching lines.</span></figcaption>
         </figure>
       </div>
       <div class="slide" role="tabpanel" id="tour-snippets" aria-labelledby="tour-snippets-tab" aria-hidden="true">
@@ -169,7 +205,13 @@
       <div class="slide" role="tabpanel" id="tour-server-login" aria-labelledby="tour-server-login-tab" aria-hidden="true">
         <figure>
           <img src="screenshots/server-login.png" width="1440" height="900" alt="Rookery server settings with options for a private login, a saved identity, or a group login" loading="lazy">
-          <figcaption><b>Server login</b> <span>Keep a login on one server, reuse a saved identity, or inherit the login from a group.</span></figcaption>
+          <figcaption><b>Server login</b> <span>Use a private login, a saved identity or the group default.</span></figcaption>
+        </figure>
+      </div>
+      <div class="slide" role="tabpanel" id="tour-settings" aria-labelledby="tour-settings-tab" aria-hidden="true">
+        <figure>
+          <img src="screenshots/settings.png" width="1440" height="900" alt="Appearance settings with eight workspace themes and three spacing options" loading="lazy">
+          <figcaption><b>Settings</b> <span>Choose a theme, customize colors and adjust the space between controls.</span></figcaption>
         </figure>
       </div>
     </div>
