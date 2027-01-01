@@ -7,7 +7,7 @@ import type { SaveOutcome } from "../../ipc/bindings/SaveOutcome";
 
 const ipc = vi.hoisted(() => ({ open: vi.fn(), stat: vi.fn(), save: vi.fn(), choose: vi.fn(), confirm: vi.fn(), format: vi.fn() }));
 vi.mock("../../ipc/api", () => ({
-  api: { editorOpen: ipc.open, editorStat: ipc.stat, editorSave: ipc.save, settingGet: async () => null },
+  api: { editorOpen: ipc.open, editorStat: ipc.stat, editorSave: ipc.save, settingGet: async () => null, settingSet: async () => {} },
   asCoreError: (cause: Error) => cause,
 }));
 vi.mock("../../stores/dialogs", () => ({ askChoice: ipc.choose, askConfirm: ipc.confirm, askText: vi.fn() }));
@@ -17,7 +17,8 @@ vi.mock(import("./format"), async (original) => ({ ...await original(), formatTe
 
 import { dirtyDocs, useEditor } from "../../stores/editor";
 import { emptyHost, useHosts } from "../../stores/hosts";
-import { checkServer, close, forgetHost, hooks, noteChange, openFile, reload, replaceText, saveRaw, textOf } from "./actions";
+import { useVault } from "../../stores/vault";
+import { checkServer, close, forgetHost, hooks, noteChange, openFile, queueLineReveal, reload, replaceText, saveRaw, stateOf, textOf } from "./actions";
 import { EditorWorkspace } from "./EditorWorkspace";
 
 const hostId = "host";
@@ -44,14 +45,14 @@ function edit(key: string, text: string) {
   noteChange(key);
 }
 
-async function withWorkspace(test: (element: HTMLElement) => Promise<void>) {
+async function withWorkspace(test: (element: HTMLElement, showEditor: () => Promise<void>) => Promise<void>) {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const element = document.createElement("div");
   document.body.append(element);
   const root = createRoot(element);
   try {
     await act(async () => root.render(<EditorWorkspace hostId={hostId} visible={false} />));
-    await test(element);
+    await test(element, async () => { await act(async () => root.render(<EditorWorkspace hostId={hostId} visible />)); });
   } finally {
     await act(async () => root.unmount());
     element.remove();
@@ -328,5 +329,84 @@ it.each([false, true])("closes only when save includes the latest text (typed wh
     await act(async () => root.unmount());
     element.remove();
     vi.unstubAllGlobals();
+  }
+});
+
+it("shows the full file path and save state beside labeled editor actions", async () => {
+  const { key } = await openFile(hostId, original.path);
+  edit(key, "draft");
+  const write = pending<SaveOutcome>();
+  ipc.save.mockReturnValueOnce(write.result);
+  await withWorkspace(async (element) => {
+    const toolbar = element.querySelector('[role="group"][aria-label="File actions"]')!;
+    const action = (label: string) => [...toolbar.querySelectorAll("button")].find((button) => button.textContent?.trim() === label)!;
+    expect(toolbar.textContent).toContain(original.path);
+    expect(toolbar.querySelector('[role="status"]')?.textContent).toBe("Unsaved changes");
+    expect(action("Find / replace")).toBeDefined();
+    expect(action("History")).toBeDefined();
+    expect(element.querySelector('button[role="tab"][aria-selected="true"]')?.getAttribute("aria-label")).toBe("draft.txt, unsaved changes");
+    await act(async () => action("Save").click());
+    expect(toolbar.querySelector('[role="status"]')?.textContent).toBe("Saving…");
+    await act(async () => write.finish(saved));
+    expect(toolbar.querySelector('[role="status"]')?.textContent).toBe("Saved");
+  });
+});
+
+it("shows each conflict and the available choices before enabling the merged save", async () => {
+  const { key } = await openFile(hostId, original.path);
+  edit(key, "draft");
+  ipc.save.mockResolvedValueOnce({ ...conflict, theirs: remote.content });
+  await withWorkspace(async (element) => {
+    await act(async () => hooks.get(hostId)!.save(key));
+    const group = element.querySelector('[role="group"][aria-label="Conflict 1"]')!;
+    const keep = [...group.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Keep mine")!;
+    expect(keep.getAttribute("aria-pressed")).toBe("false");
+    expect(dialogButton(element, "Save merged").disabled).toBe(true);
+    expect(dialogButton(element, "Next change")).toBeDefined();
+    await act(async () => keep.click());
+    expect(keep.getAttribute("aria-pressed")).toBe("true");
+    expect(dialogButton(element, "Save merged").disabled).toBe(false);
+    expect(ipc.save).toHaveBeenCalledOnce();
+  });
+});
+
+it("reveals the queued search line in an already mounted tab once the editor is visible", async () => {
+  ipc.open.mockResolvedValueOnce({ ...original, content: "first\nsecond\nthird" });
+  const { key } = await openFile(hostId, original.path);
+  await withWorkspace(async (_element, showEditor) => {
+    expect(stateOf(key)?.selection.main.head).toBe(0);
+    queueLineReveal(key, 3);
+    expect(stateOf(key)?.selection.main.head).toBe(0);
+    await showEditor();
+    expect(stateOf(key)?.selection.main.head).toBe("first\nsecond\n".length);
+  });
+});
+
+it("exposes editor View options as keyboard-accessible checked menu items", async () => {
+  const { status } = useVault.getState();
+  const { prefs } = useEditor.getState();
+  useVault.setState({ status: { initialised: true, unlocked: true, pin_set: false, pin_disabled: false, pin_length: null, pin_attempts_left: null } });
+  try {
+    const path = "/app/.env";
+    ipc.open.mockResolvedValueOnce({ ...original, path, real_path: path });
+    await openFile(hostId, path);
+    await withWorkspace(async (element, showEditor) => {
+      await showEditor();
+      const view = element.querySelector<HTMLButtonElement>('button[title="View"]')!;
+      const items = () => [...document.querySelectorAll<HTMLButtonElement>('button[role="menuitemcheckbox"]')];
+      await act(async () => view.click());
+      expect(items().map((item) => item.textContent?.trim())).toEqual(["Word wrap", "Show spaces", "Hide values except on the active line"]);
+      const [wrap, spaces] = items();
+      expect(wrap.getAttribute("aria-checked")).toBe(String(prefs.wrap));
+      expect(document.activeElement).toBe(wrap);
+      await act(async () => wrap.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
+      expect(document.activeElement).toBe(spaces);
+      await act(async () => spaces.click());
+      await act(async () => view.click());
+      expect(items()[1].getAttribute("aria-checked")).toBe(String(!prefs.whitespace));
+    });
+  } finally {
+    useVault.setState({ status });
+    useEditor.setState({ prefs });
   }
 });

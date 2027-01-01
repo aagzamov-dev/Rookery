@@ -14,7 +14,7 @@ import { useLogs, streamKey } from "../stores/logs";
 import { useMetrics } from "../stores/metrics";
 import type { ServerViews, Tab } from "../stores/tabs";
 
-export type Source = "metrics" | "docker" | "docker.stats" | "docker.logs" | "file.tail";
+export type Source = "metrics" | "docker" | "docker.stats" | "docker.logs" | "file.tail" | "journal.logs";
 
 export const key = (hostId: string, source: Source, param = "") => `${hostId}|${source}|${param}`;
 
@@ -35,6 +35,7 @@ export interface EngineInput {
   dockerSelected: Record<string, string | null>;
   /** Log file followed in the Logs view, per host. */
   fileTarget: Record<string, string | null>;
+  journalTarget?: Record<string, string | null>;
   pausedLogs?: Record<string, boolean>;
   metricsIntervalMs?: number;
   dockerBlocked?: Record<string, boolean>;
@@ -64,6 +65,8 @@ export function desiredSubscriptions(s: EngineInput): Set<string> {
     const sel = s.dockerSelected[h];
     if (sel && !s.pausedLogs?.[streamKey(h, `docker:${sel}`)] && (!s.dockerReady || s.dockerReady[h])) out.add(key(h, "docker.logs", sel));
   }
+  const unit = s.journalTarget?.[h];
+  if (view === "services" && unit && !s.pausedLogs?.[streamKey(h, `journal:${unit}`)]) out.add(key(h, "journal.logs", unit));
   if (view === "logs" && s.fileTarget[h] && !s.pausedLogs?.[streamKey(h, `file:${s.fileTarget[h]}`)]) out.add(key(h, "file.tail", s.fileTarget[h]!));
   return out;
 }
@@ -78,10 +81,11 @@ export interface ReconcilerHooks {
 
 export const defaultHooks: ReconcilerHooks = {
   paramsFor: (hostId, source, param) => {
-    if (source === "docker.logs") {
-      const lastTs = useLogs.getState().streams[streamKey(hostId, `docker:${param}`)]?.lastTs ?? null;
-      useLogs.getState().resume(hostId, `docker:${param}`);
-      return { container: param, since: lastTs };
+    if (source === "docker.logs" || source === "journal.logs") {
+      const stream = source === "docker.logs" ? `docker:${param}` : `journal:${param}`;
+      const lastTs = useLogs.getState().streams[streamKey(hostId, stream)]?.lastTs ?? null;
+      useLogs.getState().resume(hostId, stream);
+      return source === "docker.logs" ? { container: param, since: lastTs } : { path: param, since: lastTs };
     }
     if (source === "metrics") return { interval_ms: Number(param) || 3000 };
     if (source === "file.tail") return { path: param };
@@ -94,6 +98,7 @@ export const defaultHooks: ReconcilerHooks = {
   },
   onError: (hostId, source, param, message) => {
     if (source === "docker.logs") useLogs.getState().end(hostId, `docker:${param}`, message);
+    else if (source === "journal.logs") useLogs.getState().end(hostId, `journal:${param}`, message);
     else if (source === "file.tail") useLogs.getState().end(hostId, `file:${param}`, message);
     else if (source === "docker") useDocker.getState().setList(hostId, [], message);
     else useMetrics.getState().setError(hostId, message);

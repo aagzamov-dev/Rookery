@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import clsx from "clsx";
-import { Pause, Play, RefreshCw, Search, Skull, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Pause, Play, RefreshCw, Search, X } from "lucide-react";
 import { api, asCoreError } from "../../ipc/api";
 import type { Process } from "../../ipc/bindings/Process";
 import { askConfirm } from "../../stores/dialogs";
@@ -9,7 +9,20 @@ import { useTabs } from "../../stores/tabs";
 import { terminalRegistry } from "../server-tab/terminal/registry";
 
 const EVERY_MS = 5_000;
+const columns = [
+  { key: "command", label: "Command", width: undefined, numeric: false },
+  { key: "pid", label: "PID", width: 60, numeric: true },
+  { key: "user", label: "User", width: 88, numeric: false },
+  { key: "cpu", label: "CPU", width: 64, numeric: true },
+  { key: "mem", label: "Memory", width: 76, numeric: true },
+  { key: "elapsed_s", label: "Uptime", width: 76, numeric: true },
+] as const;
+type Sort = { key: typeof columns[number]["key"]; direction: "ascending" | "descending" };
+type Sample = { rows: Process[]; started: number; ended: number };
+type ProcessTarget = Pick<Sample, "started" | "ended"> & { process: Process };
 
+const control = "inline-flex min-h-7 items-center gap-1.5 rounded-md border border-line px-2 text-xs text-muted hover:bg-panel2 hover:text-text disabled:opacity-50";
+const cell = "border-b border-line px-2";
 const fmtElapsed = (s: number) => {
   if (s < 60) return `${s}s`;
   if (s < 3600) return `${Math.floor(s / 60)}m`;
@@ -17,124 +30,240 @@ const fmtElapsed = (s: number) => {
   return `${Math.floor(s / 86400)}d`;
 };
 
-/** Top processes. Refreshes every 5 s ONLY while visible (pause available). */
+/** A rounded process age and the request window bound its estimated start time. */
+function sameProcess(target: ProcessTarget, process: Process, sample: Sample): boolean {
+  const previous = target.process;
+  if (previous.pid !== process.pid || previous.user !== process.user || previous.command !== process.command) return false;
+  return sample.started - process.elapsed_s * 1000 <= target.ended - previous.elapsed_s * 1000 + 1000 &&
+    target.started - previous.elapsed_s * 1000 <= sample.ended - process.elapsed_s * 1000 + 1000;
+}
+
+async function readSample(hostId: string): Promise<Sample> {
+  const started = performance.now();
+  const rows = await api.processesList(hostId);
+  return { rows, started, ended: performance.now() };
+}
+
 export function ProcessesView({ hostId, visible }: { hostId: string; visible: boolean }) {
-  const host = useHosts((s) => s.hosts.find((h) => h.id === hostId));
-  const [list, setList] = useState<Process[] | null>(null);
+  return <HostProcesses key={hostId} hostId={hostId} visible={visible} />;
+}
+
+/** Top processes. Refreshes every 5 s only while visible and unpaused. */
+function HostProcesses({ hostId, visible }: { hostId: string; visible: boolean }) {
+  const [sample, setSample] = useState<Sample | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
   const [paused, setPaused] = useState(false);
   const [q, setQ] = useState("");
+  const [sort, setSort] = useState<Sort>({ key: "cpu", direction: "descending" });
+  const [selected, setSelected] = useState<ProcessTarget | null>(null);
   const [note, setNote] = useState<string | null>(null);
-  const busy = useRef(false);
-  const active = useRef(visible);
-  active.current = visible;
+  const [pending, setPending] = useState(false);
+  const action = useRef(false);
+  const active = useRef<symbol | null>(null);
+  const reading = useRef<{ automatic: boolean } | null>(null);
 
-  const load = async () => {
-    if (!active.current || busy.current) return;
-    busy.current = true;
-    try {
-      setList(await api.processesList(hostId));
-      setErr(null);
-    } catch (e) {
-      setErr(asCoreError(e).message);
-    } finally {
-      busy.current = false;
-    }
-  };
+  useLayoutEffect(() => {
+    active.current = visible ? Symbol() : null;
+    setLoading(false);
+    return () => {
+      active.current = null;
+      reading.current = null;
+    };
+  }, [visible]);
 
   useEffect(() => {
-    if (!visible) return;
-    void load();
-    if (paused) return;
-    const t = setInterval(() => void load(), EVERY_MS);
-    return () => clearInterval(t);
+    if (!visible || paused) return;
+    void load(true);
+    const timer = setInterval(() => void load(true), EVERY_MS);
+    return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible, paused, hostId]);
 
-  const kill = async (p: Process, force: boolean) => {
-    if (!active.current) return;
-    const ok = await askConfirm({
-      title: `${force ? "Force kill" : "Stop"} ${p.command} (PID ${p.pid})?`,
-      body: `${force ? "SIGKILL ends it immediately (no cleanup)." : "SIGTERM asks it to exit cleanly."}${host?.env_label === "prod" ? " This is a PRODUCTION server." : ""}`,
-      preview: `kill -${force ? "KILL" : "TERM"} ${p.pid}`,
-      confirmLabel: force ? "Force kill" : "Stop process",
-      danger: true,
-    });
-    if (!ok || !active.current) return;
+  function togglePaused() {
+    if (!paused && reading.current?.automatic) {
+      reading.current = null;
+      setLoading(false);
+    }
+    setPaused(!paused);
+  }
+
+  async function load(automatic = false) {
+    if (!active.current || reading.current) return;
+    const request = { automatic };
+    reading.current = request;
+    setLoading(true);
     try {
-      await api.processKill(hostId, p.pid, force, true);
-      setNote(`Sent ${force ? "SIGKILL" : "SIGTERM"} to ${p.pid}`);
-      void load();
-    } catch (e) {
-      const msg = asCoreError(e).message;
-      if (/not permitted/i.test(msg)) {
-        // Other users' processes need sudo: do it in a terminal where you type the password.
-        const key = useTabs.getState().addTerminal(hostId, { title: `kill ${p.pid}` });
-        if (key) {
-          terminalRegistry.runCommand(key, `sudo kill -${force ? "KILL" : "TERM"} ${p.pid}`);
-          setTimeout(() => terminalRegistry.focus(key), 50);
+      const next = await readSample(hostId);
+      if (reading.current !== request) return;
+      setSample(next);
+      setSelected((previous) => {
+        const process = previous && next.rows.find((row) => sameProcess(previous, row, next));
+        return process ? { process, started: next.started, ended: next.ended } : null;
+      });
+      setErr(null);
+    } catch (error) {
+      if (reading.current === request) setErr(asCoreError(error).message);
+    } finally {
+      if (reading.current === request) {
+        reading.current = null;
+        setLoading(false);
+      }
+    }
+  }
+
+  const kill = async (target: ProcessTarget, force: boolean) => {
+    const scope = active.current;
+    const { process } = target;
+    if (!scope || action.current || !Number.isSafeInteger(process.pid) || process.pid <= 1) return;
+    const host = useHosts.getState().hostById(hostId);
+    const signal = force ? "KILL" : "TERM";
+    action.current = true;
+    setPending(true);
+    setSelected(target);
+    setNote(null);
+    try {
+      const ok = await askConfirm({
+        title: `${force ? "Force kill" : "Stop"} ${process.command} (PID ${process.pid})?`,
+        body: `${force ? "SIGKILL ends it immediately without cleanup." : "SIGTERM asks it to exit cleanly."}${host?.env_label === "prod" ? " This is a PRODUCTION server." : ""}`,
+        preview: `kill -${signal} ${process.pid}`,
+        confirmLabel: force ? "Force kill" : "Stop process",
+        danger: true,
+      });
+      if (!ok || active.current !== scope) return;
+
+      const targetStillPresent = async () => {
+        const current = await readSample(hostId);
+        if (active.current !== scope) return false;
+        if (current.rows.some((row) => sameProcess(target, row, current))) return true;
+        setNote(`PID ${process.pid} changed or is no longer listed. Refresh and choose the process again.`);
+        void load();
+        return false;
+      };
+      if (!await targetStillPresent() || active.current !== scope) return;
+      try {
+        await api.processKill(hostId, process.pid, force, true);
+        if (active.current !== scope) return;
+        setNote(`Sent SIG${signal} to PID ${process.pid}`);
+        void load();
+      } catch (error) {
+        if (active.current !== scope) return;
+        const message = asCoreError(error).message;
+        if (!/not permitted/i.test(message)) throw error;
+        if (!await targetStillPresent() || active.current !== scope) return;
+        // Other users' processes need sudo. The password is entered in the terminal.
+        const key = useTabs.getState().addTerminal(hostId, { title: `kill ${process.pid}` });
+        if (!key) {
+          setNote(message);
+          return;
         }
-      } else setNote(msg);
+        terminalRegistry.runCommand(key, `sudo kill -${signal} ${process.pid}`);
+        setTimeout(() => terminalRegistry.focus(key), 50);
+      }
+    } catch (error) {
+      if (active.current === scope) setNote(asCoreError(error).message);
+    } finally {
+      action.current = false;
+      setPending(false);
     }
   };
 
-  const f = q.trim().toLowerCase();
-  const rows = (list ?? []).filter((p) => !f || p.command.toLowerCase().includes(f) || p.user.toLowerCase().includes(f) || String(p.pid) === f);
+  const needle = q.trim().toLowerCase();
+  const rows = sample?.rows.filter((p) => !needle || p.command.toLowerCase().includes(needle) || p.user.toLowerCase().includes(needle) || String(p.pid) === needle) ?? [];
+  rows.sort((a, b) => {
+    const left = a[sort.key];
+    const right = b[sort.key];
+    const order = typeof left === "number" && typeof right === "number" ? left - right : String(left).localeCompare(String(right));
+    return (sort.direction === "ascending" ? order : -order) || a.pid - b.pid;
+  });
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-bg p-3">
-      <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-panel">
-        <div className="flex flex-wrap items-center gap-2 border-b border-line px-3.5 py-2.5">
+    <div className="flex h-full min-h-0 flex-col bg-bg p-2">
+      <section aria-label="Processes" className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-line bg-panel">
+        <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
           <h2 className="m-0 text-sm font-semibold">Processes</h2>
-          <span className="text-xs text-muted">top {list?.length ?? "…"} by CPU · {paused ? "paused" : "every 5 s while open"}</span>
-          <label className="ml-auto flex h-7 items-center gap-1.5 rounded-md border border-line bg-bg px-2 text-muted">
-            <Search size={12} />
-            <input aria-label="Filter processes" placeholder="Filter" value={q} onChange={(e) => setQ(e.target.value)} className="w-32 bg-transparent text-xs text-text outline-none" />
+          <span className="text-xs text-muted">{sample ? `Top ${sample.rows.length} by CPU · ` : ""}{paused ? "Paused" : visible ? "Refreshes every 5 s" : "Refresh suspended"}</span>
+          <label className="ml-auto flex h-7 min-w-32 flex-1 basis-32 items-center gap-1.5 rounded-md border border-line bg-bg px-2 text-muted focus-within:border-accent sm:max-w-48">
+            <Search size={13} aria-hidden />
+            <input aria-label="Filter processes" placeholder="Command, user or PID" value={q} onChange={(event) => setQ(event.target.value)} className="w-full min-w-0 bg-transparent text-xs text-text outline-none" />
           </label>
-          <button aria-label={paused ? "Resume" : "Pause"} title={paused ? "Resume" : "Pause"} onClick={() => setPaused(!paused)} className="grid h-7 w-7 place-items-center rounded-md border border-line text-muted hover:text-text">
-            {paused ? <Play size={12} /> : <Pause size={12} />}
+          <button type="button" onClick={togglePaused} className={control}>
+            {paused ? <Play size={12} aria-hidden /> : <Pause size={12} aria-hidden />}
+            {paused ? "Resume" : "Pause"}
           </button>
-          <button aria-label="Refresh" disabled={!visible} title={visible ? "Refresh" : "Reconnect to refresh processes"} onClick={() => void load()} className="grid h-7 w-7 place-items-center rounded-md border border-line text-muted hover:text-text">
-            <RefreshCw size={12} />
+          <button type="button" aria-label="Refresh" disabled={!visible || loading} title={visible ? "Refresh processes" : "Reconnect to refresh processes"} onClick={() => void load()} className={control}>
+            <RefreshCw size={12} aria-hidden className={loading && visible ? "animate-spin" : undefined} /> Refresh
           </button>
         </div>
-        {err && <div className="px-4 py-3 text-xs text-[#FFA8A8]">{err}</div>}
+        {err && <div role="alert" className="border-b border-line px-3 py-2 text-xs text-bad">{err}</div>}
         {note && (
-          <div className="flex items-center gap-2 border-b border-line px-4 py-2 text-xs text-muted">
+          <div role="status" className="flex items-center gap-2 border-b border-line px-3 py-2 text-xs text-text">
             <span className="flex-1">{note}</span>
-            <button aria-label="Dismiss" onClick={() => setNote(null)}>
-              <X size={12} />
+            <button type="button" aria-label="Dismiss" onClick={() => setNote(null)} className="rounded p-1 text-muted hover:text-text">
+              <X size={12} aria-hidden />
             </button>
           </div>
         )}
-        <div className="grid grid-cols-[70px_110px_64px_64px_80px_minmax(0,1fr)_80px] gap-x-3 px-3.5 py-2 text-[11px] tracking-wider text-muted uppercase">
-          <span>PID</span>
-          <span>User</span>
-          <span className="text-right">CPU</span>
-          <span className="text-right">Mem</span>
-          <span className="text-right">Running</span>
-          <span>Command</span>
-          <span />
-        </div>
-        <div className="min-h-0 flex-1 overflow-auto">
-          {rows.map((p) => (
-            <div key={p.pid} className="group/p grid h-9 grid-cols-[70px_110px_64px_64px_80px_minmax(0,1fr)_80px] items-center gap-x-3 border-b border-[#303A4E] px-3.5 hover:bg-panel2">
-              <span className="font-mono text-xs">{p.pid}</span>
-              <span className="truncate text-xs text-muted">{p.user}</span>
-              <span className={clsx("text-right font-mono text-xs", p.cpu > 80 ? "text-[#FFA8A8]" : p.cpu > 40 ? "text-[#F7CB6A]" : "")}>{p.cpu.toFixed(1)}%</span>
-              <span className="text-right font-mono text-xs">{p.mem.toFixed(1)}%</span>
-              <span className="text-right text-xs text-muted">{fmtElapsed(p.elapsed_s)}</span>
-              <span className="truncate font-mono text-xs">{p.command}</span>
-              <span className="invisible flex justify-end gap-0.5 group-hover/p:visible">
-                <button aria-label="Stop (SIGTERM)" disabled={!visible} title={visible ? "Stop (SIGTERM)" : "Reconnect for server actions"} onClick={() => void kill(p, false)} className="grid h-7 w-7 place-items-center rounded text-muted hover:bg-line hover:text-text">
-                  <X size={13} />
-                </button>
-                <button aria-label="Force kill (SIGKILL)" disabled={!visible} title={visible ? "Force kill (SIGKILL)" : "Reconnect for server actions"} onClick={() => void kill(p, true)} className="grid h-7 w-7 place-items-center rounded text-muted hover:bg-line hover:text-[#FFA8A8]">
-                  <Skull size={13} />
-                </button>
-              </span>
-            </div>
-          ))}
+        <div className="min-h-0 flex-1 overflow-auto" aria-label="Process table scroll area" role="region" tabIndex={0}>
+          <table aria-label="Server processes" className="w-full min-w-[676px] table-fixed border-separate border-spacing-0 text-xs">
+            <colgroup>
+              {columns.map((column) => <col key={column.key} style={{ width: column.width }} />)}
+              <col className="w-36" />
+            </colgroup>
+            <thead className="sticky top-0 z-20 bg-panel2">
+              <tr>
+                {columns.map(({ key, label, numeric }) => {
+                  const direction = sort.key === key ? sort.direction : undefined;
+                  const SortIcon = direction === "descending" ? ArrowDown : ArrowUp;
+                  return (
+                    <th key={key} scope="col" aria-sort={direction} className="border-b border-line">
+                      <button type="button" aria-label={`Sort by ${label}`} onClick={() => setSort({ key, direction: direction === "descending" || (!direction && !numeric) ? "ascending" : "descending" })}
+                        className={clsx("flex h-8 w-full items-center gap-1 rounded px-2 font-medium hover:bg-panel hover:text-text", numeric && "justify-end", direction ? "text-text" : "text-muted")}>
+                        {label}
+                        {direction && <SortIcon size={12} aria-hidden className="shrink-0 text-accent" />}
+                      </button>
+                    </th>
+                  );
+                })}
+                <th scope="col" className="border-b border-line px-2 text-right font-medium text-muted">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sample && rows.map((p) => {
+                const target = { process: p, started: sample.started, ended: sample.ended };
+                const chosen = !!selected && sameProcess(selected, p, sample);
+                const label = `${p.command} (PID ${p.pid})`;
+                const disabled = !visible || pending || p.pid <= 1;
+                return (
+                  <tr key={p.pid} className={chosen ? "bg-accent-bg" : "hover:bg-panel2"}>
+                    <th scope="row" className={clsx(cell, "h-[calc(32px+var(--interface-spacing-extra,0px))] text-left")}>
+                      <button type="button" title={label} aria-label={`Select ${label}`} aria-pressed={chosen}
+                        onClick={() => setSelected(chosen ? null : target)} className="block w-full truncate rounded text-left font-mono font-medium hover:text-accent">
+                        {p.command}
+                      </button>
+                    </th>
+                    <td className={clsx(cell, "text-right font-mono tabular-nums")}>{p.pid}</td>
+                    <td title={p.user} className={clsx(cell, "truncate text-muted")}>{p.user}</td>
+                    <td className={clsx(cell, "text-right font-mono tabular-nums", p.cpu > 80 ? "text-bad" : p.cpu > 40 && "text-warn")}>{p.cpu.toFixed(1)}%</td>
+                    <td className={clsx(cell, "text-right font-mono tabular-nums")}>{p.mem.toFixed(1)}%</td>
+                    <td className={clsx(cell, "text-right text-muted tabular-nums")}>{fmtElapsed(p.elapsed_s)}</td>
+                    <td className={cell}>
+                      <div className="flex justify-end gap-1">
+                        <button type="button" aria-label={`Stop ${label}`} title="Stop with SIGTERM" disabled={disabled} onClick={() => void kill(target, false)}
+                          className="rounded px-2 py-1 text-muted hover:bg-line hover:text-text disabled:opacity-45">Stop</button>
+                        <button type="button" aria-label={`Force kill ${label}`} title="Force kill with SIGKILL" disabled={disabled} onClick={() => void kill(target, true)}
+                          className="rounded px-2 py-1 text-bad hover:bg-bad/10 disabled:opacity-45">Force kill</button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          {!sample && !err && <p role="status" className="p-3 text-xs text-muted">{loading && visible ? "Loading processes…" : "Refresh to load processes"}</p>}
+          {sample && rows.length === 0 && (
+            <p className="p-3 text-xs text-muted">{sample.rows.length ? <>No processes match. <button type="button" className="text-accent underline" onClick={() => setQ("")}>Clear filter</button></> : "No processes returned"}</p>
+          )}
         </div>
       </section>
     </div>

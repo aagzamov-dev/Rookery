@@ -1,0 +1,10 @@
+.service-operations {
+  container: service-operations / size;
+}
+
+@container service-operations (width < 760px) and (height < 520px) {
+  .service-table-with-journal,
+  .service-journal-expand {
+    display: none;
+  }
+}

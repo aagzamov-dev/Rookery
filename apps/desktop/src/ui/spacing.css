@@ -184,7 +184,7 @@ html:is([data-spacing="standard"], [data-spacing="spacious"]) {
     padding-block: var(--interface-spacing-half);
   }
 
-  & :is(.quickThemes button, button[role="menuitem"], button[role="option"]) {
+  & :is(.quickThemes button, button[role^="menuitem"], button[role="option"]) {
     padding-block: calc(6px + var(--interface-spacing-half));
   }
 

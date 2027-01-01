@@ -11,7 +11,7 @@ const TS_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s?/;
 
 export interface LogStream {
   lines: string[];
-  /** Last Docker timestamp seen — resubscribing uses it with --since (gap fill). */
+  /** Last UTC timestamp seen — resubscribing uses it with --since (gap fill). */
   lastTs: string | null;
   ended: string | null;
   dropped?: number;
@@ -19,7 +19,9 @@ export interface LogStream {
 
 interface LogsState {
   streams: Record<string, LogStream>;
-  /** Log file followed in each server's Logs view. */
+  /** Log sources followed on each server. */
+  journalTarget: Record<string, string | null>;
+  setJournalTarget: (hostId: string, unit: string | null) => void;
   fileTarget: Record<string, string | null>;
   paused: Record<string, boolean>;
   setPaused: (hostId: string, stream: string, paused: boolean) => void;
@@ -37,6 +39,8 @@ const empty = (): LogStream => ({ lines: [], lastTs: null, ended: null });
 
 export const useLogs = create<LogsState>((set) => ({
   streams: {},
+  journalTarget: {},
+  setJournalTarget: (hostId, unit) => set((s) => ({ journalTarget: { ...s.journalTarget, [hostId]: unit } })),
   fileTarget: {},
   paused: {},
   setPaused: (hostId, stream, paused) => set((s) => ({ paused: { ...s.paused, [streamKey(hostId, stream)]: paused } })),
@@ -60,7 +64,10 @@ export const useLogs = create<LogsState>((set) => ({
       let lastTs = prev.lastTs;
       const fresh: string[] = [];
       let dropped = prev.dropped ?? 0;
-      for (const raw of incoming) {
+      const journal = stream.startsWith("journal:");
+      for (const record of incoming) {
+        // journalctl --utc prints +00:00 or +0000. Use the same UTC cursor as Docker.
+        const raw = journal ? record.replace(/^(\d{4}-\d{2}-\d{2}T[\d:.]+)\+00:?00 /, "$1Z ") : record;
         const line = raw.length > LOG_LINE_CHARS ? `${raw.slice(0, LOG_LINE_CHARS)} … [line truncated]` : raw;
         if (line !== raw) dropped++;
         const m = TS_RE.exec(line);
@@ -102,7 +109,9 @@ export const useLogs = create<LogsState>((set) => ({
       for (const key of replay.keys()) if (key.startsWith(`${hostId}|`)) replay.delete(key);
       const fileTarget = { ...s.fileTarget };
       delete fileTarget[hostId];
-      return { fileTarget, streams: Object.fromEntries(Object.entries(s.streams).filter(([k]) => !k.startsWith(`${hostId}|`))) };
+      const journalTarget = { ...s.journalTarget };
+      delete journalTarget[hostId];
+      return { fileTarget, journalTarget, streams: Object.fromEntries(Object.entries(s.streams).filter(([k]) => !k.startsWith(`${hostId}|`))) };
     }),
 }));
 

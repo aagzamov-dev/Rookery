@@ -2,6 +2,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
+import { api } from "../../ipc/api";
 import { useLogs } from "../../stores/logs";
 import { HistoryLogViewer } from "./HistoryLogViewer";
 
@@ -63,6 +64,34 @@ it("freezes the file view without stopping its tail and resumes with the retaine
   } finally {
     await act(async () => root.unmount());
     node.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("loads journal history for the selected service and resumes its live subscription", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const history = vi.spyOn(api, "logHistory").mockResolvedValue(["INFO yesterday"]);
+  const node = document.createElement("div");
+  document.body.append(node);
+  const root = createRoot(node);
+  try {
+    await act(async () => root.render(<HistoryLogViewer hostId="lab" source="journal" target="worker.service" visible title="Worker logs" lines={["INFO live", "WARN live"]} ended={null} live />));
+    const period = node.querySelector<HTMLSelectElement>('select[aria-label="Log period"]')!;
+    await act(async () => {
+      period.value = "yesterday";
+      period.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(history).toHaveBeenCalledExactlyOnceWith("lab", "journal", "worker.service", expect.any(String), expect.any(String));
+    expect(useLogs.getState().paused["lab|journal:worker.service"]).toBe(true);
+    expect(node.textContent).toContain("1 shown · 1 retained");
+    const follow = [...node.querySelectorAll("button")].find((button) => button.textContent === "Follow live")!;
+    await act(async () => follow.click());
+    expect(useLogs.getState().paused["lab|journal:worker.service"]).toBe(false);
+    expect(node.textContent).toContain("2 shown · 2 retained");
+  } finally {
+    await act(async () => root.unmount());
+    node.remove();
+    history.mockRestore();
     vi.unstubAllGlobals();
   }
 });

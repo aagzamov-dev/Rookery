@@ -74,7 +74,8 @@ function VisibleMenu({ x, y, items, onClose, className }: MenuProps) {
         ) : (
           <button
             key={i}
-            role="menuitem"
+            role={it.checked === undefined ? "menuitem" : "menuitemcheckbox"}
+            aria-checked={it.checked}
             disabled={it.disabled}
             onClick={() => {
               onClose();

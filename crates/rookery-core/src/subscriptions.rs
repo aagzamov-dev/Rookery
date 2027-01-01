@@ -63,6 +63,7 @@ impl Subscriptions {
         source: &str,
         params: SubParams,
     ) -> Result<(String, Option<serde_json::Value>)> {
+        let mut journal = None;
         let param = match source {
             "metrics" => params.interval_ms.unwrap_or(METRICS_DEFAULT_MS).max(METRICS_MIN_MS).to_string(),
             "docker" | "docker.stats" => String::new(),
@@ -77,6 +78,13 @@ impl Subscriptions {
                     }
                 }
                 c
+            }
+            "journal.logs" => {
+                // Services supplies the unit stem in the existing path slot.
+                let unit = params.path.as_deref().unwrap_or_default();
+                let since = params.since.as_deref().map(journal_time).transpose()?.map(|s| format!(" --since={s}")).unwrap_or_default();
+                journal = Some(format!("exec {} --lines=500 --follow{since} 2>&1", journal_command(unit)?));
+                unit.to_string()
             }
             "file.tail" => {
                 let p = params.path.clone().unwrap_or_default();
@@ -99,7 +107,11 @@ impl Subscriptions {
                     self.spawn_computer(source, &param, &params)?
                 } else {
                     let lease = self.conns.acquire(host_id).await?;
-                    self.spawn(lease, source, &param, &params)
+                    if let Some(cmd) = journal {
+                        tokio::spawn(log_loop(lease, self.events.clone(), format!("journal:{param}"), LogCmd::Shell(cmd)))
+                    } else {
+                        self.spawn(lease, source, &param, &params)
+                    }
                 };
                 // A finished stream (log ended) is replaced; keep its ref count.
                 let refs = running.remove(&key).map(|r| r.refs).unwrap_or(0) + 1;
@@ -704,8 +716,25 @@ pub async fn log_history(conns: &ConnectionManager, sudo: &Sudo, host_id: &str, 
     Ok(history_lines(&out.stdout, source == "file"))
 }
 
+fn journal_command(unit: &str) -> Result<String> {
+    // systemctl list-units returns escaped names. Never allow unit globs.
+    if unit.is_empty() || unit.len() > 247
+        || !unit.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:@-\\".contains(&b))
+    {
+        return Err(Error::Other("Invalid service name.".into()));
+    }
+    Ok(format!("journalctl --no-pager --utc --output=short-iso-precise --unit={}", shell_quote(&format!("{unit}.service"))))
+}
+
+fn journal_time(timestamp: &str) -> Result<String> {
+    let instant = time::OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)
+        .map_err(|_| Error::Other("Invalid journal timestamp.".into()))?;
+    Ok(format!("@{}.{:06}", instant.unix_timestamp(), instant.microsecond()))
+}
+
 fn history_command(source: &str, target: &str, since: &str, until: &str) -> Result<String> {
     Ok(match source {
+        "journal" => format!("{} --lines=2000 --since={} --until={}", journal_command(target)?, journal_time(since)?, journal_time(until)?),
         "docker" if valid_container_ref(target) => format!("docker logs --timestamps --tail 2000 --since {since} --until {until} {target} 2>&1"),
         "file" if target.starts_with('/') && target.len() <= 1024 && !target.contains(['\0', '\n']) => format!("tail -c 2097153 -- {}", shell_quote(target)),
         _ => return Err(Error::Other("invalid log target".into())),
@@ -741,6 +770,19 @@ mod tests {
         assert!(docker_permanent_error("permission denied while connecting to /var/run/docker.sock"));
         assert!(!docker_permanent_error("connection reset by peer"));
         assert!(!docker_permanent_error("{\"Type\":\"container\"}"));
+    }
+
+    #[test]
+    fn journal_history_selects_one_service_and_bounds_the_period() {
+        let read = |name| history_command("journal", name, "2026-10-31T00:00:00.123Z", "2026-11-01T00:00:00Z");
+        let cmd = read("worker@1").unwrap();
+        assert!(cmd.contains("--unit='worker@1.service'"));
+        assert!(cmd.contains("--lines=2000"));
+        assert!(cmd.contains("--since=@1793404800.123000 --until=@1793491200.000000"));
+        for invalid in ["", "*", "bad;name", "app\n", "../web", "x|y"] {
+            assert!(read(invalid).is_err());
+        }
+        assert!(history_command("journal", "worker", "invalid", "invalid").is_err());
     }
 
     #[test]

@@ -5,7 +5,9 @@ import { streamKey, useLogs } from "../../stores/logs";
 import { LogViewer, type Props } from "./LogViewer";
 import { dateInputValue, fileHistoryInRange, HISTORY_LINES, yesterdayRange } from "./history";
 
-type HistoryProps = Props & { hostId: string; source: "docker" | "file"; target: string; visible: boolean; tools?: React.ReactNode };
+type HistoryProps = Props & { hostId: string; source: "docker" | "file" | "journal"; target: string; visible: boolean; tools?: React.ReactNode };
+
+const periodControl = "h-7 rounded-md border border-line bg-bg px-2 text-xs disabled:opacity-50";
 
 export function HistoryLogViewer({ hostId, source, target, visible, tools, ...viewer }: HistoryProps) {
   const [range, setRange] = useState<"live" | "yesterday" | "custom">("live");
@@ -73,8 +75,8 @@ export function HistoryLogViewer({ hostId, source, target, visible, tools, ...vi
   };
 
   const controls = <>
-    <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-3 py-1.5 text-xs">
-      <select aria-label="Log period" disabled={!visible} className="rounded border border-line bg-bg px-2 py-1" value={range} onChange={(event) => {
+    <div className="flex flex-wrap items-center gap-1.5 border-b border-line bg-panel px-3 py-1.5 text-xs">
+      <select aria-label="Log period" disabled={!visible} className={periodControl} value={range} onChange={(event) => {
         const next = event.target.value as typeof range;
         if (next === "live") { latest(); return; }
         generation.current++;
@@ -90,35 +92,40 @@ export function HistoryLogViewer({ hostId, source, target, visible, tools, ...vi
           void load(dates.since, dates.until);
         }
       }}>
-        <option value="live">Latest · live</option><option value="yesterday">Yesterday</option><option value="custom">Choose time…</option>
+        <option value="live">Latest</option><option value="yesterday">Yesterday</option><option value="custom">Custom period</option>
       </select>
       {range === "custom" && <>
-        <input aria-label="Logs from" type="datetime-local" disabled={!visible} value={since} onChange={(e) => changeDate(e.target.value, "since")} className="rounded border border-line bg-bg px-1 py-1" />
+        <input aria-label="Logs from" type="datetime-local" disabled={!visible} value={since} onChange={(e) => changeDate(e.target.value, "since")} className={periodControl} />
         <span>to</span>
-        <input aria-label="Logs until" type="datetime-local" disabled={!visible} value={until} onChange={(e) => changeDate(e.target.value, "until")} className="rounded border border-line bg-bg px-1 py-1" />
-        <button disabled={busy || !visible} className="rounded border border-line px-2 py-1" onClick={() => void load(new Date(since), new Date(until))}>Load</button>
+        <input aria-label="Logs until" type="datetime-local" disabled={!visible} value={until} onChange={(e) => changeDate(e.target.value, "until")} className={periodControl} />
+        <button type="button" disabled={busy || !visible} className={`${periodControl} enabled:hover:bg-panel2`} onClick={() => void load(new Date(since), new Date(until))}>Load</button>
       </>}
       {range === "live" && (!viewer.ended || pausedFile) && (
-        <button type="button" disabled={!visible} className="inline-flex items-center gap-1 rounded border border-line px-2 py-1 hover:bg-panel2"
+        <button type="button" disabled={!visible} className={`${periodControl} inline-flex items-center gap-1.5 enabled:hover:bg-panel2`}
           onClick={togglePause}>
-          {paused || pausedFile ? <><Play size={12} /> Resume</> : <><Pause size={12} /> Pause</>}
+          {paused || pausedFile ? <><Play size={13} aria-hidden /> Resume</> : <><Pause size={13} aria-hidden /> Pause</>}
         </button>
       )}
-      {range !== "live" && <button className="text-accent" onClick={latest}>Latest / follow</button>}
+      {range !== "live" && <button type="button" className={`${periodControl} text-accent hover:bg-panel2`} onClick={latest}>Follow live</button>}
       <button type="button" title="Log history limits" aria-label="Log history limits" aria-expanded={showLimits}
-        className="ml-auto grid size-6 place-items-center rounded text-muted hover:bg-panel2 hover:text-text" onClick={() => setShowLimits(!showLimits)}>
-        <Info size={14} />
+        className="ml-auto grid h-7 min-w-7 place-items-center rounded-md text-muted hover:bg-panel2 hover:text-text" onClick={() => setShowLimits(!showLimits)}>
+        <Info size={13} aria-hidden />
       </button>
     </div>
     {showLimits && <div className="border-b border-line bg-panel px-3 py-1.5 text-xs text-muted">
       {range === "live" ? <>
-        {source === "docker" ? "Starts or resumes with up to 500 Docker lines." : "Starts with up to 200 file lines. Pause freezes the view while the file stays open."} Keeps 5,000 lines or 4 MiB locally. Gaps may be omitted.
+        {source === "file" && "Starts with up to 200 file lines. Pause freezes the view while the file stays open. "}
+        {source === "docker" && "Starts or resumes with up to 500 Docker lines. "}
+        {source === "journal" && "Starts or resumes with up to 500 journal lines. "}
+        Keeps up to 5,000 lines or 4 MiB locally. Gaps may be omitted.
       </> : `Partial history up to ${HISTORY_LINES.toLocaleString()} lines${source === "file" ? " from up to 20,000 lines in the final 2 MiB of this file. ISO or YYYY-MM-DD timestamps only" : " in this period"}. No rotated files scanned. Times are local.`}
     </div>}
     {(busy || status) && <div role="status" className="px-3 py-1 text-xs text-muted">{busy ? "Loading…" : status}</div>}
     {tools}
   </>;
-  return <LogViewer {...viewer} controls={controls} historical={range !== "live"}
+  const filename = target.split(/[\\/]/).at(-1)?.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^\.+|\.+$/g, "").slice(0, 96);
+  return <LogViewer {...viewer} controls={controls} historical={range !== "live"} paused={paused || !!pausedFile}
+    downloadName={viewer.downloadName ?? (filename ? `${filename.replace(/\.log$/i, "")}.log` : "logs.log")}
     lines={range === "live" ? (pausedFile ?? viewer).lines : history}
     live={range === "live" && !paused && !pausedFile && visible && viewer.live}
     ended={range === "live" ? viewer.ended : null}

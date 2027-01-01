@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import clsx from "clsx";
-import { FileText, FolderOpen, Plus, X } from "lucide-react";
+import { FileText, FolderOpen, Maximize2, Minimize2, Plus, X } from "lucide-react";
 import { api } from "../../ipc/api";
 import { useHosts } from "../../stores/hosts";
 import { streamKey, useLogs } from "../../stores/logs";
@@ -21,6 +21,7 @@ export function LogsView({ hostId, visible }: { hostId: string; visible: boolean
   const [custom, setCustom] = useState("");
   const [saved, setSaved] = useSavedFiles(hostId);
   const [browsing, setBrowsing] = useState(false);
+  const [expanded, setExpanded] = useState(false);
 
   const presets = useMemo(() => {
     const list: string[] = [];
@@ -30,10 +31,15 @@ export function LogsView({ hostId, visible }: { hostId: string; visible: boolean
   }, [host?.start_folder]);
 
   const pick = (p: string) => setTarget(hostId, p);
+  const stopFollowing = () => {
+    setTarget(hostId, null);
+    setExpanded(false);
+  };
+  const panelAction = "inline-flex h-7 items-center gap-1.5 rounded-md border border-line px-2 text-xs text-muted hover:bg-panel2 hover:text-text";
 
   return (
     <div className="flex h-full min-h-0 gap-3 bg-bg p-3">
-      <aside className="flex min-h-0 w-[280px] flex-none flex-col gap-3 overflow-y-auto rounded-xl border border-line bg-panel p-3">
+      {(!expanded || !target) && <aside className="flex min-h-0 w-[280px] flex-none flex-col gap-3 overflow-y-auto rounded-xl border border-line bg-panel p-3">
         <h2 className="m-0 text-sm font-semibold">Log files</h2>
         <Button disabled={!visible} title={visible ? undefined : "Reconnect to browse remote files"} onClick={() => setBrowsing(true)}>
           <FolderOpen size={14} /> Browse files
@@ -62,8 +68,8 @@ export function LogsView({ hostId, visible }: { hostId: string; visible: boolean
         </form>
         {saved.length > 0 && <List title="Saved" items={saved} current={target} onPick={pick} disabled={!visible} onRemove={(p) => setSaved(saved.filter((x) => x !== p))} />}
         <List title="Common" items={presets.filter((p) => !saved.includes(p))} current={target} onPick={pick} disabled={!visible} />
-        <p className="m-0 mt-auto text-[11px] leading-relaxed text-muted">Lines stream with tail -F while this view is open and stop when you leave it.</p>
-      </aside>
+        <p className="m-0 mt-auto text-xs text-muted">File logs stream while this view is open.</p>
+      </aside>}
       <div className="min-w-0 flex-1 overflow-hidden rounded-xl border border-line">
         {target ? (
           <HistoryLogViewer
@@ -72,17 +78,20 @@ export function LogsView({ hostId, visible }: { hostId: string; visible: boolean
             source="file"
             target={target}
             visible={visible}
-            title={<span className="font-mono text-xs font-normal text-accent">{target}</span>}
+            title={<span title={target} className="font-mono text-xs font-normal text-accent">{target}</span>}
             lines={stream?.lines ?? []}
             ended={stream?.ended ?? null}
-      dropped={stream?.dropped ?? 0}
+            dropped={stream?.dropped ?? 0}
             live={visible}
             onClear={() => clear(hostId, `file:${target}`)}
-            actions={
-              <button aria-label="Stop following" title="Stop following" onClick={() => setTarget(hostId, null)} className="grid h-7 w-7 place-items-center rounded-md border border-line text-muted hover:text-text">
-                <X size={13} />
+            actions={<>
+              <button type="button" aria-label={expanded ? "Restore log panel" : "Expand logs"} aria-expanded={expanded} className={panelAction} onClick={() => setExpanded(!expanded)}>
+                {expanded ? <Minimize2 size={13} aria-hidden /> : <Maximize2 size={13} aria-hidden />}{expanded ? "Restore" : "Expand"}
               </button>
-            }
+              <button type="button" aria-label="Close logs" title="Close logs and stop following this file" onClick={stopFollowing} className={panelAction}>
+                <X size={13} aria-hidden /> Close
+              </button>
+            </>}
           />
         ) : (
           <div className="grid h-full place-items-center bg-term text-muted">Pick a log file to follow.</div>
@@ -105,7 +114,7 @@ export function LogsView({ hostId, visible }: { hostId: string; visible: boolean
 function List({ title, items, current, onPick, onRemove, disabled }: { title: string; items: string[]; current: string | null; disabled?: boolean; onPick: (p: string) => void; onRemove?: (p: string) => void }) {
   return (
     <div className="flex flex-col gap-0.5">
-      <span className="px-1 text-[11px] tracking-wider text-muted uppercase">{title}</span>
+      <span className="px-1 text-xs text-muted">{title}</span>
       {items.map((p) => (
         <div key={p} className={clsx("group/l flex items-center gap-2 rounded-md px-2 py-1.5", current === p ? "bg-accent-bg" : "hover:bg-panel2")}>
           <FileText size={13} className="flex-none text-muted" />

@@ -42,6 +42,7 @@ export function useSubscriptionEngine() {
           dockerBlocked: Object.fromEntries(Object.entries(useDocker.getState().byHost).map(([id, d]) => [id, !!d.error])),
           dockerReady: Object.fromEntries(Object.entries(useDocker.getState().byHost).map(([id, d]) => [id, d.at !== null && !d.error])),
           dockerSelected,
+          journalTarget: useLogs.getState().journalTarget,
           fileTarget: useLogs.getState().fileTarget,
           pausedLogs: useLogs.getState().paused,
         }),
@@ -59,7 +60,7 @@ export function useSubscriptionEngine() {
         if ([...new Set([...Object.keys(s.byHost), ...Object.keys(p.byHost)])].some((h) => s.byHost[h]?.selected !== p.byHost[h]?.selected || s.byHost[h]?.error !== p.byHost[h]?.error || s.byHost[h]?.at !== p.byHost[h]?.at)) run();
       }),
       useLogs.subscribe((s, p) => {
-        if (s.fileTarget !== p.fileTarget || s.paused !== p.paused) run();
+        if (s.journalTarget !== p.journalTarget || s.fileTarget !== p.fileTarget || s.paused !== p.paused) run();
       }),
     ];
     return () => {

@@ -408,9 +408,22 @@ A second independent Astra review found that a table read could reconnect automa
 
 All 604 desktop tests, TypeScript, the production frontend build and whitespace checks passed. The existing core binary passed 79 SQL and internal SQLite tests. Sixteen additional integration checks covered PostgreSQL 16, MySQL 8, MariaDB 11.4, SSH forwarding, transactions, edits, cancellation and backup/restore. Two more SSH/SFTP checks passed. The local PostgreSQL 18 client failed restoring into PostgreSQL 16. The successful run used matching container clients with a temporary test harness. The repository integration script was unchanged. Vite still warns about large chunks.
 
+### M7 — Editor, search, services, processes and logs complete locally
+
+Search separates file names from contents and groups matches by file. Selecting a match opens its line in Editor. The editor shows the remote path and save state, with keyboard controls for tabs and comparisons. History, conflict handling, production review and sudo editing remain available.
+
+Services and Processes have sortable tables, filters and labeled actions. Service journals use the existing SSH subscription lifecycle and support live and historical reads without sudo. Follow in terminal remains available. Docker, service and file logs share filters and copy or download all matching retained lines, including rows outside the viewport. The existing 5 MB text export limit applies.
+
+Independent Astra review identified a double service suffix that could select the wrong unit, a late process refresh after Pause, delayed file opens after leaving Search and missing accessibility state on View options. Each has a regression test. Process actions recheck PID, owner, name and estimated start time after confirmation. A PID can still be reused between that check and signal delivery, particularly during a sudo prompt.
+
+The rebuilt macOS Tauri app used an isolated profile and a development frontend with simulated foreground focus. A disposable Ubuntu 24.04 VM supplied real SSH, SFTP and systemd. Checks included opening line 3 from Search, verifying a remote save, pausing and resuming the journal, restarting the test worker and stopping a separate test process. A burst of 6,203 file log lines retained 5,000 and reported 1,203 trimmed. A native download contained exactly the one filtered error.
+
+At 960×600 the initial split left no room for journal rows. The corrected layout gives the journal the full workspace when both dimensions are constrained. Closing it restored the filter and keyboard focus in the native test. Wider windows keep the resizable right panel.
+
+Verification passed 632 desktop tests, the Cargo workspace suite (536 core unit tests, passwordless integration and four Tauri tests), 60 script and archive checks, six additional SSH recovery and search tests, and 18 disposable database, SSH and SFTP checks. TypeScript, IPC binding comparison, native and frontend builds, source map and whitespace checks passed. The default core run marked 27 tests ignored. The targeted runs above cover applicable integration cases. No personal keychain, tmux lifecycle, rclone or local database discovery test was run. Vite still warns about large chunks. Windows and Linux desktop checks remain in M9.
+
 ### Remaining milestones — Not started
 
-- **M7** — Editor, search, services, processes and logs.
 - **M8** — Server login, saved identities and key selection.
 - **M9** — Cross-platform layout, accessibility, live workflow regression checks and final acceptance. The M2 macOS fixture run did not exercise remote servers or Windows and Linux desktops.
 

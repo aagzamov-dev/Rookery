@@ -305,7 +305,7 @@ export const api = {
       source,
       params: params ? { interval_ms: null, container: null, path: null, since: null, ...params } : null,
     }),
-  logHistory: (hostId: string, source: "docker" | "file", target: string, since: string, until: string) => invoke<string[]>("log_history", { hostId, source, target, since, until }),
+  logHistory: (hostId: string, source: "docker" | "file" | "journal", target: string, since: string, until: string) => invoke<string[]>("log_history", { hostId, source, target, since, until }),
   unsubscribe: (subId: string) => invoke<void>("unsubscribe", { subId }),
 
   // files (SFTP)

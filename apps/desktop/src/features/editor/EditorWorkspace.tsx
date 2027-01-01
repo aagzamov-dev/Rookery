@@ -1,6 +1,6 @@
 import { COMPUTER_ID } from "../local/target";
 // Server tab → Editor (docs/08): folders on the left, files in tabs on the right, safe saving.
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import clsx from "clsx";
 import { EditorView } from "@codemirror/view";
 import { closeSearchPanel, openSearchPanel } from "@codemirror/search";
@@ -11,7 +11,6 @@ import {
   AlertTriangle,
   Copy,
   Eye,
-  EyeOff,
   File as FileIcon,
   FilePlus2,
   FolderOpen,
@@ -26,6 +25,7 @@ import {
   PinOff,
   Save,
   Search,
+  Settings2,
   Sparkles,
   WrapText,
   X,
@@ -45,7 +45,7 @@ import { useHosts } from "../../stores/hosts";
 import { useKeys } from "../../stores/keys";
 import { QuickOpen } from "./QuickOpen";
 import { isMac } from "../../keys/chord";
-import { applyPrefs, checkServer, close, hooks, isCurrentRevision, mounted, openFileOrSudo, pendingReveal, rebase, reload, replaceText, revisionOf, saveRaw, stateOf, type EditorRevision } from "./actions";
+import { applyPrefs, checkServer, close, hooks, isCurrentRevision, mounted, openFileOrSudo, pendingReveal, rebase, reload, replaceText, revealLine, revisionOf, saveRaw, stateOf, type EditorRevision } from "./actions";
 import { states } from "./docs";
 import { HistoryDialog, MergeDialog, ReviewDialog, when, type MergeInput } from "./Dialogs";
 import { formatText } from "./format";
@@ -94,17 +94,23 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
 
   const [note, setNote] = useState<Note>(null);
   const [pos, setPos] = useState<Pos | null>(null);
-  const [saving, setSaving] = useState<string | null>(null);
+  const [savingKeys, setSavingKeys] = useState<ReadonlySet<string>>(new Set());
   const [merge, setMerge] = useState<MergeRequest | null>(null);
   const [review, setReview] = useState<{ key: string; revision: EditorRevision; mode: SaveMode } | null>(null);
   const [history, setHistory] = useState(false);
   const [quick, setQuick] = useState(false);
   const tabMenu = useContextMenu();
+  const viewMenu = useContextMenu();
+  const editorId = useId();
   const closeTabMenu = tabMenu.close;
-  useEffect(() => { if (disconnected) closeTabMenu(); }, [closeTabMenu, disconnected]);
+  const closeViewMenu = viewMenu.close;
+  useEffect(() => {
+    if (!visible || disconnected) closeTabMenu();
+    if (!visible) closeViewMenu();
+  }, [closeTabMenu, closeViewMenu, disconnected, visible]);
   const treeRoot = useEditor((s) => s.roots[hostId] ?? null);
   const editorEl = useRef<HTMLDivElement>(null);
-  const savingKeys = useRef(new Set<string>());
+  const writesInFlight = useRef(new Set<string>());
 
   useEffect(() => {
     void useEditor.getState().load();
@@ -130,21 +136,29 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
 
   useEffect(() => {
     const m = mounted.get(hostId);
-    if (!m || m.key === active) return;
-    if (m.key && states.has(m.key)) states.set(m.key, m.view.state);
-    const next = active ? states.get(active) : undefined;
-    if (active && next) {
-      m.view.setState(next);
-      m.key = active;
-      if (pendingReveal.delete(active)) {
-        const at = next.selection.main.head;
-        requestAnimationFrame(() => m.view.dispatch({ effects: EditorView.scrollIntoView(at, { y: "center" }) }));
+    if (!m) return;
+    const switched = m.key !== active;
+    if (switched) {
+      if (m.key && states.has(m.key)) states.set(m.key, m.view.state);
+      const next = active ? states.get(active) : undefined;
+      if (active && next) {
+        m.view.setState(next);
+        m.key = active;
+        setPos(posOf(next));
+      } else {
+        m.key = null;
+        setPos(null);
       }
-      setPos(posOf(next));
-      if (visible) requestAnimationFrame(() => m.view.focus());
-    } else {
-      m.key = null;
-      setPos(null);
+    }
+    if (!visible || !active || m.key !== active) return;
+    const line = pendingReveal.get(active);
+    if (line !== undefined) {
+      pendingReveal.delete(active);
+      revealLine(active, line);
+    }
+    if (switched || line !== undefined) {
+      const frame = requestAnimationFrame(() => m.view.focus());
+      return () => cancelAnimationFrame(frame);
     }
   }, [active, hostId, docs.length, visible]);
 
@@ -221,7 +235,7 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
   const save = async (key: string, asked: SaveMode = "normal", reviewed = false, expected?: EditorDoc["base"]): Promise<boolean> => {
     const d = getDoc(key);
     const revision = revisionOf(key);
-    if (!d || !revision || d.readOnly || savingKeys.current.has(key)) return false;
+    if (!d || !revision || d.readOnly || writesInFlight.current.has(key)) return false;
     // Opened with sudo: it can only be written with sudo.
     const mode: SaveMode = d.sudo && asked === "normal" ? "sudo" : asked;
     const text = revision.text.toString();
@@ -237,8 +251,8 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
       setReview({ key, revision, mode });
       return false;
     }
-    savingKeys.current.add(key);
-    setSaving(key);
+    writesInFlight.current.add(key);
+    setSavingKeys(new Set(writesInFlight.current));
     let out;
     try {
       out = await saveRaw(key, text, mode, reviewed, expected);
@@ -246,11 +260,12 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
       setNote({ kind: "error", text: `Not saved: ${asCoreError(e).message}` });
       return false;
     } finally {
-      savingKeys.current.delete(key);
-      setSaving(null);
+      writesInFlight.current.delete(key);
+      setSavingKeys(new Set(writesInFlight.current));
     }
     if (out.kind === "saved") {
-      flash({ kind: "ok", text: `Saved ${d.name}: ${METHOD[out.method] ?? out.method}.` });
+      const newerDraft = revisionOf(key)?.instance === revision.instance && getDoc(key)?.dirty;
+      flash({ kind: "ok", text: newerDraft ? `Saved ${d.name}. Newer edits are still unsaved.` : `Saved ${d.name}: ${METHOD[out.method] ?? out.method}.` });
       return true;
     }
     if (!canApplyRevision(key, revision)) return false;
@@ -401,6 +416,23 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
 
   const view = () => mounted.get(hostId)?.view ?? null;
   const pinned = !!doc && (pins ?? []).includes(doc.path);
+  const saving = !!doc && savingKeys.has(doc.key);
+  const viewItems: MenuItem[] = [
+    { label: "Word wrap", icon: <WrapText size={13} />, checked: prefs.wrap, onClick: () => setPref({ wrap: !prefs.wrap }) },
+    { label: "Show spaces", icon: <Pilcrow size={13} />, checked: prefs.whitespace, onClick: () => setPref({ whitespace: !prefs.whitespace }) },
+  ];
+  if (doc?.lang === "env") {
+    viewItems.push({ label: "Hide values except on the active line", icon: <Eye size={13} />, checked: prefs.hideEnvValues, onClick: () => setPref({ hideEnvValues: !prefs.hideEnvValues }) });
+  }
+
+  const onTabKey = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    const tabs = [...(event.currentTarget.closest('[role="tablist"]')?.querySelectorAll<HTMLButtonElement>('[role="tab"]') ?? [])];
+    const current = tabs.indexOf(event.currentTarget);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (current + (event.key === "ArrowLeft" ? -1 : 1) + tabs.length) % tabs.length;
+    event.preventDefault();
+    tabs[next]?.focus();
+  };
 
   /** Close several tabs one by one (each unsaved one asks first; Cancel stops). */
   const closeMany = async (keys: string[]) => {
@@ -444,11 +476,10 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
       <div className="flex min-w-0 flex-1 flex-col" style={{ ["--ed-font" as string]: fontFamily, ["--ed-size" as string]: `${fontSize}px` }}>
         {/* tabs */}
         <div role="tablist" aria-label="Open files" className="flex h-9 flex-none items-stretch overflow-x-auto border-b border-line bg-term">
-          {docs.map((d) => (
+          {docs.map((d, index) => (
             <div
               key={d.key}
-              role="tab"
-              aria-selected={d.key === active}
+              role="presentation"
               title={d.realPath !== d.path ? `${d.path} → ${d.realPath}` : d.path}
               onMouseDown={(e) => {
                 if (e.button === 1) {
@@ -458,30 +489,34 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
               }}
               onContextMenu={tabMenu.open(() => tabItems(d))}
               className={clsx(
-                "group/t flex max-w-[220px] flex-none items-center gap-1.5 border-r border-line pr-1 pl-3 text-[13px]",
-                d.key === active ? "bg-[#171D29] text-text" : "text-muted hover:text-text",
+                "group/t flex max-w-[220px] flex-none items-center gap-1 border-r border-b-2 border-r-line pr-1 pl-2 text-[13px]",
+                d.key === active ? "border-b-accent bg-panel text-text" : "border-b-transparent text-muted hover:text-text",
               )}
             >
-              <button className="truncate" onClick={() => useEditor.getState().activate(hostId, d.key)}>
-                {d.name}
+              <button
+                id={`${editorId}-tab-${index}`}
+                role="tab"
+                aria-selected={d.key === active}
+                aria-controls={editorId}
+                aria-label={`${d.name}${d.dirty ? ", unsaved changes" : ""}${d.changed ? `, changed on ${location}` : ""}`}
+                tabIndex={d.key === active ? 0 : -1}
+                className="flex min-w-0 items-center gap-1.5 rounded px-1 py-1 text-left"
+                onClick={() => useEditor.getState().activate(hostId, d.key)}
+                onKeyDown={onTabKey}
+              >
+                <span className="truncate">{d.name}</span>
+                {d.dirty && <span className="h-1.5 w-1.5 flex-none rounded-full bg-current" aria-hidden />}
+                {d.changed && <AlertTriangle size={11} className="flex-none text-warn" aria-hidden />}
               </button>
-              {d.changed && <AlertTriangle size={11} className="flex-none text-warn" aria-label={`changed on ${location}`} />}
-              <button aria-label={`Actions for ${d.name}`} title="Actions" onClick={tabMenu.below(() => tabItems(d))} className="grid h-5 w-4 flex-none place-items-center rounded text-muted opacity-0 group-hover/t:opacity-100 hover:bg-panel2 hover:text-text focus-visible:opacity-100">
+              <button aria-label={`Actions for ${d.name}`} aria-haspopup="menu" title="File tab actions" onClick={tabMenu.below(() => tabItems(d))} className="grid h-6 w-5 flex-none place-items-center rounded text-muted opacity-0 group-focus-within/t:opacity-100 group-hover/t:opacity-100 hover:bg-panel2 hover:text-text">
                 <MoreVertical size={12} />
               </button>
               <button
                 aria-label={d.dirty ? `Close ${d.name} (unsaved changes)` : `Close ${d.name}`}
                 onClick={() => void closeDoc(d.key)}
-                className="grid h-5 w-5 flex-none place-items-center rounded hover:bg-panel2"
+                className={clsx("grid h-6 w-5 flex-none place-items-center rounded hover:bg-panel2", d.key !== active && "opacity-0 group-focus-within/t:opacity-100 group-hover/t:opacity-100")}
               >
-                {d.dirty ? (
-                  <>
-                    <span className="h-2 w-2 rounded-full bg-text group-hover/t:hidden" />
-                    <X size={12} className="hidden group-hover/t:block" />
-                  </>
-                ) : (
-                  <X size={12} className={d.key === active ? "" : "invisible group-hover/t:visible"} />
-                )}
+                <X size={12} />
               </button>
             </div>
           ))}
@@ -489,51 +524,51 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
 
         {/* toolbar */}
         {doc && (
-          <div className="flex h-9 flex-none items-center gap-1 border-b border-line bg-panel px-2 text-xs">
-            <button
-              onClick={() => void copyText(doc.realPath).then(() => flash({ kind: "info", text: "Path copied." }, 1500))}
-              title="Copy path"
-              className="flex min-w-0 items-center gap-1.5 rounded px-1.5 py-1 font-mono text-[11px] text-muted hover:bg-panel2 hover:text-text"
-            >
-              <span className="truncate">{doc.realPath}</span>
-              <Copy size={11} className="flex-none" />
-            </button>
-            <span className="flex-1" />
-            <Tool label={pinned ? "Unpin" : "Pin to the list on the left"} onClick={() => useEditor.getState().togglePin(hostId, doc.path)}>
+          <div role="group" aria-label="File actions" className="flex flex-none flex-wrap items-center gap-x-2 border-b border-line bg-panel px-2 py-1 text-xs">
+            <div className="flex min-w-0 flex-[1_1_240px] items-center gap-2">
+              <button
+                aria-label={`Copy file path ${doc.realPath}`}
+                onClick={() => void copyText(doc.realPath).then(
+                  () => flash({ kind: "info", text: "Path copied." }, 1500),
+                  (e) => setNote({ kind: "error", text: `Could not copy path: ${asCoreError(e).message}` }),
+                )}
+                title={`Copy ${doc.realPath}`}
+                className="flex h-7 min-w-0 items-center gap-1.5 rounded px-1.5 font-mono text-[11px] text-text hover:bg-panel2"
+              >
+                <Copy size={12} className="flex-none text-muted" />
+                <span className="truncate">{doc.realPath}</span>
+              </button>
+              <span role="status" className={clsx("flex-none whitespace-nowrap", doc.dirty ? "text-warn" : "text-muted")}>
+                {saving ? "Saving…" : doc.dirty ? "Unsaved changes" : doc.readOnly ? "Read-only" : "Saved"}
+              </span>
+            </div>
+            <Tool label={pinned ? "Unpin" : "Pin"} title={pinned ? "Remove from pinned files" : "Pin in the file tree"} onClick={() => useEditor.getState().togglePin(hostId, doc.path)}>
               {pinned ? <PinOff size={13} /> : <Pin size={13} />}
             </Tool>
-            <Tool label="Find / replace (Ctrl+F)" onClick={() => view() && openSearchPanel(view()!)}>
+            <Tool label="Find / replace" title="Find / replace (Ctrl+F)" onClick={() => { const current = view(); if (current) openSearchPanel(current); }}>
               <Search size={13} />
             </Tool>
-            <Tool label="Word wrap" on={prefs.wrap} onClick={() => setPref({ wrap: !prefs.wrap })}>
-              <WrapText size={13} />
+            <Tool label="View" menu onClick={viewMenu.below(viewItems)}>
+              <Settings2 size={13} />
             </Tool>
-            <Tool label="Show spaces" on={prefs.whitespace} onClick={() => setPref({ whitespace: !prefs.whitespace })}>
-              <Pilcrow size={13} />
-            </Tool>
-            {doc.lang === "env" && (
-              <Tool label={prefs.hideEnvValues ? "Show values" : "Hide values (the line you edit stays visible)"} on={prefs.hideEnvValues} onClick={() => setPref({ hideEnvValues: !prefs.hideEnvValues })}>
-                {prefs.hideEnvValues ? <EyeOff size={13} /> : <Eye size={13} />}
-              </Tool>
-            )}
-            <Tool label={hostId === COMPUTER_ID ? "History: local version before each save" : "History: the server's version before each save"} onClick={() => setHistory(true)}>
+            <Tool label="History" title="Versions backed up before each save" onClick={() => setHistory(true)}>
               <History size={13} />
             </Tool>
             {canFormat(doc.lang) && !doc.readOnly && (
-              <button onClick={() => void format(doc.key)} title="Format (Shift+Alt+F)" className="flex h-7 items-center gap-1.5 rounded-md px-2 text-muted hover:bg-panel2 hover:text-text">
-                <Sparkles size={13} /> Format
-              </button>
+              <Tool label="Format" title="Format (Shift+Alt+F)" onClick={() => void format(doc.key)}>
+                <Sparkles size={13} />
+              </Tool>
             )}
             <button
               onClick={() => void save(doc.key)}
-              disabled={disconnected || doc.readOnly || saving === doc.key}
+              disabled={disconnected || doc.readOnly || saving}
               title={disconnected ? "Reconnect to save to the server" : "Save (Ctrl+S)"}
               className={clsx(
-                "ml-1 flex h-7 items-center gap-1.5 rounded-md px-3 font-medium disabled:opacity-50",
-                doc.dirty ? (isProd ? "bg-[#33232A] text-prod-fg ring-1 ring-[#5A2D33]" : "bg-accent text-bg") : "text-muted hover:bg-panel2 hover:text-text",
+                "flex h-7 flex-none items-center gap-1.5 rounded-md px-3 font-medium disabled:opacity-50",
+                doc.dirty ? (isProd ? "bg-prod-bg text-prod-fg" : "bg-accent text-bg") : "border border-line text-text hover:bg-panel2",
               )}
             >
-              {saving === doc.key ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
+              {saving ? <Loader2 size={13} className="animate-spin motion-reduce:animate-none" /> : <Save size={13} />}
               {isProd ? "Save to PROD" : "Save"}
             </button>
           </div>
@@ -543,10 +578,10 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
         {disconnected && <p className="m-0 border-b border-line px-3 py-1.5 text-xs text-warn">Reconnect to load or save files. You can keep editing your open drafts.</p>}
         {doc && !disconnected && <Banners doc={doc} onCompare={() => void compare(doc)} onReload={() => void dropMine(doc)} />}
         {note && (
-          <div
+          <div role={note.kind === "error" ? "alert" : "status"}
             className={clsx(
               "flex flex-none items-start gap-2 border-b px-3 py-1.5 text-[13px]",
-              note.kind === "error" ? "border-[#5A2D33] bg-[#33232A] text-prod-fg" : note.kind === "ok" ? "border-[#2C5A45] bg-[#1E3329] text-[#86E0B6]" : "border-line bg-panel text-muted",
+              note.kind === "error" ? "border-bad/30 bg-bad/10 text-bad" : note.kind === "ok" ? "border-ok/30 bg-ok/10 text-ok" : "border-line bg-panel text-muted",
             )}
           >
             <span className="min-w-0 flex-1 whitespace-pre-wrap">{note.text}</span>
@@ -557,7 +592,7 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
         )}
 
         {/* editor */}
-        <div className="relative min-h-0 flex-1">
+        <div id={editorId} role={doc ? "tabpanel" : undefined} aria-labelledby={doc ? `${editorId}-tab-${docs.indexOf(doc)}` : undefined} className="relative min-h-0 flex-1">
           <div ref={editorEl} className="absolute inset-0" style={{ display: doc ? "block" : "none" }} />
           {!doc && !disconnected && <Empty onOpenPath={() => void openPath()} />}
         </div>
@@ -575,7 +610,6 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
               </span>
             )}
             <span className="flex-1" />
-            {doc.dirty && <span className="text-text">Unsaved</span>}
             <span>{LANG_LABEL[doc.lang]}</span>
             <span title={doc.mixedEol ? "The file had mixed line endings" : "Line endings are kept as they were"}>{doc.eol === "crlf" ? "CRLF" : "LF"}</span>
             <span>UTF-8{doc.bom ? " BOM" : ""}</span>
@@ -635,6 +669,7 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
         />
       )}
       {tabMenu.node}
+      {viewMenu.node}
       {quick && visible && <QuickOpen hostId={hostId} folder={treeRoot} onOpen={(p) => void open(p)} onClose={() => setQuick(false)} />}
       {history && doc && (
         <HistoryDialog
@@ -652,10 +687,11 @@ export function EditorWorkspace({ hostId, visible, disconnected = false }: { hos
   );
 }
 
-function Tool({ label, on, onClick, children }: { label: string; on?: boolean; onClick: () => void; children: ReactNode }) {
+function Tool({ label, title = label, menu, onClick, children }: { label: string; title?: string; menu?: boolean; onClick: React.MouseEventHandler<HTMLButtonElement>; children: ReactNode }) {
   return (
-    <button aria-label={label} title={label} aria-pressed={on} onClick={onClick} className={clsx("grid h-7 w-7 place-items-center rounded-md", on ? "bg-accent-bg text-text" : "text-muted hover:bg-panel2 hover:text-text")}>
+    <button title={title} aria-haspopup={menu ? "menu" : undefined} onClick={onClick} className="flex h-7 flex-none items-center gap-1.5 rounded-md px-2 text-text hover:bg-panel2">
       {children}
+      {label}
     </button>
   );
 }
@@ -665,18 +701,18 @@ function Banners({ doc, onCompare, onReload }: { doc: EditorDoc; onCompare: () =
   const location = doc.hostId === COMPUTER_ID ? "this computer" : "the server";
   if (doc.changed) {
     items.push(
-      <div key="changed" className="flex flex-none items-center gap-2 border-b border-[#7A6420] bg-[#33301F] px-3 py-1.5 text-[13px] text-[#F7CB6A]">
+      <div key="changed" className="flex flex-none items-center gap-2 border-b border-warn/30 bg-warn/10 px-3 py-1.5 text-[13px] text-warn">
         <AlertTriangle size={13} className="flex-none" />
         <span className="flex-1">
-          {doc.changed.exists ? `Changed on ${location} ${when(doc.changed.mtime)} while you edit.` : `Deleted on ${location}.`} Saving will show both versions first.
+          {doc.changed.exists ? `The stored file changed on ${location} ${when(doc.changed.mtime)}. Compare the versions before saving.` : `The file was deleted on ${location}. Saving will ask whether to create it again.`}
         </span>
         {doc.changed.exists && (
-          <button onClick={onCompare} className="rounded px-2 py-0.5 font-medium hover:bg-[#44391A]">
-            Compare
+          <button onClick={onCompare} className="flex-none rounded px-2 py-0.5 font-medium hover:bg-warn/15">
+            Compare versions
           </button>
         )}
-        <button onClick={onReload} className="rounded px-2 py-0.5 hover:bg-[#44391A]">
-          {doc.dirty ? "Reload (drop mine)" : "Reload"}
+        <button onClick={onReload} className="flex-none rounded px-2 py-0.5 hover:bg-warn/15">
+          {doc.dirty ? "Reload…" : "Reload"}
         </button>
       </div>,
     );

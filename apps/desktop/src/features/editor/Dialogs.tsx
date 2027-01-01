@@ -2,12 +2,12 @@ import { COMPUTER_ID } from "../local/target";
 // The editor's big dialogs: side-by-side diff, three-way merge, PROD review, history.
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import clsx from "clsx";
-import { MergeView } from "@codemirror/merge";
+import { goToNextChunk, goToPreviousChunk, MergeView } from "@codemirror/merge";
 import { EditorState, Prec, type Extension } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { syntaxHighlighting } from "@codemirror/language";
-import { History as HistoryIcon, Loader2, X } from "lucide-react";
+import { ChevronDown, ChevronUp, History as HistoryIcon, Loader2, X } from "lucide-react";
 import { api, asCoreError } from "../../ipc/api";
 import type { EditorBackup } from "../../ipc/bindings/EditorBackup";
 import type { FileVersion } from "../../ipc/bindings/FileVersion";
@@ -38,7 +38,7 @@ const mergeTheme = EditorView.theme(
 );
 
 /** Side by side: left = before / server, right = after / yours (editable when `onRight` is set). */
-export function DiffView({ left, right, lang, onRight, rightVersion = 0, autoHeight = false, resizeId, labels }: { left: string; right: string; lang: LangId; onRight?: (t: string) => void; rightVersion?: number; autoHeight?: boolean; resizeId?: string; labels?: { left: string; right: string } }) {
+export function DiffView({ left, right, lang, onRight, rightVersion = 0, autoHeight = false, resizeId, labels, navigateChanges = false }: { left: string; right: string; lang: LangId; onRight?: (t: string) => void; rightVersion?: number; autoHeight?: boolean; resizeId?: string; labels?: { left: string; right: string }; navigateChanges?: boolean }) {
   const host = useRef<HTMLDivElement>(null);
   const merge = useRef<MergeView | null>(null);
   const applyingRight = useRef(false);
@@ -53,6 +53,8 @@ export function DiffView({ left, right, lang, onRight, rightVersion = 0, autoHei
   const cb = useRef(onRight);
   cb.current = onRight;
   const editable = !!onRight;
+  const leftLabel = navigateChanges ? labels?.left : undefined;
+  const rightLabel = navigateChanges ? labels?.right : undefined;
   const latestRight = useRef(right);
   const input = useRef({ right, rightVersion });
   if (input.current.right !== right || input.current.rightVersion !== rightVersion) {
@@ -75,10 +77,10 @@ export function DiffView({ left, right, lang, onRight, rightVersion = 0, autoHei
     ];
     const mv = new MergeView({
       parent: host.current,
-      a: { doc: left, extensions: [...common, EditorState.readOnly.of(true)] },
+      a: { doc: left, extensions: [...common, EditorState.readOnly.of(true), leftLabel ? EditorView.contentAttributes.of({ "aria-label": leftLabel, "aria-readonly": "true" }) : []] },
       b: {
         doc: latestRight.current,
-        extensions: [...common, EditorState.readOnly.of(!editable), EditorView.editable.of(editable), ...(editable ? [history(), keymap.of([...defaultKeymap, ...historyKeymap])] : []), EditorView.updateListener.of((u) => {
+        extensions: [...common, EditorState.readOnly.of(!editable), EditorView.editable.of(editable), rightLabel ? EditorView.contentAttributes.of({ "aria-label": rightLabel, "aria-readonly": String(!editable) }) : [], ...(editable ? [history(), keymap.of([...defaultKeymap, ...historyKeymap])] : []), EditorView.updateListener.of((u) => {
           if (!u.docChanged) return;
           latestRight.current = u.state.doc.toString();
           if (!applyingRight.current) cb.current?.(latestRight.current);
@@ -93,7 +95,7 @@ export function DiffView({ left, right, lang, onRight, rightVersion = 0, autoHei
     return () => { merge.current = null; mv.destroy(); };
     // `right` is applied when `rightVersion` changes (the editor owns it in between).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [left, rightVersion, support, autoHeight, editable, resizeId]);
+  }, [left, rightVersion, support, autoHeight, editable, resizeId, leftLabel, rightLabel]);
   useEffect(() => {
     if (resizeId && merge.current) applyDiffRatio(merge.current, ratio);
   }, [ratio, resizeId]);
@@ -105,8 +107,7 @@ export function DiffView({ left, right, lang, onRight, rightVersion = 0, autoHei
     finally { applyingRight.current = false; }
   }, [right, rightVersion]);
   const editors = <div ref={host} className={clsx("ed-diff overflow-auto rounded-lg border border-line bg-[var(--code-term,#171D29)]", autoHeight ? "min-h-[20vh] max-h-[50vh]" : "min-h-0 flex-1")} />;
-  if (!resizeId) return editors;
-  return <div className="relative flex min-h-0 flex-1 flex-col gap-1">
+  const panes = resizeId ? <div className="relative flex min-h-0 flex-1 flex-col gap-1">
     {labels && <div className="grid shrink-0 text-[11px] text-muted" style={{ gridTemplateColumns: `${ratio}fr ${1 - ratio}fr` }}><span className="truncate px-2" title={labels.left}>{labels.left}</span><span className="truncate px-2" title={labels.right}>{labels.right}</span></div>}
     {editors}
     <div role="separator" aria-label="Resize diff panes" aria-orientation="vertical" aria-valuemin={20} aria-valuemax={80} aria-valuenow={Math.round(ratio * 100)} tabIndex={0} className="absolute inset-y-0 z-20 w-2 -translate-x-1/2 cursor-col-resize touch-none hover:bg-accent-line/60 focus:bg-accent-line/60 focus:outline-none" style={{ left: `${ratio * 100}%` }}
@@ -116,7 +117,26 @@ export function DiffView({ left, right, lang, onRight, rightVersion = 0, autoHei
       onDoubleClick={() => resize(0.5)}
       onKeyDown={(event) => { if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return; event.preventDefault(); resize(event.key === "Home" ? 0.2 : event.key === "End" ? 0.8 : ratio + (event.key === "ArrowRight" ? 0.02 : -0.02)); }}
     />
-  </div>;
+  </div> : editors;
+  if (!navigateChanges) return panes;
+  const jump = (next: boolean) => {
+    const view = merge.current?.b;
+    if (view) (next ? goToNextChunk : goToPreviousChunk)(view);
+  };
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-1">
+      <div className="flex flex-wrap items-center justify-end gap-1" role="group" aria-label="Diff navigation">
+        {left === right && <span className="mr-auto text-xs text-muted">No differences</span>}
+        <button disabled={left === right} onClick={() => jump(false)} className="flex h-7 items-center gap-1 rounded-md px-2 text-xs hover:bg-panel2">
+          <ChevronUp size={13} /> Previous change
+        </button>
+        <button disabled={left === right} onClick={() => jump(true)} className="flex h-7 items-center gap-1 rounded-md px-2 text-xs hover:bg-panel2">
+          <ChevronDown size={13} /> Next change
+        </button>
+      </div>
+      {panes}
+    </div>
+  );
 }
 
 function Big({ title, sub, onClose, children, footer }: { title: string; sub?: ReactNode; onClose: () => void; children: ReactNode; footer: ReactNode }) {
@@ -133,25 +153,18 @@ function Big({ title, sub, onClose, children, footer }: { title: string; sub?: R
         <div className="flex items-start gap-3 border-b border-line px-5 py-3">
           <div className="min-w-0">
             <h2 className="m-0 text-[15px] font-semibold">{title}</h2>
-            {sub && <div className="mt-0.5 text-xs text-muted">{sub}</div>}
+            {sub && <div className="mt-0.5 break-words text-xs text-muted">{sub}</div>}
           </div>
           <button aria-label="Close" onClick={onClose} className="ml-auto grid h-7 w-7 place-items-center rounded-md text-muted hover:bg-panel2 hover:text-text">
             <X size={15} />
           </button>
         </div>
         <div className="flex min-h-0 flex-1 flex-col gap-3 px-5 py-3">{children}</div>
-        <div className="flex items-center justify-end gap-2 border-t border-line px-5 py-3">{footer}</div>
+        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line px-5 py-3">{footer}</div>
       </div>
     </div>
   );
 }
-
-const Labels = ({ left, right }: { left: string; right: string }) => (
-  <div className="grid grid-cols-2 gap-2 text-xs font-medium text-muted">
-    <span>{left}</span>
-    <span>{right}</span>
-  </div>
-);
 
 export function when(sec: number) {
   if (!sec) return "";
@@ -207,10 +220,10 @@ export function MergeDialog({ doc, input, onCancel, onSave, onTakeTheirs, onOver
 
   return (
     <Big
-      title={input.compare ? "File changed" : `Someone changed this file on ${local ? "this computer" : "the server"}`}
+      title={input.compare ? "Compare file versions" : "Resolve a save conflict"}
       sub={
         <>
-          <span className="font-mono">{doc.realPath}</span> · stored version {bytes(input.theirsVersion.size)}, saved {when(input.theirsVersion.mtime)}. Nothing was written.
+          <span className="font-mono">{doc.realPath}</span> · stored version {bytes(input.theirsVersion.size)}, saved {when(input.theirsVersion.mtime)}
         </>
       }
       onClose={onCancel}
@@ -232,23 +245,27 @@ export function MergeDialog({ doc, input, onCancel, onSave, onTakeTheirs, onOver
         </>
       }
     >
-      <div className={clsx("rounded-lg border px-3 py-2 text-[13px]", conflicts.length ? "border-[#7A6420] bg-[#33301F]" : "border-[#2C5A45] bg-[#1E3329]")}>
+      <div role="status" className={clsx("rounded-lg border px-3 py-2 text-[13px]", markers ? "border-warn/30 bg-warn/10" : "border-line bg-bg")}>
         {same
-          ? "The file already has exactly your text."
+          ? "The stored file already matches your edits."
           : conflicts.length === 0
-            ? "Your changes and theirs touch different lines: they were combined. Check the result on the right, then save."
-            : `${conflicts.length} ${conflicts.length === 1 ? "place was" : "places were"} changed on both sides. Choose for each one; other changes were combined.`}
+            ? "Your edits and the stored changes were combined. Review the merge result before saving."
+            : markers
+              ? `${conflicts.length} ${conflicts.length === 1 ? "conflict" : "conflicts"} found. Choose a version for each conflict or edit the merge result to resolve the remaining markers.`
+              : "All conflict markers are resolved. Review the merge result before saving."}
+        {edited && conflicts.length > 0 && <div className="mt-1 text-xs text-warn">Changing a conflict choice replaces manual edits in the merge result.</div>}
       </div>
       {conflicts.length > 0 && (
         <div className="flex max-h-[34vh] flex-none flex-col gap-2 overflow-auto">
           {conflicts.map((c, i) => (
-            <div key={i} className="rounded-lg border border-line bg-bg">
-              <div className="flex items-center gap-2 border-b border-line px-3 py-1.5 text-xs">
+            <div key={i} role="group" aria-label={`Conflict ${i + 1}`} className="rounded-lg border border-line bg-bg">
+              <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-1.5 text-xs">
                 <span className="font-medium">Conflict {i + 1}</span>
                 <span className="flex-1" />
                 {(["mine", "theirs", "both"] as const).map((p) => (
                   <button
                     key={p}
+                    aria-pressed={picks[i] === p}
                     onClick={() => c.kind === "conflict" && pick(i, p)}
                     className={clsx("h-6 rounded-md border px-2.5", picks[i] === p ? "border-accent bg-accent-bg text-text" : "border-line text-muted hover:text-text")}
                   >
@@ -256,22 +273,28 @@ export function MergeDialog({ doc, input, onCancel, onSave, onTakeTheirs, onOver
                   </button>
                 ))}
               </div>
-              {c.kind === "conflict" && (
-                <div className="grid grid-cols-2 divide-x divide-line font-mono text-xs">
-                  <pre className="m-0 overflow-auto bg-[rgba(138,180,255,0.06)] px-3 py-2 whitespace-pre-wrap">{c.mine.join("\n") || "(removed)"}</pre>
-                  <pre className="m-0 overflow-auto bg-[rgba(87,201,148,0.06)] px-3 py-2 whitespace-pre-wrap">{c.theirs.join("\n") || "(removed)"}</pre>
+              <div className="grid grid-cols-2 divide-x divide-line text-xs">
+                <div className="min-w-0 bg-accent/5 px-3 py-2">
+                  <div className="mb-1 text-muted">Your edits</div>
+                  <pre className="m-0 overflow-auto whitespace-pre-wrap">{c.mine.join("\n") || "(removed)"}</pre>
                 </div>
-              )}
+                <div className="min-w-0 bg-ok/5 px-3 py-2">
+                  <div className="mb-1 text-muted">Stored version</div>
+                  <pre className="m-0 overflow-auto whitespace-pre-wrap">{c.theirs.join("\n") || "(removed)"}</pre>
+                </div>
+              </div>
             </div>
           ))}
         </div>
       )}
-      <Labels left={local ? "On this computer now" : "On the server now"} right={`Result (editable)${edited ? " · edited" : ""}${markers ? " · conflicts left" : ""}`} />
       <DiffView
         left={input.theirs}
         right={result}
         rightVersion={version}
         lang={doc.lang}
+        resizeId="editor-diff"
+        navigateChanges
+        labels={{ left: local ? "Stored on this computer" : "Stored on the server", right: "Merge result · editable" }}
         onRight={(t) => {
           setResult(t);
           setEdited(true);
@@ -300,8 +323,7 @@ export function ReviewDialog({ doc, text, hostName, onCancel, onSave }: { doc: E
         </>
       }
     >
-      <Labels left="On the server (opened version)" right="Yours" />
-      <DiffView left={doc.baseText} right={text} lang={doc.lang} />
+      <DiffView left={doc.baseText} right={text} lang={doc.lang} resizeId="editor-diff" navigateChanges labels={{ left: "Opened version", right: "Pending changes" }} />
     </Big>
   );
 }
@@ -371,8 +393,7 @@ export function HistoryDialog({ doc, current, onClose, onRestore }: { doc: Edito
           ))}
         </div>
         <div className="flex min-w-0 flex-1 flex-col gap-2">
-          <Labels left="Backup" right="Editor now" />
-          {text != null ? <DiffView left={text} right={current} lang={doc.lang} /> : <div className="flex-1 rounded-lg border border-line" />}
+          {text != null ? <DiffView left={text} right={current} lang={doc.lang} resizeId="editor-diff" navigateChanges labels={{ left: "Backup", right: "Editor now" }} /> : <div className="flex-1 rounded-lg border border-line" />}
         </div>
       </div>
     </Big>

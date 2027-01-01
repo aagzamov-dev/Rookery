@@ -85,21 +85,20 @@ export function dispatchTo(key: string, spec: TransactionSpec) {
   }
 }
 
-/** Tabs to scroll to their cursor when they are next shown (opened from search). */
-export const pendingReveal = new Set<string>();
+/** Lines to reveal when the editor becomes visible after opening a search result. */
+export const pendingReveal = new Map<string, number>();
 
-/** Put the cursor at the start of `line` (1-based) and scroll there, now or when the tab is shown. */
+export function queueLineReveal(key: string, line: number) {
+  pendingReveal.set(key, line);
+}
+
+/** Put the cursor at the start of `line` (1-based) in the mounted editor. */
 export function revealLine(key: string, line: number) {
-  const s = stateOf(key);
-  if (!s) return;
-  const at = s.doc.line(Math.min(Math.max(1, line), s.doc.lines)).from;
-  const v = shown(key);
-  if (v) {
-    v.dispatch({ selection: { anchor: at }, effects: EditorView.scrollIntoView(at, { y: "center" }) });
-  } else {
-    dispatchTo(key, { selection: { anchor: at } });
-    pendingReveal.add(key);
-  }
+  const view = shown(key);
+  if (!view) return;
+  const doc = view.state.doc;
+  const at = doc.line(Math.min(Math.max(1, line), doc.lines)).from;
+  view.dispatch({ selection: { anchor: at }, effects: EditorView.scrollIntoView(at, { y: "center" }) });
 }
 
 /** Replace the whole text (undoable). */
@@ -158,8 +157,12 @@ function newState(key: string, hostId: string, l: LangId, ro: boolean, text: str
  * Open a file in the editor (or switch to it). An open tab with unsaved changes is never replaced;
  * a clean one is refreshed from the server.
  */
-export async function openFile(hostId: string, path: string, activate = true, sudo = false): Promise<EditorDoc> {
+export function openFile(hostId: string, path: string, activate?: boolean, sudo?: boolean): Promise<EditorDoc>;
+export function openFile(hostId: string, path: string, activate: boolean, sudo: boolean, isCurrent: (() => boolean) | undefined): Promise<EditorDoc | null>;
+export async function openFile(hostId: string, path: string, activate = true, sudo = false, isCurrent?: () => boolean): Promise<EditorDoc | null> {
+  if (isCurrent?.() === false) return null;
   const f = sudo ? await api.editorOpenSudo(hostId, path) : await api.editorOpen(hostId, path);
+  if (isCurrent?.() === false) return null;
   useRecent.getState().addFile(hostId, f.path);
   const key = docKey(hostId, f.real_path);
   const existing = getDoc(key);
@@ -185,23 +188,25 @@ export const isDenied = (e: unknown) => /permission denied/i.test(asCoreError(e)
 
 /**
  * Open a file; when access is denied, use the available credential if auto sudo is on.
- * `null`: the user said no.
+ * `null`: the user declined or the caller invalidated the open request.
  */
-export async function openFileOrSudo(hostId: string, path: string, activate = true): Promise<EditorDoc | null> {
+export async function openFileOrSudo(hostId: string, path: string, activate = true, isCurrent?: () => boolean): Promise<EditorDoc | null> {
   try {
-    return await openFile(hostId, path, activate);
+    return await openFile(hostId, path, activate, false, isCurrent);
   } catch (e) {
+    if (isCurrent?.() === false) return null;
     if (hostId === COMPUTER_ID || !isDenied(e)) throw e;
     const sudo = await api.sudoState(hostId).catch(() => null);
+    if (isCurrent?.() === false) return null;
     if (sudo?.enabled && sudo.error) throw new Error(sudo.error);
-    if (sudo?.enabled && sudo.has_password) return openFile(hostId, path, activate, true);
+    if (sudo?.enabled && sudo.has_password) return openFile(hostId, path, activate, true, isCurrent);
     const ok = await askConfirm({
       title: "Open with sudo?",
       body: "Your login cannot read this file. Rookery can open it with sudo, using the sudo password saved for this server's login (it is never shown). Saving it also uses sudo; the file keeps its owner and permissions.",
       preview: path,
       confirmLabel: "Open with sudo",
     });
-    return ok ? openFile(hostId, path, activate, true) : null;
+    return ok ? openFile(hostId, path, activate, true, isCurrent) : null;
   }
 }
 
@@ -242,6 +247,7 @@ function applyReload(key: string, f: EditorFile, note: boolean) {
 export function close(key: string) {
   useEditor.getState().remove(key);
   states.delete(key);
+  pendingReveal.delete(key);
   clearTimeout(dirtyTimers.get(key));
   const hostId = key.slice(0, key.indexOf("|"));
   const m = mounted.get(hostId);
@@ -249,7 +255,10 @@ export function close(key: string) {
 }
 
 export function forgetHost(hostId: string) {
-  for (const d of useEditor.getState().byHost[hostId]?.docs ?? []) states.delete(d.key);
+  for (const d of useEditor.getState().byHost[hostId]?.docs ?? []) {
+    states.delete(d.key);
+    pendingReveal.delete(d.key);
+  }
   useEditor.getState().forgetHost(hostId);
 }
 

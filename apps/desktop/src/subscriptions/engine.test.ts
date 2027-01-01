@@ -147,3 +147,12 @@ it("pauses a historical log without stopping unrelated visible sources", () => {
   const state = input({ views: { a: views("logs") }, fileTarget: { a: "/log" }, pausedLogs: { "a|file:/log": true } });
   expect([...desiredSubscriptions(state)]).toEqual([key("a", "metrics")]);
 });
+
+it("follows only the visible service journal and stops on pause or lock", () => {
+  const state = input({ views: { a: views("services") }, journalTarget: { a: "web@1" } });
+  const journal = "a|journal.logs|web@1";
+  expect(desiredSubscriptions(state).has(journal)).toBe(true);
+  expect(desiredSubscriptions({ ...state, pausedLogs: { "a|journal:web@1": true } }).has(journal)).toBe(false);
+  expect(desiredSubscriptions({ ...state, unlocked: false }).has(journal)).toBe(false);
+  expect(desiredSubscriptions({ ...state, activeTabId: "server:b" }).has(journal)).toBe(false);
+});

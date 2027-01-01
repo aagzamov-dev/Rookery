@@ -37,3 +37,18 @@ describe("log severity", () => {
     ["No severity reported", null],
   ])("reads %s", (line, expected) => expect(levelOf(line)).toBe(expected));
 });
+
+it("resumes a UTC journal at microsecond precision without repeating the boundary", () => {
+  const id = "journal:web";
+  const logs = useLogs.getState();
+  const record = "2026-10-25T10:00:00.123456+00:00 host web[22]: ready";
+  logs.setJournalTarget(host, "web");
+  logs.push(host, id, [record]);
+  logs.resume(host, id);
+  logs.push(host, id, [record]);
+  const result = useLogs.getState().streams[streamKey(host, id)];
+  expect(result.lastTs).toBe("2026-10-25T10:00:00.123456Z");
+  expect(result.lines).toHaveLength(1);
+  logs.forgetHost(host);
+  expect(useLogs.getState().journalTarget[host]).toBeUndefined();
+});

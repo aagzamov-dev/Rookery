@@ -1,6 +1,6 @@
 // Search tab: file contents (grep) or file names (find) in a folder on the server, with every
 // filter visible. Typing searches after a pause (debounce); a new search replaces the running one.
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import { AlertTriangle, CaseSensitive, ChevronRight, File as FileIcon, Folder, FolderOpen, Loader2, Regex, Search as SearchIcon, WholeWord, X } from "lucide-react";
 import { api, asCoreError } from "../../ipc/api";
@@ -9,11 +9,11 @@ import type { SearchMode } from "../../ipc/bindings/SearchMode";
 import type { SearchRequest } from "../../ipc/bindings/SearchRequest";
 import type { SearchResult } from "../../ipc/bindings/SearchResult";
 import { useEditor } from "../../stores/editor";
-import { useFiles } from "../../stores/files";
-import { useTabs } from "../../stores/tabs";
+import { parentPath, useFiles } from "../../stores/files";
+import { serverTabId, useTabs } from "../../stores/tabs";
 import { Select, TextInput } from "../../ui/primitives";
-import { openFileOrSudo, revealLine } from "../editor/actions";
-import { COMPUTER_ID } from "../local/target";
+import { openFileOrSudo, queueLineReveal } from "../editor/actions";
+import { COMPUTER_ID, normalizeLocalPath } from "../local/target";
 
 const PREFS_KEY = "ui.search.prefs.v1";
 const DEBOUNCE_MS = 450;
@@ -34,6 +34,8 @@ interface Prefs {
   maxResults: number;
 }
 
+type SearchStatus = { kind: "waiting" | "running" | "cancelled" } | { kind: "failed"; message: string };
+
 const DEFAULTS: Prefs = { mode: "content", regex: false, caseSensitive: false, wholeWord: false, include: "", exclude: "", excludeDirs: "node_modules, .git", hidden: false, followLinks: false, folders: false, maxDepth: "", maxResults: 1000 };
 
 function loadPrefs(): Prefs {
@@ -47,7 +49,7 @@ function loadPrefs(): Prefs {
 /** "a, b  c" → ["a", "b", "c"] */
 export const splitList = (s: string) => s.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
 
-/** Build the request; `null` with a reason when it cannot run yet. */
+/** Build the request or explain why it cannot run yet. */
 export function buildRequest(hostId: string, folder: string, query: string, p: Prefs): SearchRequest | string {
   const q = query.trim();
   if (q.length < 2) return "Type at least 2 characters.";
@@ -109,14 +111,15 @@ export function SearchView({ hostId, visible }: { hostId: string; visible: boole
   const [prefs, setPrefsState] = useState<Prefs>(loadPrefs);
   const [folder, setFolder] = useState("");
   const [query, setQuery] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<{ request: SearchRequest; data: SearchResult; run: number } | null>(null);
+  const [status, setStatus] = useState<SearchStatus | null>(null);
+  const [cached, setCached] = useState<{ key: string; request: SearchRequest; data: SearchResult; run: number } | null>(null);
   /** Enter: search again even when nothing changed. */
   const [run, setRun] = useState(0);
-  const [error, setError] = useState<string | null>(null);
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
-  const generation = useRef(0);
-  const box = useRef<HTMLDivElement>(null);
+  const [openError, setOpenError] = useState<string | null>(null);
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
+  const stopSearch = useRef<(() => void) | null>(null);
+  const opening = useRef(0);
+  const searchBox = useRef<HTMLDivElement>(null);
 
   const setPrefs = (p: Partial<Prefs>) =>
     setPrefsState((cur) => {
@@ -134,65 +137,80 @@ export function SearchView({ hostId, visible }: { hostId: string; visible: boole
     if (!visible || folder) return;
     const start = filesPath ?? editorRoot;
     if (start) setFolder(start);
-    else void api.sftpHome(hostId).then((h) => setFolder((f) => f || (typeof h === "string" ? h : "")), () => {});
+    else {
+      let current = true;
+      void api.sftpHome(hostId).then((h) => {
+        if (current && typeof h === "string") setFolder((f) => f || h);
+      }, () => {});
+      return () => { current = false; };
+    }
   }, [visible, folder, filesPath, editorRoot, hostId]);
 
   useEffect(() => {
-    if (visible) box.current?.querySelector("input")?.focus();
-  }, [visible]);
+    if (visible) searchBox.current?.querySelector("input")?.focus();
+  }, [visible, hostId]);
+
+  useLayoutEffect(() => {
+    return () => { opening.current++; };
+  }, [visible, hostId]);
 
   const request = useMemo(() => buildRequest(hostId, folder, query, prefs), [hostId, folder, query, prefs]);
+  const requestKey = typeof request === "string" ? null : JSON.stringify(request);
+  const result = cached && cached.key === requestKey && cached.run === run ? cached : null;
 
-  // Debounced search; a newer one makes older answers stale (and the core cancels them).
+  // Stop pending and running work when the query changes or the view goes away.
   useEffect(() => {
     if (!visible) return;
-    // Back on the tab with the same search: keep the results instead of searching again.
-    if (typeof request !== "string" && result && result.run === run && JSON.stringify(result.request) === JSON.stringify(request)) return;
-    const gen = ++generation.current;
-    if (typeof request === "string") {
-      setBusy(false);
-      void api.searchCancel(hostId, SLOT).catch(() => {});
+    setOpenError(null);
+    if (typeof request === "string" || requestKey === null || result) {
+      setStatus(null);
       return;
     }
-    const t = setTimeout(() => {
-      setBusy(true);
-      setError(null);
+    let stopped = false;
+    let running = false;
+    setStatus({ kind: "waiting" });
+    const timer = setTimeout(() => {
+      running = true;
+      setStatus({ kind: "running" });
       api.searchRun(request).then(
         (data) => {
-          if (gen !== generation.current) return;
-          setResult({ request, data, run });
-          setCollapsed({});
-          setBusy(false);
+          running = false;
+          if (stopped) return;
+          setCached({ key: requestKey, request, data, run });
+          setCollapsed(new Set());
+          setStatus(null);
         },
         (e) => {
-          if (gen !== generation.current) return;
-          const msg = asCoreError(e).message;
-          if (msg !== "Search cancelled.") setError(msg);
-          setBusy(false);
+          running = false;
+          if (stopped) return;
+          const message = asCoreError(e).message;
+          setStatus(message === "Search cancelled." ? { kind: "cancelled" } : { kind: "failed", message });
         },
       );
     }, DEBOUNCE_MS);
-    return () => clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- `result` only decides whether to skip
-  }, [request, visible, hostId, run]);
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      clearTimeout(timer);
+      if (running) void api.searchCancel(hostId, SLOT).catch(() => {});
+    };
+    stopSearch.current = stop;
+    return () => {
+      stop();
+      stopSearch.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- cached results only decide whether to skip
+  }, [request, requestKey, visible, hostId, run]);
 
-  // Leaving the tab stops a running search (nothing keeps working on the server).
-  useEffect(() => {
-    if (!visible) {
-      generation.current++;
-      setBusy(false);
-      void api.searchCancel(hostId, SLOT).catch(() => {});
-    }
-  }, [visible, hostId]);
-
+  const busy = status?.kind === "waiting" || status?.kind === "running";
   const cancel = () => {
-    generation.current++;
-    setBusy(false);
-    void api.searchCancel(hostId, SLOT).catch(() => {});
+    stopSearch.current?.();
+    setStatus({ kind: "cancelled" });
   };
+  const searchAgain = () => setRun((n) => n + 1);
 
   const groups = useMemo(() => {
-    if (!result) return [];
+    if (result?.request.mode !== "content") return [];
     const map = new Map<string, SearchHit[]>();
     for (const h of result.data.hits) {
       const list = map.get(h.path);
@@ -202,19 +220,24 @@ export function SearchView({ hostId, visible }: { hostId: string; visible: boole
     return [...map.entries()];
   }, [result]);
 
-  const openHit = async (h: SearchHit) => {
+  const openHit = async ({ path, line }: SearchHit) => {
     if (!visible) return;
-    setError(null);
+    const tabId = serverTabId(hostId);
+    const tab = useTabs.getState().tabs.find((entry) => entry.id === tabId);
+    const id = ++opening.current;
+    const isCurrent = () => {
+      const { activeTabId, tabs, views } = useTabs.getState();
+      return opening.current === id && !!tab && tabs.includes(tab) && activeTabId === tabId && views[hostId]?.active === "search";
+    };
+    setOpenError(null);
     try {
-      const d = await openFileOrSudo(hostId, h.path);
-      if (!d) return;
+      const d = await openFileOrSudo(hostId, path, false, isCurrent);
+      if (!d || !isCurrent()) return;
+      if (line !== null) queueLineReveal(d.key, line);
+      useEditor.getState().activate(hostId, d.key);
       useTabs.getState().setView(hostId, "editor");
-      if (h.line) {
-        const line = h.line;
-        requestAnimationFrame(() => requestAnimationFrame(() => revealLine(d.key, line)));
-      }
     } catch (e) {
-      setError(asCoreError(e).message);
+      if (isCurrent()) setOpenError(`Could not open ${path}: ${asCoreError(e).message}`);
     }
   };
 
@@ -225,31 +248,36 @@ export function SearchView({ hostId, visible }: { hostId: string; visible: boole
   };
 
   const names = prefs.mode === "names";
+  const folders = names && prefs.folders;
   const shownRequest = result?.request;
-  const rel = (p: string) => (shownRequest && p.startsWith(`${shownRequest.folder.replace(/\/+$/, "")}/`) ? p.slice(shownRequest.folder.replace(/\/+$/, "").length + 1) : p);
+  const root = shownRequest ? `${normalizeLocalPath(shownRequest.folder).replace(/\/+$/, "")}/` : "";
+  const relativePath = (path: string) => {
+    const normalized = normalizeLocalPath(path);
+    return normalized.startsWith(root) ? normalized.slice(root.length) : normalized;
+  };
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg">
       <div className="flex flex-none flex-col gap-2 border-b border-line bg-panel px-3 py-2.5">
-        <div className="flex items-center gap-2">
-          <div role="radiogroup" aria-label="Search in" className="flex flex-none rounded-md border border-line p-0.5 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <div role="group" aria-label="Search mode" className="flex flex-none rounded-md border border-line p-0.5 text-xs">
             {(["content", "names"] as const).map((m) => (
-              <button key={m} role="radio" aria-checked={prefs.mode === m} onClick={() => setPrefs({ mode: m })} className={clsx("rounded px-2 py-1", prefs.mode === m ? "bg-accent-bg text-text" : "text-muted hover:text-text")}>
-                {m === "content" ? "Contents" : "File names"}
+              <button key={m} aria-pressed={prefs.mode === m} onClick={() => setPrefs({ mode: m })} className={clsx("h-7 rounded px-2", prefs.mode === m ? "bg-accent-bg text-text" : "text-muted hover:text-text")}>
+                {m === "content" ? "File contents" : "File names"}
               </button>
             ))}
           </div>
-          <div ref={box} className="relative min-w-0 flex-1">
+          <div ref={searchBox} className="relative min-w-36 flex-1">
             <SearchIcon size={14} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted" />
             <TextInput
-              aria-label="Search for"
+              aria-label={folders ? "Folder name or pattern" : names ? "File name or pattern" : "Text in files"}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Escape") busy ? cancel() : setQuery("");
-                else if (e.key === "Enter") setRun((n) => n + 1);
+                else if (e.key === "Enter") searchAgain();
               }}
-              placeholder={names ? "Name, or a pattern like *.conf" : "Text to find in files"}
+              placeholder={folders ? "Name or pattern, e.g. config-*" : names ? "Name or pattern, e.g. *.conf" : "Text to find in files"}
               className="w-full pl-8"
               mono
             />
@@ -257,15 +285,19 @@ export function SearchView({ hostId, visible }: { hostId: string; visible: boole
           <Toggle label="Match case" on={prefs.caseSensitive} onClick={() => setPrefs({ caseSensitive: !prefs.caseSensitive })}>
             <CaseSensitive size={15} />
           </Toggle>
-          <Toggle label="Whole words" on={prefs.wholeWord && !names} disabled={names} onClick={() => setPrefs({ wholeWord: !prefs.wholeWord })}>
-            <WholeWord size={15} />
-          </Toggle>
-          <Toggle label="Regular expression (extended)" on={prefs.regex && !names} disabled={names} onClick={() => setPrefs({ regex: !prefs.regex })}>
-            <Regex size={15} />
-          </Toggle>
+          {!names && (
+            <>
+              <Toggle label="Whole words" on={prefs.wholeWord} onClick={() => setPrefs({ wholeWord: !prefs.wholeWord })}>
+                <WholeWord size={15} />
+              </Toggle>
+              <Toggle label="Regex" title="Regular expression (extended)" on={prefs.regex} onClick={() => setPrefs({ regex: !prefs.regex })}>
+                <Regex size={15} />
+              </Toggle>
+            </>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs">
-          <label className="flex min-w-[260px] flex-[2] items-center gap-1.5">
+          <label className="flex min-w-0 flex-[2_1_260px] items-center gap-1.5">
             <span className="flex-none text-muted">In folder</span>
             <TextInput aria-label="Folder to search in" value={folder} onChange={(e) => setFolder(e.target.value)} mono className="h-7 min-w-0 flex-1 text-xs" />
             {filesPath && filesPath !== folder && (
@@ -274,7 +306,7 @@ export function SearchView({ hostId, visible }: { hostId: string; visible: boole
               </button>
             )}
           </label>
-          <ListField label={names ? "Names" : "Files"} hint="*.php, *.env" value={prefs.include} onChange={(v) => setPrefs({ include: v })} disabled={names && prefs.folders} />
+          <ListField label="Include files" hint="*.php, *.env" value={prefs.include} onChange={(v) => setPrefs({ include: v })} disabled={names && prefs.folders} />
           <ListField label="Skip files" hint="*.min.js, *.log" value={prefs.exclude} onChange={(v) => setPrefs({ exclude: v })} disabled={names && prefs.folders} />
           <ListField label="Skip folders" hint="node_modules, .git" value={prefs.excludeDirs} onChange={(v) => setPrefs({ excludeDirs: v })} />
         </div>
@@ -296,29 +328,31 @@ export function SearchView({ hostId, visible }: { hostId: string; visible: boole
               ))}
             </Select>
           </label>
-          <span className="ml-auto flex items-center gap-2">
-            {busy ? (
-              <>
-                <Loader2 size={13} className="animate-spin" /> Searching…
-                <button onClick={cancel} className="text-accent hover:underline">
-                  Cancel
-                </button>
-              </>
-            ) : typeof request === "string" ? (
-              query.trim() && <span>{request}</span>
-            ) : (
-              result && <span>{summary(result.data, groups.length, names)}</span>
-            )}
-          </span>
         </div>
       </div>
 
-      {error && (
-        <div role="alert" className="flex items-start gap-2 border-b border-line bg-[#33232A] px-3 py-2 text-xs text-[#FFA8A8]">
-          <span className="min-w-0 flex-1 break-words">{error}</span>
-          <button aria-label="Dismiss" onClick={() => setError(null)} className="text-muted hover:text-text">
-            <X size={12} />
-          </button>
+      <div className="flex flex-none items-center gap-2 border-b border-line bg-panel px-3 py-1.5 text-xs text-muted">
+        {status?.kind === "running" && <Loader2 size={13} className="animate-spin motion-reduce:animate-none" aria-hidden />}
+        <span role="status" className="min-w-0 flex-1">
+          {typeof request === "string" ? (query.trim() ? request : names ? "Enter a name or file pattern to search" : "Enter text to search inside files")
+            : status?.kind === "waiting" ? "Waiting to search…"
+              : status?.kind === "running" ? "Searching…"
+                : status?.kind === "cancelled" ? "Search cancelled"
+                  : status?.kind === "failed" ? "Search failed"
+                    : result ? summary(result.data, groups.length, result.request) : null}
+        </span>
+        {busy && <button onClick={cancel} className="h-6 rounded px-2 text-accent hover:bg-panel2">Cancel</button>}
+        {status?.kind === "cancelled" && <button onClick={searchAgain} className="h-6 rounded px-2 text-accent hover:bg-panel2">Search again</button>}
+        {status?.kind === "failed" && <button onClick={searchAgain} className="h-6 rounded px-2 text-accent hover:bg-panel2">Retry</button>}
+      </div>
+      {(openError || status?.kind === "failed") && (
+        <div role="alert" className="flex items-start gap-2 border-b border-bad/30 bg-bad/10 px-3 py-2 text-xs text-bad">
+          <span className="min-w-0 flex-1 break-words">{openError ?? (status?.kind === "failed" ? status.message : "")}</span>
+          {openError && (
+            <button aria-label="Dismiss" onClick={() => setOpenError(null)} className="text-muted hover:text-text">
+              <X size={12} />
+            </button>
+          )}
         </div>
       )}
       {result && (result.data.truncated || result.data.timed_out || result.data.warning_count > 0) && (
@@ -328,7 +362,7 @@ export function SearchView({ hostId, visible }: { hostId: string; visible: boole
           {result.data.warning_count > 0 && (
             <details>
               <summary className="cursor-pointer">
-                <AlertTriangle size={11} className="mr-1 inline text-[#F7CB6A]" />
+                <AlertTriangle size={11} className="mr-1 inline text-warn" />
                 {result.data.warning_count} message{result.data.warning_count === 1 ? "" : "s"} (e.g. folders your login cannot read)
               </summary>
               {result.data.warnings.map((w, i) => (
@@ -341,39 +375,46 @@ export function SearchView({ hostId, visible }: { hostId: string; visible: boole
         </div>
       )}
 
-      <div role="list" aria-label="Search results" className="min-h-0 flex-1 overflow-auto py-1 font-mono text-xs">
-        {!result && !busy && <div className="p-4 font-sans text-muted">{local ? "Search files on this computer." : "Search files on this server."} Results open in the editor at the matching line.</div>}
-        {result && result.data.hits.length === 0 && !busy && <div className="p-4 font-sans text-muted">Nothing found.</div>}
+      <div role="list" aria-label="Search results" aria-busy={busy} className="min-h-0 flex-1 overflow-auto py-1 text-xs">
+        {!result && !status && !query.trim() && (
+          <div className="p-4 text-muted">{local ? "Search files on this computer." : "Search files on this server."} {names ? "Select a result to open it." : "Select a match to open the file at that line."}</div>
+        )}
+        {result && result.data.hits.length === 0 && <div className="p-4 text-muted">Try a different query, folder, or file filter.</div>}
         {result?.request.mode === "names"
           ? result.data.hits.map((h) => (
-              <button key={h.path} role="listitem" disabled={!visible} onClick={() => (result.request.folders ? showFolder(h.path) : void openHit(h))} title={h.path} className="flex h-7 w-full items-center gap-2 px-3 text-left hover:bg-panel2">
-                {result.request.folders ? <Folder size={13} className="flex-none text-accent" /> : <FileIcon size={13} className="flex-none text-muted" />}
-                <span className="truncate">{rel(h.path)}</span>
-              </button>
+              <div key={h.path} role="listitem">
+                <button disabled={!visible} onClick={() => (result.request.folders ? showFolder(h.path) : void openHit(h))} title={h.path} className="flex h-7 w-full items-center gap-2 px-3 text-left hover:bg-panel2 focus-visible:bg-panel2">
+                  {result.request.folders ? <Folder size={13} className="flex-none text-accent" /> : <FileIcon size={13} className="flex-none text-muted" />}
+                  <ResultPath path={h.path} relativePath={relativePath(h.path)} />
+                </button>
+              </div>
             ))
-          : groups.map(([path, hits]) => (
+          : result && groups.map(([path, hits]) => (
               <div key={path} role="listitem">
-                <div className="group/g flex h-7 items-center gap-1.5 px-2 hover:bg-panel2">
-                  <button aria-expanded={!collapsed[path]} onClick={() => setCollapsed((c) => ({ ...c, [path]: !c[path] }))} className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
-                    <ChevronRight size={12} className={clsx("flex-none text-muted", !collapsed[path] && "rotate-90")} />
+                <div className="flex items-center gap-1.5 border-b border-line bg-panel px-2">
+                  <button aria-expanded={!collapsed.has(path)} onClick={() => setCollapsed((current) => {
+                    const next = new Set(current);
+                    if (next.has(path)) next.delete(path);
+                    else next.add(path);
+                    return next;
+                  })} className="flex h-7 min-w-0 flex-1 items-center gap-1.5 text-left hover:text-accent">
+                    <ChevronRight size={12} className={clsx("flex-none text-muted", !collapsed.has(path) && "rotate-90")} />
                     <FileIcon size={13} className="flex-none text-muted" />
-                    <span className="truncate font-sans text-[13px] text-text" title={path}>
-                      {rel(path)}
-                    </span>
-                    <span className="flex-none rounded bg-panel2 px-1.5 font-sans text-[11px] text-muted">{hits.length}</span>
+                    <ResultPath path={path} relativePath={relativePath(path)} />
+                    <span className="ml-auto flex-none text-[11px] text-muted tabular-nums">{hits.length} {hits.length === 1 ? "match" : "matches"}</span>
                   </button>
-                  <button aria-label={`Show ${path} in Files`} disabled={!visible} title={visible ? "Show in Files" : "Reconnect to open this folder"} onClick={() => showFolder(path.slice(0, path.lastIndexOf("/")) || "/")} className="invisible flex-none text-muted group-hover/g:visible hover:text-text">
+                  <button aria-label={`Show ${path} in Files`} disabled={!visible} title="Show in Files" onClick={() => showFolder(parentPath(path))} className="grid h-6 w-6 flex-none place-items-center rounded text-muted hover:bg-panel2 hover:text-text">
                     <FolderOpen size={13} />
                   </button>
                 </div>
-                {!collapsed[path] &&
+                {!collapsed.has(path) &&
                   hits.map((h) => (
-                    <button key={`${h.line}`} disabled={!visible} onClick={() => void openHit(h)} className="flex w-full items-baseline gap-3 py-0.5 pr-3 pl-9 text-left hover:bg-panel2">
-                      <span className="w-10 flex-none text-right text-muted">{h.line}</span>
+                    <button key={`${h.line}`} aria-label={`Open ${fileName(h.path)} at line ${h.line}`} aria-description={h.text?.trim()} disabled={!visible} onClick={() => void openHit(h)} className="flex h-6 w-full items-center gap-3 pr-3 pl-6 text-left font-mono hover:bg-panel2 focus-visible:bg-panel2">
+                      <span title={`Line ${h.line}`} className="w-10 flex-none text-right text-muted tabular-nums">{h.line}</span>
                       <span className="min-w-0 flex-1 truncate whitespace-pre">
-                        {highlight(h.text ?? "", result!.request).map((part, i) =>
+                        {highlight(h.text ?? "", result.request).map((part, i) =>
                           part.hit ? (
-                            <mark key={i} className="rounded-sm bg-[#6A5828] text-[#FFE6A3]">
+                            <mark key={i} className="rounded-sm bg-warn/20 text-text">
                               {part.text}
                             </mark>
                           ) : (
@@ -390,23 +431,41 @@ export function SearchView({ hostId, visible }: { hostId: string; visible: boole
   );
 }
 
-function summary(d: SearchResult, files: number, names: boolean): string {
+function fileName(path: string): string {
+  const normalized = normalizeLocalPath(path).replace(/\/+$/, "");
+  return normalized.slice(normalized.lastIndexOf("/") + 1) || path;
+}
+
+function ResultPath({ path, relativePath }: { path: string; relativePath: string }) {
+  const name = fileName(path);
+  const folder = relativePath.slice(0, -name.length).replace(/\/$/, "");
+  return (
+    <span title={path} className="flex min-w-0 items-baseline gap-2">
+      <span className="truncate font-medium text-text">{name}</span>
+      {folder && <span className="min-w-0 truncate font-mono text-[11px] text-muted">{folder}</span>}
+    </span>
+  );
+}
+
+function summary(d: SearchResult, files: number, request: SearchRequest): string {
   const n = d.hits.length;
-  if (names) return `${n}${d.truncated ? "+" : ""} found`;
+  if (request.mode === "names") {
+    const noun = request.folders ? "folder" : "file";
+    return `${n}${d.truncated ? "+" : ""} ${noun}${n === 1 ? "" : "s"} found`;
+  }
   return `${n}${d.truncated ? "+" : ""} match${n === 1 ? "" : "es"} in ${files} file${files === 1 ? "" : "s"}`;
 }
 
-function Toggle({ label, on, disabled, onClick, children }: { label: string; on: boolean; disabled?: boolean; onClick: () => void; children: React.ReactNode }) {
+function Toggle({ label, title = label, on, onClick, children }: { label: string; title?: string; on: boolean; onClick: () => void; children: React.ReactNode }) {
   return (
     <button
-      aria-label={label}
       aria-pressed={on}
-      title={disabled ? `${label} (contents only)` : label}
-      disabled={disabled}
+      title={title}
       onClick={onClick}
-      className={clsx("grid h-8 w-8 flex-none place-items-center rounded-md border disabled:opacity-35", on ? "border-accent-line bg-accent-bg text-text" : "border-transparent text-muted hover:bg-panel2 hover:text-text")}
+      className={clsx("flex h-7 flex-none items-center gap-1.5 rounded-md border px-2 text-xs", on ? "border-accent-line bg-accent-bg text-text" : "border-transparent text-muted hover:bg-panel2 hover:text-text")}
     >
       {children}
+      {label}
     </button>
   );
 }

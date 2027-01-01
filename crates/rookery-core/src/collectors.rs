@@ -232,15 +232,12 @@ pub fn parse_services(out: &str) -> Result<Vec<crate::model::Service>, String> {
         .filter_map(|line| {
             let line = line.trim_start_matches(['●', '*', ' ']).trim();
             let mut it = line.split_whitespace();
-            let name = it.next()?;
-            if !name.ends_with(".service") {
-                return None;
-            }
+            let name = it.next()?.strip_suffix(".service")?;
             let load = it.next()?.to_string();
             let active = it.next()?.to_string();
             let sub = it.next()?.to_string();
             let description = it.collect::<Vec<_>>().join(" ");
-            Some(crate::model::Service { name: name.trim_end_matches(".service").to_string(), load, active, sub, description })
+            Some(crate::model::Service { name: name.to_string(), load, active, sub, description })
         })
         .collect();
     list.sort_by(|a, b| a.name.cmp(&b.name));
@@ -452,6 +449,13 @@ mod docker_tests {
         assert_eq!(s.cpu_pct, 8.2);
         assert_eq!(s.mem_usage, "412MiB / 7.6GiB");
         assert!(parse_docker_stats_line("garbage").is_none());
+    }
+
+    #[test]
+    fn preserves_service_suffix_in_unit_stem() {
+        let units = parse_services("worker.service loaded active running A\nworker.service.service loaded active running B").unwrap();
+        assert_eq!(units[0].name, "worker");
+        assert_eq!(units[1].name, "worker.service");
     }
 
     #[test]
