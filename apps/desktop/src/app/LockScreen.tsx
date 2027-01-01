@@ -51,8 +51,7 @@ export function LockScreen() {
             disabledPin={status.pin_disabled}
             onDone={(s) => {
               setStatus(s);
-              if (!s.pin_set) setMode("set-pin");
-              else if (s.pin_disabled) setMode("reset-pin");
+              if (s.pin_disabled) setMode("reset-pin");
             }}
             onUsePin={status.pin_set && !status.pin_disabled ? () => setMode("pin") : undefined}
             onReset={status.pin_set ? () => setMode("reset-pin") : undefined}
@@ -117,14 +116,14 @@ function SetPin({ onDone, onSkip }: { onDone: (s: Awaited<ReturnType<typeof api.
   };
   return (
     <form onSubmit={save} className="flex w-full flex-col gap-3">
-      <Title title="Set a quick PIN" sub="4–6 digits to unlock this device. It never leaves this computer." />
+      <Title title="Set a quick PIN" sub="Optional. Use 4–6 digits on this device or set a PIN later in Settings → Security." />
       <PinField value={pin} onChange={setPin} maxLength={6} />
       {err && <span className="text-center text-prod-fg">{err}</span>}
       <Button variant="primary" className="h-10" disabled={pin.length < 4}>
         Save PIN
       </Button>
       <Button type="button" variant="ghost" onClick={onSkip}>
-        Skip for now
+        Use master password only
       </Button>
     </form>
   );

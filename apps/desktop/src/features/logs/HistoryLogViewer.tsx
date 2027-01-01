@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { api, asCoreError } from "../../ipc/api";
-import { useLogs } from "../../stores/logs";
+import { Info, Pause, Play } from "lucide-react";
+import { streamKey, useLogs } from "../../stores/logs";
 import { LogViewer, type Props } from "./LogViewer";
 import { dateInputValue, fileHistoryInRange, HISTORY_LINES, yesterdayRange } from "./history";
 
-type HistoryProps = Props & { hostId: string; source: "docker" | "file"; target: string; visible: boolean };
+type HistoryProps = Props & { hostId: string; source: "docker" | "file"; target: string; visible: boolean; tools?: React.ReactNode };
 
-export function HistoryLogViewer({ hostId, source, target, visible, ...viewer }: HistoryProps) {
+export function HistoryLogViewer({ hostId, source, target, visible, tools, ...viewer }: HistoryProps) {
   const [range, setRange] = useState<"live" | "yesterday" | "custom">("live");
   const initial = yesterdayRange();
   const [since, setSince] = useState(() => dateInputValue(initial.since));
@@ -18,6 +19,19 @@ export function HistoryLogViewer({ hostId, source, target, visible, ...viewer }:
   const active = useRef(visible);
   active.current = visible;
   const stream = `${source}:${target}`;
+
+  const paused = useLogs((s) => !!s.paused[streamKey(hostId, stream)]);
+  const [pausedFile, setPausedFile] = useState<Pick<Props, "lines" | "dropped"> | null>(null);
+  const [showLimits, setShowLimits] = useState(false);
+
+  const togglePause = () => {
+    if (source === "file") {
+      // File tails have no resume cursor. Keep collecting into the bounded buffer.
+      setPausedFile(pausedFile ? null : { lines: viewer.lines, dropped: viewer.dropped });
+    } else {
+      useLogs.getState().setPaused(hostId, stream, !paused);
+    }
+  };
 
   useEffect(() => () => { generation.current++; useLogs.getState().setPaused(hostId, stream, false); }, [hostId, stream]);
   useEffect(() => { if (!visible) { generation.current++; setBusy(false); } }, [visible]);
@@ -58,7 +72,7 @@ export function HistoryLogViewer({ hostId, source, target, visible, ...viewer }:
     }
   };
 
-  return <div className="flex h-full min-h-0 flex-col bg-term">
+  const controls = <>
     <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-3 py-1.5 text-xs">
       <select aria-label="Log period" disabled={!visible} className="rounded border border-line bg-bg px-2 py-1" value={range} onChange={(event) => {
         const next = event.target.value as typeof range;
@@ -68,6 +82,7 @@ export function HistoryLogViewer({ hostId, source, target, visible, ...viewer }:
         setStatus(null);
         setBusy(false);
         setRange(next);
+        setPausedFile(null);
         useLogs.getState().setPaused(hostId, stream, true);
         if (next === "yesterday") {
           const dates = yesterdayRange();
@@ -83,14 +98,33 @@ export function HistoryLogViewer({ hostId, source, target, visible, ...viewer }:
         <input aria-label="Logs until" type="datetime-local" disabled={!visible} value={until} onChange={(e) => changeDate(e.target.value, "until")} className="rounded border border-line bg-bg px-1 py-1" />
         <button disabled={busy || !visible} className="rounded border border-line px-2 py-1" onClick={() => void load(new Date(since), new Date(until))}>Load</button>
       </>}
-      {range !== "live" && <button className="ml-auto text-accent" onClick={latest}>Latest / follow</button>}
+      {range === "live" && (!viewer.ended || pausedFile) && (
+        <button type="button" disabled={!visible} className="inline-flex items-center gap-1 rounded border border-line px-2 py-1 hover:bg-panel2"
+          onClick={togglePause}>
+          {paused || pausedFile ? <><Play size={12} /> Resume</> : <><Pause size={12} /> Pause</>}
+        </button>
+      )}
+      {range !== "live" && <button className="text-accent" onClick={latest}>Latest / follow</button>}
+      <button type="button" title="Log history limits" aria-label="Log history limits" aria-expanded={showLimits}
+        className="ml-auto grid size-6 place-items-center rounded text-muted hover:bg-panel2 hover:text-text" onClick={() => setShowLimits(!showLimits)}>
+        <Info size={14} />
+      </button>
     </div>
-    <div className="px-3 py-1 text-[11px] text-muted">
-      {range === "live" ? "Starts / resumes with up to 500 Docker lines or 200 file lines; keeps 5,000 lines / 4 MiB locally. Gaps may be omitted." : `Partial history: at most ${HISTORY_LINES.toLocaleString()} lines${source === "file" ? " from up to 20,000 lines in the final 2 MiB of this file; ISO / YYYY-MM-DD timestamps only" : " in this period"}. No rotated files scanned. Local time selection.`}
-      {busy ? " Loading…" : status ? ` ${status}` : ""}
-    </div>
-    <div className="min-h-0 flex-1">
-      <LogViewer {...viewer} lines={range === "live" ? viewer.lines : history} live={range === "live" && visible && viewer.live} ended={range === "live" ? viewer.ended : null} dropped={range === "live" ? viewer.dropped : 0} onClear={range === "live" ? viewer.onClear : () => setHistory([])} />
-    </div>
-  </div>;
+    {showLimits && <div className="border-b border-line bg-panel px-3 py-1.5 text-xs text-muted">
+      {range === "live" ? <>
+        {source === "docker" ? "Starts or resumes with up to 500 Docker lines." : "Starts with up to 200 file lines. Pause freezes the view while the file stays open."} Keeps 5,000 lines or 4 MiB locally. Gaps may be omitted.
+      </> : `Partial history up to ${HISTORY_LINES.toLocaleString()} lines${source === "file" ? " from up to 20,000 lines in the final 2 MiB of this file. ISO or YYYY-MM-DD timestamps only" : " in this period"}. No rotated files scanned. Times are local.`}
+    </div>}
+    {(busy || status) && <div role="status" className="px-3 py-1 text-xs text-muted">{busy ? "Loading…" : status}</div>}
+    {tools}
+  </>;
+  return <LogViewer {...viewer} controls={controls} historical={range !== "live"}
+    lines={range === "live" ? (pausedFile ?? viewer).lines : history}
+    live={range === "live" && !paused && !pausedFile && visible && viewer.live}
+    ended={range === "live" ? viewer.ended : null}
+    dropped={range === "live" ? (pausedFile ?? viewer).dropped : 0}
+    onClear={range === "live" ? viewer.onClear && (() => {
+      if (pausedFile) setPausedFile({ lines: [], dropped: 0 });
+      viewer.onClear?.();
+    }) : () => { setHistory([]); setStatus(null); }} />;
 }

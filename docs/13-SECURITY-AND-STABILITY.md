@@ -380,9 +380,22 @@ Native macOS screenshots cover the Files view, transfer history and compact term
 
 All 539 desktop, 534 default core and four Tauri tests passed. Of 27 opt-in core checks, the three live file tests above and five terminal recovery tests ran separately and passed. The passwordless SSH integration test, two archive tests, IPC binding comparison, typecheck, production frontend build and whitespace checks passed. Vite still warns about large chunks.
 
+### M5 — Git and Docker complete locally
+
+Git groups repository, branch, upstream counts and remote actions in a compact toolbar. Changes and Stashes share the sidebar and keep the current diff open. File history, blame, editing, staging, draft protection and confirmations remain available.
+
+Docker adds status filters, collapsible Compose groups, sortable and resizable columns, visible exit codes and labeled actions. Logs open on the right with Expand, Restore, Close and Escape. The default widths fit Memory beside the log panel at 1440 px. Image selection and transfer controls adapt to available space. Explicit log severity takes precedence over message wording.
+
+Optional PIN setup is offered when creating a vault. Previously the decision to skip setup lasted only for the session. Existing master-only vaults now open after authentication without another setup prompt. Settings → Security still offers Set PIN. A real lock requires authentication and disabled PIN recovery remains available.
+
+Native macOS checks used an isolated Tauri development profile. Master-only setup, lock, unlock and application restart passed. For live screenshots a temporary Vite fixture simulated foreground focus because automation put the window in the background. Git ran over loopback SSH against a disposable repository with staged and unstaged edits, a stash and a bare remote. Fetch, diff, history, blame and stash navigation passed. Local Docker checks covered real container stats, filtering, a failed exit, log pause and resume, severity filters, expand and restore, Escape, Close and image selection.
+
+Independent review caught file-tail replay on resume and missing exit codes. Both fixes passed re-review. Pausing a file now freezes the displayed snapshot while the bounded buffer continues collecting. Over SSH, three lines stayed at three after resume, then one append during pause appeared exactly once.
+
+All 561 desktop tests, typecheck, production frontend build and whitespace checks passed. The existing native test binary passed 184 focused core tests and five SSH recovery tests. The timing benchmark and disposable native keychain test were skipped. No personal keychain was tested. Vite still warns about large chunks. Cross-platform UI verification remains in M9.
+
 ### Remaining milestones — Not started
 
-- **M5** — Git and Docker, including right-side container logs.
 - **M6** — SQL tables, filters and error recovery.
 - **M7** — Editor, search, services, processes and logs.
 - **M8** — Server login, saved identities and key selection.

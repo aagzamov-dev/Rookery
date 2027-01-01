@@ -5,8 +5,9 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { DockerImage } from "../../ipc/bindings/DockerImage";
 import type { Host } from "../../ipc/bindings/Host";
 import type { ImageImportJob } from "../../ipc/bindings/ImageImportJob";
+import type { ImageExportJob } from "../../ipc/bindings/ImageExportJob";
 
-const ipc = vi.hoisted(() => ({ open: vi.fn(), inspect: vi.fn(), check: vi.fn(), start: vi.fn(), cancel: vi.fn(), images: vi.fn(), sudoState: vi.fn(), sudoSet: vi.fn() }));
+const ipc = vi.hoisted(() => ({ open: vi.fn(), inspect: vi.fn(), check: vi.fn(), start: vi.fn(), cancel: vi.fn(), exportCancel: vi.fn(), images: vi.fn(), sudoState: vi.fn(), sudoSet: vi.fn() }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: ipc.open, save: vi.fn() }));
 vi.mock("../../ipc/api", () => ({
   api: {
@@ -14,6 +15,7 @@ vi.mock("../../ipc/api", () => ({
     dockerImageImportCheck: ipc.check,
     dockerImagesImport: ipc.start,
     dockerImagesImportCancel: ipc.cancel,
+    dockerImagesExportCancel: ipc.exportCancel,
     dockerImages: ipc.images,
     sudoState: ipc.sudoState,
     sudoSet: ipc.sudoSet,
@@ -22,7 +24,7 @@ vi.mock("../../ipc/api", () => ({
 }));
 
 import { useDialogs } from "../../stores/dialogs";
-import { useDockerImages, useImageImports } from "../../stores/docker";
+import { useDockerImages, useImageExports, useImageImports } from "../../stores/docker";
 import { useHosts } from "../../stores/hosts";
 import { useSessions } from "../../stores/sessions";
 import { DialogHost } from "../../ui/DialogHost";
@@ -74,6 +76,7 @@ beforeEach(() => {
   ipc.check.mockReset().mockResolvedValue({ space: { problem: null, warning: null, upload_dir: "/var/tmp" }, images: [used, unused] });
   ipc.start.mockReset().mockResolvedValue("job");
   ipc.cancel.mockReset().mockResolvedValue(undefined);
+  ipc.exportCancel.mockReset().mockResolvedValue(undefined);
   ipc.images.mockReset().mockResolvedValue([used, unused]);
   ipc.sudoState.mockReset().mockResolvedValue({ enabled: false, has_password: false, error: null });
   ipc.sudoSet.mockReset().mockResolvedValue({ enabled: true, has_password: true, error: null });
@@ -81,6 +84,7 @@ beforeEach(() => {
   useSessions.setState({ byHost: { [host.id]: { host_id: host.id, state: "connected", latency_ms: 1, error: null, leases: 1 } } });
   useDialogs.setState({ current: null, queue: [] });
   useDockerImages.setState({ byHost: { [host.id]: { images: [used, unused], error: null, at: 1, loading: false } } });
+  useImageExports.setState({ jobs: {} });
   useImageImports.setState({ jobs: {}, recent: {} });
 });
 
@@ -171,6 +175,27 @@ it("keeps cached images browsable offline and refreshes them after reconnect", a
   await render();
   expect(ipc.images).toHaveBeenCalledWith(host.id);
   expect(findButton("Import…")?.disabled).toBe(false);
+});
+
+it("shows a visible refresh label and reloads the image inventory", async () => {
+  await render();
+  expect(findButton("Refresh images")?.textContent).toContain("Refresh");
+  await click("Refresh images");
+  expect(ipc.images).toHaveBeenCalledWith(host.id);
+});
+
+it("exposes image export progress and preserves cancellation", async () => {
+  const job: ImageExportJob = {
+    id: "export-job", host_id: host.id, path: "/tmp/export.tar", state: "running",
+    total: 1, current: used.reference, bytes: 100, expected_bytes: 200, file_bytes: 0,
+    gzip: false, error: null,
+  };
+  useImageExports.setState({ jobs: { [job.id]: job } });
+  await render();
+  const progress = element.querySelector('[role="progressbar"][aria-label="Image download"]');
+  expect(progress?.getAttribute("aria-valuenow")).toBe("50");
+  await click("Cancel");
+  expect(ipc.exportCancel).toHaveBeenCalledWith(job.id);
 });
 
 it("does not attribute matching tags from another daemon to an unconfirmed load", async () => {

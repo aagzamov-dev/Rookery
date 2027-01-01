@@ -13,6 +13,7 @@ const ipc = vi.hoisted(() => ({ status: vi.fn(), diff: vi.fn(), action: vi.fn(),
 vi.mock("../../ipc/api", () => ({ api: { gitStatus: ipc.status, gitDiff: ipc.diff, gitAction: ipc.action, editorOpen: ipc.open, editorSave: ipc.save, settingGet: ipc.settings, settingSet: async () => {}, gitDiscover: ipc.discover }, asCoreError: (cause: unknown) => ({ message: cause instanceof Error ? cause.message : String(cause) }) }));
 vi.mock("../editor/languages", () => ({ supportFor: async () => [] }));
 import { GitView } from "./GitView";
+import { useGitHistory } from "./history";
 import { DialogHost } from "../../ui/DialogHost";
 import { useDialogs } from "../../stores/dialogs";
 import { GIT_FRESH_MS, gitKey, useGit } from "../../stores/git";
@@ -66,6 +67,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   forgetHost("host");
+  useGitHistory.getState().close();
   container.remove();
   document.querySelectorAll('[role="dialog"]').forEach((element) => element.remove());
   vi.unstubAllGlobals();
@@ -236,12 +238,46 @@ it("folder discard of many files needs the folder name typed", async () => {
   expect(ipc.action).not.toHaveBeenCalled();
 });
 
-it("offers only Apply for an existing stash and sends the selected object ID", async () => {
+it("shows branch divergence in words and dispatches each sync action", async () => {
+  current.ahead = 2;
+  current.behind = 3;
+  await render();
+  expect(container.textContent).toContain("2 ahead");
+  expect(container.textContent).toContain("3 behind");
+  await click("Fetch");
+  await click("Pull");
+  await click("Push");
+  expect(ipc.action.mock.calls).toEqual([
+    ["host", "/repo", { kind: "fetch" }, false],
+    ["host", "/repo", { kind: "pull" }, false],
+    ["host", "/repo", { kind: "push", remote: null }, false],
+  ]);
+});
+
+it("opens history and blame for the selected file", async () => {
+  await render();
+  await click("Open changes diff src/app.ts");
+  await click("History");
+  expect(useGitHistory.getState().target).toEqual({ hostId: "host", root: "/repo", path: "src/app.ts", tab: "history" });
+  await click("Blame");
+  expect(useGitHistory.getState().target?.tab).toBe("blame");
+});
+
+it("switches between changes and stashes, and applies the selected stash by object ID", async () => {
   const entry = { reference: "stash@{1}", oid: "a".repeat(40), subject: "local edits" };
   current.stashes = [entry];
   await render();
-  const panel = button("Stash changes").closest("details")!;
+  await click("Open changes diff src/app.ts");
+  const diff = rightEditor();
+  await click("Stashes 1");
+  expect(button("Stashes 1").getAttribute("aria-pressed")).toBe("true");
+  const panel = container.querySelector<HTMLElement>('section[aria-label="Stashes"]')!;
+  expect(panel.hidden).toBe(false);
   expect(Array.from(panel.querySelectorAll("button"), (item) => item.textContent?.trim())).toEqual(["Stash changes", "Apply"]);
+  await click("Changes");
+  expect(panel.hidden).toBe(true);
+  expect(rightEditor()).toBe(diff);
+  await click("Stashes 1");
   await click("Apply", panel);
   expect(ipc.action).toHaveBeenCalledExactlyOnceWith("host", "/repo",
     { kind: "stash_apply", reference: entry.reference, oid: entry.oid }, expect.any(Boolean));

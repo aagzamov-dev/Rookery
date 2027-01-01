@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { LOG_BYTES, LOG_LINE_CHARS, streamKey, useLogs } from "./logs";
+import { levelOf, LOG_BYTES, LOG_LINE_CHARS, streamKey, useLogs } from "./logs";
 const host = "log-test";
 const stream = "docker:c";
 const line = "2026-10-25T10:00:00.000000001Z message";
@@ -23,4 +23,17 @@ describe("log stream recovery", () => {
     expect(current().dropped).toBeGreaterThan(0);
     expect(current().lines[0]).toContain("[line truncated]");
   });
+});
+
+describe("log severity", () => {
+  it.each([
+    ["2026-12-06T01:00:00Z 2026-12-06T01:00:00Z WARN request failed", "warn"],
+    ['{"message":"error in upstream","level":"warning"}', "warn"],
+    ["time=12:00 level=info msg=\"last error cleared\"", "info"],
+    ["[INFO] 0 failed requests", "info"],
+    ["ERROR warning could not be recorded", "error"],
+    ["Traceback (most recent call last)", "error"],
+    ["request failed", "error"],
+    ["No severity reported", null],
+  ])("reads %s", (line, expected) => expect(levelOf(line)).toBe(expected));
 });

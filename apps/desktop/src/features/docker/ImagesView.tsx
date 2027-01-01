@@ -9,6 +9,7 @@ import { askChoice, askConfirm } from "../../stores/dialogs";
 import { useDockerImages, useDockerSudo, useImageImports } from "../../stores/docker";
 import { useHosts } from "../../stores/hosts";
 import { useSessions } from "../../stores/sessions";
+import { Button, IconButton } from "../../ui/primitives";
 import { COMPUTER_ID } from "../local/target";
 import { shellQuote } from "../files/quote";
 import { ImageExportStatus, ImageImportStatus, SudoButton, SudoDialog } from "./DockerTools";
@@ -38,14 +39,14 @@ export type DockerTab = "containers" | "images";
 /** "Containers | Images" switch in the Docker header. */
 export function DockerTabs({ value, onChange }: { value: DockerTab; onChange: (tab: DockerTab) => void }) {
   return (
-    <div role="tablist" aria-label="Docker" className="flex h-7 items-center rounded-md border border-line bg-bg p-0.5">
+    <div role="tablist" aria-label="Docker" className="flex items-center rounded-md border border-line bg-bg p-0.5">
       {(["containers", "images"] as const).map((t) => (
         <button
           key={t}
           role="tab"
           aria-selected={value === t}
           onClick={() => onChange(t)}
-          className={clsx("h-6 rounded px-2.5 text-xs font-semibold", value === t ? "bg-accent-bg text-text" : "text-muted hover:text-text")}
+          className={clsx("density-control min-h-7 rounded px-2 text-xs font-medium", value === t ? "bg-accent-bg text-text" : "text-muted hover:text-text")}
         >
           {t === "containers" ? "Containers" : "Images"}
         </button>
@@ -54,7 +55,8 @@ export function DockerTabs({ value, onChange }: { value: DockerTab; onChange: (t
   );
 }
 
-const COLS = "grid-cols-[20px_minmax(0,1.8fr)_104px_84px_116px_72px]";
+const COLS = "grid-cols-[1rem_minmax(0,1fr)_4rem_4rem] @min-[640px]:grid-cols-[1rem_minmax(0,1fr)_6rem_4rem_6rem_4rem]";
+const ACTION = "h-8 shrink-0 px-2 text-xs";
 /** Most images in one download (the core enforces the same limit). */
 const DOWNLOAD_MAX = 100;
 const USAGE_FILTERS = [
@@ -351,8 +353,8 @@ export function ImagesView({ hostId, visible: active = true, disconnected = fals
             {rows.length > 0 ? (
               <ul aria-label="Image tags in the archive" tabIndex={0} className="m-0 max-h-52 list-none divide-y divide-line overflow-auto rounded-md border border-line p-0">
                 {rows.map(({ tag, status }) => (
-                  <li key={tag} className="flex items-start justify-between gap-3 px-3 py-2 text-xs">
-                    <span className="min-w-0 break-all font-mono text-text">{tag}</span>
+                  <li key={tag} className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1 px-3 py-2 text-xs">
+                    <span className="min-w-0 flex-[1_1_12rem] [overflow-wrap:anywhere] font-mono text-text">{tag}</span>
                     <span className={clsx("shrink-0", status === "replaces" ? "text-warn" : "text-muted")}>{ARCHIVE_STATUS[status]}</span>
                   </li>
                 ))}
@@ -398,58 +400,59 @@ export function ImagesView({ hostId, visible: active = true, disconnected = fals
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3 bg-bg p-3">
-      <section aria-label="Images" className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-panel">
-        <div className="flex flex-wrap items-center gap-2.5 border-b border-line px-3.5 py-2.5">
+      <section aria-label="Images" className="@container flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-panel">
+        <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
           <DockerTabs value="images" onChange={onTab} />
           {d?.at && !failedFirst && (
-            <span className="text-xs text-muted">
+            <span className="text-xs tabular-nums text-muted">
               {images.length} {images.length === 1 ? "image" : "images"} · {formatBytes(totalSize(images))}
             </span>
           )}
-          <div role="group" aria-label="Image usage" className="flex h-7 items-center rounded-md border border-line bg-bg p-0.5">
+        </div>
+        <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
+          <label className="density-control flex h-8 min-w-0 flex-[1_1_9rem] items-center gap-2 rounded-md border border-line bg-bg px-2 text-muted focus-within:border-accent-line">
+            <Search size={12} className="shrink-0" />
+            <input aria-label="Filter images" placeholder="Filter images" value={q} onChange={(e) => setQ(e.target.value)} className="min-w-0 flex-1 bg-transparent text-xs text-text" />
+          </label>
+          <div role="group" aria-label="Image usage" className="flex items-center rounded-md border border-line bg-bg p-0.5">
             {USAGE_FILTERS.map(({ value, label }) => (
-              <button key={value} aria-pressed={usage === value} onClick={() => setUsage(value)} className={clsx("h-6 rounded px-2.5 text-xs", usage === value ? "bg-accent-bg text-text" : "text-muted hover:text-text")}>
+              <button key={value} aria-pressed={usage === value} onClick={() => setUsage(value)} className={clsx("density-control min-h-7 rounded px-2 text-xs", usage === value ? "bg-accent-bg text-text" : "text-muted hover:text-text")}>
                 {label}
               </button>
             ))}
           </div>
-          {d?.error && !failedFirst && (
-            <span className="text-xs text-[#F7CB6A]">
-              {d.error}
-              {sudoLink && <> · {sudoLink}</>}
-            </span>
-          )}
-          <label className="ml-auto flex h-7 items-center gap-1.5 rounded-md border border-line bg-bg px-2 text-muted">
-            <Search size={12} />
-            <input aria-label="Filter images" placeholder="Filter" value={q} onChange={(e) => setQ(e.target.value)} className="w-32 bg-transparent text-xs text-text outline-none" />
-          </label>
-          <button
+          <Button
             aria-label="Refresh images"
-            title="Refresh images"
             onClick={reload}
             disabled={disconnected || !d || d.loading || !!busy}
-            className="grid h-7 w-7 place-items-center rounded-md border border-line text-muted hover:text-text disabled:opacity-50"
+            className={ACTION}
           >
-            {d?.loading ? <Loader2 size={12} className="animate-spin" /> : <RotateCw size={12} />}
-          </button>
-          <button
+            {d?.loading ? <Loader2 size={12} className="animate-spin" /> : <RotateCw size={12} />} Refresh
+          </Button>
+          <Button
             onClick={() => void importFile()}
             disabled={disconnected || !!busy || importing}
             title={importing ? "An import to this server is still running" : "Load images from a .tar or .tar.gz file made with docker save"}
-            className="flex h-7 items-center gap-1.5 rounded-md border border-line px-2 text-xs text-muted hover:text-text disabled:opacity-50"
+            className={ACTION}
           >
             {busy === "import" ? <Loader2 size={12} className="animate-spin" /> : <Upload size={12} />} Import…
-          </button>
-          <button
+          </Button>
+          <Button
             onClick={() => void cleanUp()}
             disabled={disconnected || !d?.at || failedFirst || !!busy}
             title="Remove dangling or all unused images"
-            className="flex h-7 items-center gap-1.5 rounded-md border border-line px-2 text-xs text-muted hover:text-text disabled:opacity-50"
+            className={ACTION}
           >
             {busy === "prune" ? <Loader2 size={12} className="animate-spin" /> : <Eraser size={12} />} Clean up…
-          </button>
+          </Button>
           {remote && <SudoButton hostId={hostId} onOpen={() => setDialog("sudo")} disabled={disconnected} />}
         </div>
+        {d?.error && !failedFirst && (
+          <div role="status" className="border-b border-line px-3 py-2 text-xs [overflow-wrap:anywhere] text-warn">
+            {d.error}
+            {sudoLink && <> · {sudoLink}</>}
+          </div>
+        )}
         <ImageExportStatus hostId={hostId} />
         <ImageImportStatus hostId={hostId} disconnected={disconnected} onViewImages={viewImported} onReviewImport={!busy && !importing ? (path) => void importFile(undefined, path) : undefined} />
         {disconnected && <p className="m-0 border-b border-line px-3.5 py-2 text-xs text-warn">Server disconnected. Cached images may be out of date. Reconnect to use Docker actions.</p>}
@@ -460,54 +463,48 @@ export function ImagesView({ hostId, visible: active = true, disconnected = fals
           </div>
         )}
         {!busy && pendingPreview && (
-          <div className="flex items-center gap-3 border-b border-line bg-panel2 px-3.5 py-2 text-xs">
-            <span className="min-w-0 flex-1 truncate" title={pendingPreview.path}>
+          <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel2 px-3 py-2 text-xs">
+            <span className="min-w-0 flex-[1_1_12rem] [overflow-wrap:anywhere]" title={pendingPreview.path}>
               {pendingPreview.path.split(/[\\/]/).pop()} · {formatBytes(pendingPreview.result.info.file_bytes)} · {pendingPreview.result.info.tags.length} tags
             </span>
-            <button className="shrink-0 text-accent disabled:opacity-50" disabled={disconnected} onClick={() => void importFile(pendingPreview)}>
+            <Button className={ACTION} disabled={disconnected} onClick={() => void importFile(pendingPreview)}>
               {remote ? "Retry server check" : "Retry Docker check"}
-            </button>
-            <button aria-label="Dismiss archive preview" className="text-muted hover:text-text" onClick={() => setPendingPreview(null)}><X size={12} /></button>
+            </Button>
+            <IconButton label="Dismiss archive preview" onClick={() => setPendingPreview(null)}><X size={12} /></IconButton>
           </div>
         )}
         {picked.length > 0 && (
-          <div className="flex items-center gap-2 border-b border-line bg-panel2 px-3.5 py-1.5 text-xs">
-            <span className="text-muted">
+          <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel2 px-3 py-2 text-xs">
+            <span className="text-muted tabular-nums">
               {picked.length} selected · {formatBytes(totalSize(picked))}
             </span>
-            <button className="text-accent" onClick={() => setSel(new Set())}>
-              Clear
-            </button>
-            <span className="ml-auto flex items-center gap-2">
-              <button
+            <Button variant="ghost" className={ACTION} onClick={() => setSel(new Set())}>Clear selection</Button>
+            <div className="ml-auto flex flex-wrap items-center gap-2">
+              <Button
                 onClick={() => void download()}
                 disabled={disconnected || !!busy}
-                className="flex h-7 items-center gap-1.5 rounded-md border border-line px-2 text-xs text-muted hover:text-text disabled:opacity-50"
+                className={ACTION}
               >
                 {busy === "download" ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />} Download ({picked.length})
-              </button>
-              <button
+              </Button>
+              <Button
                 onClick={() => void remove()}
                 disabled={disconnected || !!busy}
-                className="flex h-7 items-center gap-1.5 rounded-md border border-[#5A2D33] px-2 text-xs text-[#FFA8A8] hover:bg-[#33232A] disabled:opacity-50"
+                className={clsx(ACTION, "text-bad")}
               >
                 {busy === "delete" ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />} Delete ({picked.length})
-              </button>
-            </span>
+              </Button>
+            </div>
           </div>
         )}
-        {err && <div className="flex items-start gap-2 border-b border-[#5A2D33] bg-[#33232A] px-3.5 py-2 text-xs text-[#FFA8A8]">
-          <span className="min-w-0 flex-1 whitespace-pre-line break-words">{err}</span>
-          <button aria-label="Dismiss" onClick={() => setErr(null)} className="flex-none text-[#FFA8A8]">
-            <X size={12} />
-          </button>
+        {err && <div className="flex items-center gap-2 border-b border-line bg-panel2 px-3 py-2 text-xs">
+          <span role="alert" className="min-w-0 flex-1 whitespace-pre-line [overflow-wrap:anywhere] text-bad">{err}</span>
+          <IconButton label="Dismiss error" onClick={() => setErr(null)}><X size={12} /></IconButton>
         </div>}
         {note && (
-          <div className="flex items-center gap-2 border-b border-line bg-panel2 px-3.5 py-1.5 text-xs">
-            <span className="min-w-0 flex-1 truncate">{note}</span>
-            <button aria-label="Dismiss" onClick={() => setNote(null)} className="text-muted hover:text-text">
-              <X size={12} />
-            </button>
+          <div className="flex items-center gap-2 border-b border-line bg-panel2 px-3 py-2 text-xs">
+            <span role="status" className="min-w-0 flex-1 [overflow-wrap:anywhere]">{note}</span>
+            <IconButton label="Dismiss message" onClick={() => setNote(null)}><X size={12} /></IconButton>
           </div>
         )}
 
@@ -537,9 +534,9 @@ export function ImagesView({ hostId, visible: active = true, disconnected = fals
             </div>
           </div>
         ) : (
-          <div ref={imageList} tabIndex={-1} aria-label="Docker images" className="min-h-0 flex-1 overflow-auto">
-            <div className="min-w-[640px]">
-              <div className={clsx("grid items-center gap-x-3 px-3.5 py-2 text-[11px] tracking-wider text-muted uppercase", COLS)}>
+          <div ref={imageList} tabIndex={-1} aria-label="Docker images" className="min-h-0 flex-1 overflow-auto focus-visible:outline-offset-[-2px]">
+            <div>
+              <div className={clsx("grid items-center gap-x-2 border-b border-line bg-panel2 px-3 py-2 text-xs text-muted", COLS)}>
                 <input
                   ref={selectAll}
                   type="checkbox"
@@ -548,12 +545,13 @@ export function ImagesView({ hostId, visible: active = true, disconnected = fals
                   checked={allShown}
                   disabled={shown.length === 0}
                   onChange={toggleAll}
+                  className="size-4 accent-accent"
                 />
                 <span>Image</span>
-                <span>ID</span>
+                <span className="hidden @min-[640px]:block">ID</span>
                 <span className="text-right">Size</span>
-                <span>Created</span>
-                <span>Use</span>
+                <span className="hidden @min-[640px]:block">Created</span>
+                <span className="min-w-14">Use</span>
               </div>
               {shown.map((i) => {
                 const key = imageKey(i);
@@ -562,20 +560,14 @@ export function ImagesView({ hostId, visible: active = true, disconnected = fals
                   <div
                     key={key}
                     onClick={() => toggle(key)}
-                    className={clsx("grid h-[42px] cursor-pointer items-center gap-x-3 border-b border-[#303A4E] px-3.5", COLS, on ? "bg-[#26385A]" : "hover:bg-panel2")}
+                    className={clsx("grid min-h-10 cursor-pointer items-center gap-x-2 gap-y-1 border-b border-line px-3 py-2 focus-within:bg-panel2", COLS, on ? "bg-accent-bg focus-within:bg-accent-bg" : "hover:bg-panel2")}
                   >
-                    <input type="checkbox" aria-label={`Select ${i.reference}`} checked={on} onChange={() => toggle(key)} onClick={(e) => e.stopPropagation()} />
-                    <span className={clsx("truncate", isUntagged(i) ? "text-muted" : "font-medium")} title={isUntagged(i) ? (i.repository !== "<none>" ? `${i.repository} (no tag)` : "untagged") : imageName(i)}>
+                    <input type="checkbox" aria-label={`Select ${i.reference}`} checked={on} onChange={() => toggle(key)} onClick={(e) => e.stopPropagation()} className="size-4 accent-accent" />
+                    <span className={clsx("min-w-0 text-xs [overflow-wrap:anywhere]", isUntagged(i) ? "text-muted" : "font-medium")} title={isUntagged(i) ? (i.repository !== "<none>" ? `${i.repository} (no tag)` : "untagged") : imageName(i)}>
                       {imageName(i)}
                     </span>
-                    <span className="truncate font-mono text-xs text-muted" title={i.id}>
-                      {shortId(i.id)}
-                    </span>
                     <span className="text-right font-mono text-xs tabular-nums">{formatBytes(i.size)}</span>
-                    <span className="truncate text-xs text-muted" title={i.created_at ? new Date(i.created_at * 1000).toLocaleString() : undefined}>
-                      {agoText(i.created_at)}
-                    </span>
-                    <span>
+                    <span className="min-w-14 @min-[640px]:col-start-6 @min-[640px]:row-start-1">
                       {!isUnused(i) ? (
                         <span title={`Used by: ${i.containers.join(", ")}`} className="inline-flex h-5 items-center rounded-full border border-accent-line bg-accent-bg px-2 text-[11px] text-text">
                           In use
@@ -588,6 +580,14 @@ export function ImagesView({ hostId, visible: active = true, disconnected = fals
                         )
                       )}
                     </span>
+                    <div className="col-span-3 col-start-2 flex min-w-0 flex-wrap gap-x-2 text-xs text-muted @min-[640px]:contents">
+                      <span className="font-mono [overflow-wrap:anywhere] @min-[640px]:col-start-3 @min-[640px]:row-start-1" title={i.id}>
+                        {shortId(i.id)}
+                      </span>
+                      <span className="@min-[640px]:col-start-5 @min-[640px]:row-start-1" title={i.created_at ? new Date(i.created_at * 1000).toLocaleString() : undefined}>
+                        {agoText(i.created_at)}
+                      </span>
+                    </div>
                   </div>
                 );
               })}

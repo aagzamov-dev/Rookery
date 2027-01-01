@@ -6,7 +6,7 @@ interface VaultState {
   status: VaultStatus | null;
   lockPhase: "idle" | "locking" | "failed";
   closeRequiresUnlock: boolean;
-  /** User chose "Skip for now" on the set-PIN step (this run only). */
+  /** Only offer optional PIN setup when creating a vault. Recovery can be skipped after master unlock. */
   pinSkipped: boolean;
   load: () => Promise<void>;
   setStatus: (s: VaultStatus) => void;
@@ -25,10 +25,13 @@ export const useVault = create<VaultState>((set, get) => ({
   load: async () => {
     const before = get().status;
     const status = await api.vaultStatus();
-    if (get().lockPhase === "idle" && get().status === before && (!status.unlocked || before?.unlocked !== false)) set({ status });
+    if (get().lockPhase === "idle" && get().status === before && (!status.unlocked || before?.unlocked !== false)) {
+      const existing = !before && status.initialised && !status.pin_set && !status.pin_disabled;
+      set({ status, pinSkipped: existing || (get().pinSkipped && !status.pin_set) });
+    }
   },
   setStatus: (status) => {
-    if (get().lockPhase === "idle") set({ status, closeRequiresUnlock: false });
+    if (get().lockPhase === "idle") set({ status, closeRequiresUnlock: false, pinSkipped: get().pinSkipped && !status.pin_set });
   },
   skipPin: () => set({ pinSkipped: true }),
   markLocked: () => {

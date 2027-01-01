@@ -1,6 +1,6 @@
 import { COMPUTER_ID } from "../local/target";
-import { useEffect, useRef, useState } from "react";
-import { ChevronRight, GitBranch, List, ListTree, Loader2, Plus, RefreshCw } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
+import { Archive, ArrowDown, ArrowUp, Download, FolderGit2, FolderPlus, GitBranch, GitBranchPlus, History, List, ListTree, Loader2, RefreshCw } from "lucide-react";
 import { api, asCoreError } from "../../ipc/api";
 import type { GitAction } from "../../ipc/bindings/GitAction";
 import type { GitDiff } from "../../ipc/bindings/GitDiff";
@@ -34,6 +34,8 @@ export function GitView({ hostId, visible }: { hostId: string; visible: boolean 
   const status = cached?.status;
   const editor = useEditor((s) => s.byHost[hostId]);
   const [adding, setAdding] = useState(false);
+  const [showStashes, setShowStashes] = useState(false);
+  const sidebarId = useId();
   const [viewMode, setViewMode] = useState<ChangeView>(() => { try { return changeView(localStorage.getItem("ui.git.changesView")); } catch { return "tree"; } });
   const [initializing, setInitializing] = useState(false);
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -138,7 +140,7 @@ export function GitView({ hostId, visible }: { hostId: string; visible: boolean 
     if (!input) return;
     input.style.height = "auto";
     input.style.height = `${Math.min(input.scrollHeight + 2, 74)}px`;
-  }, [message, !!status]);
+  }, [message, !!status, showStashes]);
 
   const dirtyFiles = () => useEditor.getState().byHost[hostId]?.docs.filter((item) => item.dirty && status && item.realPath.startsWith(`${status.root}/`)) ?? [];
   const warnDirty = () => {
@@ -283,53 +285,101 @@ export function GitView({ hostId, visible }: { hostId: string; visible: boolean 
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg">
-      <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-3 py-2">
-        <Select aria-label="Repository" className="min-w-0 max-w-[560px] flex-1 font-mono text-xs" value={folder ?? ""} disabled={busy || initializing || !config?.folders.length} onChange={(event) => selectFolder(event.target.value)}>
-          {!folder && <option value="">{initializing ? "Finding repositories…" : "Select a repository"}</option>}{config?.folders.map((path) => <option key={path} value={path}>{path}</option>)}
-        </Select>
-        <IconButton label="Add repository" className="h-9 w-9 shrink-0 border border-line bg-panel2 text-text" disabled={!visible || busy || initializing} onClick={() => setAdding(true)}><Plus size={22} strokeWidth={2.3} className="shrink-0" /></IconButton>
+      <div role="group" aria-label="Repository controls" className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-line bg-panel px-3 py-2">
+        <div className="flex min-w-0 max-w-sm flex-[1_1_11rem] items-center gap-1">
+          <FolderGit2 aria-hidden="true" size={16} className="shrink-0 text-muted" />
+          <Select aria-label="Repository" title={folder ?? undefined} className="h-8 min-w-0 flex-1 truncate font-mono text-xs" value={folder ?? ""} disabled={busy || initializing || !config?.folders.length} onChange={(event) => selectFolder(event.target.value)}>
+            {!folder && <option value="">{initializing ? "Finding repositories…" : "Select a repository"}</option>}
+            {config?.folders.map((path) => <option key={path} value={path}>{path}</option>)}
+          </Select>
+          <IconButton label="Add repository" className="shrink-0" disabled={!visible || busy || initializing} onClick={() => setAdding(true)}><FolderPlus size={16} /></IconButton>
+          <IconButton label="Reload" title="Reload repository status" className="shrink-0" disabled={disabled || !folder} onClick={() => void refresh()}>
+            {cached?.loading ? <Loader2 size={16} className="motion-safe:animate-spin" /> : <RefreshCw size={16} />}
+          </IconButton>
+        </div>
+        {status && <>
+          <div className="flex min-w-0 max-w-xs flex-[1_1_8rem] items-center gap-1">
+            <GitBranch aria-hidden="true" size={16} className="shrink-0 text-muted" />
+            <Select aria-label="Switch branch" title={status.branch} className="h-8 min-w-0 flex-1 truncate text-xs" value={status.branch} disabled={disabled || !!status.operation} onChange={(event) => void mutate({ kind: "switch", branch: event.target.value }, `Switch to ${event.target.value}`)}>
+              <option value={status.branch}>{status.branch}</option>
+              {status.branches.filter((branch) => branch !== status.branch).map((branch) => <option key={branch} value={branch}>{branch}</option>)}
+            </Select>
+            <IconButton label="New branch" className="shrink-0" disabled={disabled || !!status.operation} onClick={() => void createBranch()}><GitBranchPlus size={16} /></IconButton>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Sync branch">
+            <Button disabled={disabled} title="Fetch from the remote" onClick={() => void mutate({ kind: "fetch" }, "Fetch")}><Download size={14} /> Fetch</Button>
+            <Button disabled={disabled || !!status.operation} title="Pull (fast-forward only)" onClick={() => void mutate({ kind: "pull" }, "Pull (fast-forward only)")}><ArrowDown size={14} /> Pull</Button>
+            <Button disabled={disabled || status.branch === "(detached)"} title={status.upstream ? "Push to the upstream branch" : "Publish this branch and set its upstream"} onClick={() => void push()}><ArrowUp size={14} /> {status.upstream ? "Push" : "Publish branch"}</Button>
+          </div>
+          <div role="group" aria-label="Upstream status" className="flex min-w-0 items-center gap-2 text-xs text-muted">
+            <span className="max-w-44 truncate" title={status.upstream ?? undefined}>{status.upstream ?? "No upstream"}</span>
+            {status.upstream && <span className="shrink-0 tabular-nums">{status.ahead} ahead · {status.behind} behind</span>}
+          </div>
+        </>}
         <span className="ml-auto text-xs text-muted">{cached?.loading ? "Updating…" : cached?.at ? `${cached.error || (cached.revision ?? 0) !== (cached.loadedRevision ?? 0) ? "Stale · cached" : "Cached"} ${new Date(cached.at).toLocaleTimeString()}` : "Not loaded"}</span>
-        <Button disabled={disabled || !folder} onClick={() => void refresh()}>{cached?.loading ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />} Reload</Button>
       </div>
       {(configError || cached?.error || notice) && <div role="status" className="max-h-36 shrink-0 overflow-auto whitespace-pre-wrap break-words border-b border-line px-3 py-2 text-xs text-warn">{[configError, cached?.error, notice].filter(Boolean).join("\n")}{configError && !config && <Button onClick={() => void loadFolders()}>Retry</Button>}</div>}
       {!folder ? <div role="status" className="grid flex-1 place-items-center p-6 text-muted">{initializing ? "Checking the configured folder and nearby repositories…" : "Add a repository with the + button to get started."}</div> : !status ? <div role="status" className="grid flex-1 place-items-center text-muted">{cached?.loading ? "Loading repository…" : `Reload to inspect this repository. Git must be installed on ${hostId === COMPUTER_ID ? "this computer" : "the server"}.`}</div> : <>
-        <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
-          <GitBranch size={14} className="text-accent" /><Select aria-label="Switch branch" className="max-w-56" value={status.branch} disabled={disabled || !!status.operation} onChange={(event) => void mutate({ kind: "switch", branch: event.target.value }, `Switch to ${event.target.value}`)}><option value={status.branch}>{status.branch}</option>{status.branches.filter((branch) => branch !== status.branch).map((branch) => <option key={branch} value={branch}>{branch}</option>)}</Select>
-          <Button disabled={disabled || !!status.operation} onClick={() => void createBranch()}>New branch</Button><span className="mr-auto text-xs text-muted">{status.upstream ?? "No upstream"} · ↑{status.ahead} ↓{status.behind}</span><Button disabled={disabled} onClick={() => void mutate({ kind: "fetch" }, "Fetch")}>Fetch</Button><Button disabled={disabled || !!status.operation} title="Fast-forward only" onClick={() => void mutate({ kind: "pull" }, "Pull (fast-forward only)")}>Pull</Button><Button disabled={disabled || status.branch === "(detached)"} onClick={() => void push()}>{status.upstream ? "Push" : "Publish branch"}</Button>
-        </div>
-        {status.operation && <div className="flex items-center gap-2 border-b border-line bg-prod-bg px-3 py-2 text-xs text-prod-fg"><span className="flex-1">{status.operation === "merge" ? "Merge" : "Rebase"} in progress. Resolve and save files in Editor, then stage them.</span>{status.operation === "rebase" && <Button disabled={disabled || conflicts.length > 0} onClick={() => void mutate({ kind: "continue_rebase" }, "Continue rebase")}>Continue rebase</Button>}<Button disabled={disabled} onClick={() => void mutate({ kind: status.operation === "merge" ? "abort_merge" : "abort_rebase" }, `Abort ${status.operation}`, true)}>Abort {status.operation}</Button></div>}
+        {status.operation && <div className="flex flex-wrap items-center gap-2 border-b border-line bg-prod-bg px-3 py-2 text-xs text-prod-fg"><span className="flex-[1_1_14rem]">{status.operation === "merge" ? "Merge" : "Rebase"} in progress. Resolve and save files in Editor, then stage them.</span>{status.operation === "rebase" && <Button disabled={disabled || conflicts.length > 0} onClick={() => void mutate({ kind: "continue_rebase" }, "Continue rebase")}>Continue rebase</Button>}<Button disabled={disabled} onClick={() => void mutate({ kind: status.operation === "merge" ? "abort_merge" : "abort_rebase" }, `Abort ${status.operation}`, true)}>Abort {status.operation}</Button></div>}
         <div className="flex min-h-0 flex-1">
-          <ResizablePanel id="git-changes" label="Resize Git changes panel" initialWidth={300} minWidth={180} maxWidth={520} maxViewportRatio={0.5} minRemainingWidth={240}>
+          <ResizablePanel id="git-changes" label="Resize Git changes panel" initialWidth={252} minWidth={180} maxWidth={520} maxViewportRatio={0.5} minRemainingWidth={240}>
           <div className="flex h-full min-h-0 flex-col border-r border-line bg-panel">
-            <div className="flex shrink-0 flex-col gap-2 border-b border-line p-3"><textarea ref={commitInput} rows={1} aria-label="Commit message" value={message} onChange={(event) => setMessage(event.target.value)} placeholder="Commit message" className="max-h-[74px] min-h-[34px] resize-none overflow-y-auto rounded-md border border-line bg-bg px-2 py-1.5 text-xs leading-5 outline-none focus:border-accent-line" /><div className="flex items-center gap-1"><Button className="min-w-0 flex-1" variant="primary" disabled={disabled || (staged.length === 0 && status.operation !== "merge") || conflicts.length > 0 || !message.trim()} onClick={() => void mutate({ kind: "commit", message }, "Commit staged changes")} title="Commit staged changes"><span className="truncate">Commit staged changes</span></Button><IconButton label={viewMode === "tree" ? "Show flat list" : "Show folder tree"} aria-pressed={viewMode === "tree"} className="h-8 w-8 shrink-0" onClick={() => { const next = viewMode === "tree" ? "list" : "tree"; setViewMode(next); try { localStorage.setItem("ui.git.changesView", next); } catch {} }}>{viewMode === "tree" ? <List size={18} className="shrink-0" /> : <ListTree size={18} className="shrink-0" />}</IconButton></div></div>
-            <div className="min-h-0 flex-1 overflow-y-auto">{fileList("Staged", staged, true)}{conflicts.length > 0 && fileList("Conflicts", conflicts, false)}{fileList("Changes", changed, false)}{status.files.length === 0 && <div className="p-4 text-xs text-muted">Working tree clean</div>}</div>
-            <details className="group shrink-0 border-t border-line bg-panel2">
-              <summary className="flex min-h-10 cursor-pointer list-none items-center gap-2 px-3 text-xs font-semibold">
-                <ChevronRight size={14} className="transition-transform group-open:rotate-90" />
-                Stashes<span className="text-muted">{status.stashes.length}</span>
-              </summary>
-              <div className="max-h-[30vh] overflow-y-auto border-t border-line bg-panel">
-                <div className="p-2">
-                  <Button className="w-full" disabled={disabled || !!status.operation || status.files.length === 0} onClick={() => void stash()}>Stash changes</Button>
+            <div role="group" aria-label="Git sidebar" className="flex shrink-0 flex-wrap items-center gap-1 border-b border-line p-2">
+              <Button variant="ghost" aria-pressed={!showStashes} aria-controls={`${sidebarId}-changes`} className="px-2 aria-pressed:bg-accent-bg aria-pressed:text-text" onClick={() => setShowStashes(false)}>Changes</Button>
+              <Button variant="ghost" aria-pressed={showStashes} aria-controls={`${sidebarId}-stashes`} className="px-2 aria-pressed:bg-accent-bg aria-pressed:text-text" onClick={() => setShowStashes(true)}>
+                <Archive size={14} /> Stashes <span className="tabular-nums text-muted">{status.stashes.length}</span>
+              </Button>
+            </div>
+            <section id={`${sidebarId}-changes`} aria-label="Repository changes" hidden={showStashes} className="flex min-h-0 flex-1 flex-col">
+              <div className="flex shrink-0 flex-col gap-2 border-b border-line p-2">
+                <textarea ref={commitInput} rows={1} aria-label="Commit message" value={message} onChange={(event) => setMessage(event.target.value)} placeholder="Commit message" className="max-h-[74px] min-h-8 resize-none overflow-y-auto rounded-md border border-line bg-bg px-2 py-1.5 text-xs leading-5 outline-none focus:border-accent-line" />
+                <div className="flex items-center gap-1">
+                  <Button className="min-w-0 flex-1" variant="primary" disabled={disabled || (staged.length === 0 && status.operation !== "merge") || conflicts.length > 0 || !message.trim()} onClick={() => void mutate({ kind: "commit", message }, "Commit staged changes")} title="Commit staged changes"><span className="truncate">Commit staged changes</span></Button>
+                  <IconButton label={viewMode === "tree" ? "Show flat list" : "Show folder tree"} aria-pressed={viewMode === "tree"} className="shrink-0" onClick={() => { const next = viewMode === "tree" ? "list" : "tree"; setViewMode(next); try { localStorage.setItem("ui.git.changesView", next); } catch {} }}>{viewMode === "tree" ? <List size={16} /> : <ListTree size={16} />}</IconButton>
                 </div>
-                {status.stashes.map((entry) => (
-                  <div key={entry.reference} className="border-t border-line p-3">
-                    <div className="break-words text-xs"><span className="font-mono text-accent">{entry.reference}</span> {entry.subject}</div>
-                    <button
-                      className="mt-2 min-h-7 px-1 text-xs text-muted hover:text-text"
-                      disabled={disabled || !!status.operation}
-                      title="Apply changes and keep this stash"
-                      onClick={() => void mutate({ kind: "stash_apply", reference: entry.reference, oid: entry.oid }, `Apply ${entry.reference}`)}
-                    >Apply</button>
-                  </div>
-                ))}
               </div>
-            </details>
+              <div className="min-h-0 flex-1 overflow-y-auto">
+                {fileList("Staged", staged, true)}
+                {conflicts.length > 0 && fileList("Conflicts", conflicts, false)}
+                {fileList("Changes", changed, false)}
+                {status.files.length === 0 && <div className="p-3 text-xs text-muted">Working tree clean</div>}
+              </div>
+            </section>
+            <section id={`${sidebarId}-stashes`} aria-label="Stashes" hidden={!showStashes} className="min-h-0 flex-1 overflow-y-auto">
+              <div className="p-2"><Button className="w-full" disabled={disabled || !!status.operation || status.files.length === 0} onClick={() => void stash()}>Stash changes</Button></div>
+              {status.stashes.length === 0 && <div className="px-3 py-2 text-xs text-muted">No stashed changes</div>}
+              {status.stashes.map((entry) => (
+                <div key={entry.reference} className="border-t border-line p-2">
+                  <div className="break-words px-1 text-xs"><span className="font-mono text-muted">{entry.reference}</span> {entry.subject}</div>
+                  <Button
+                    variant="ghost"
+                    className="mt-1"
+                    aria-label={`Apply ${entry.reference}`}
+                    disabled={disabled || !!status.operation}
+                    title="Apply changes and keep this stash"
+                    onClick={() => void mutate({ kind: "stash_apply", reference: entry.reference, oid: entry.oid }, `Apply ${entry.reference}`)}
+                  >Apply</Button>
+                </div>
+              ))}
+            </section>
           </div>
           </ResizablePanel>
-          <div className="flex min-w-0 flex-1 flex-col gap-2 p-3">
+          <div className="flex min-w-0 flex-1 flex-col gap-2 p-2">
             {selected ? <>
-              <div className="flex flex-wrap items-center gap-2"><span className="min-w-0 flex-1 break-all font-mono text-xs">{selected.path}{doc?.dirty ? " · unsaved" : ""}</span>{editable && <><Button disabled={disabled || !doc?.dirty} onClick={() => void save(false)}>Save</Button><Button variant="primary" disabled={disabled} onClick={() => void save(true)}>Save & stage</Button></>}<Button disabled={!visible || busy} onClick={() => void edit()}>Open in editor</Button>{selected.index !== "?" && status && <><Button disabled={!visible} onClick={() => useGitHistory.getState().show({ hostId, root: status.root, path: selected.path, tab: "history" })}>History</Button><Button disabled={!visible} onClick={() => useGitHistory.getState().show({ hostId, root: status.root, path: selected.path, tab: "blame" })}>Blame</Button></>}</div>
+              <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line pb-2">
+                <div className="flex min-w-0 flex-[1_1_10rem] items-center gap-2">
+                  <span className="truncate font-mono text-xs" title={selected.path}>{selected.path}</span>
+                  {doc?.dirty && <span className="shrink-0 text-xs text-warn">Unsaved</span>}
+                </div>
+                <div role="group" aria-label="Selected file actions" className="flex flex-wrap items-center gap-1">
+                  {editable && <><Button disabled={disabled || !doc?.dirty} onClick={() => void save(false)}>Save</Button><Button variant="primary" disabled={disabled} onClick={() => void save(true)}>Save & stage</Button></>}
+                  <Button variant="ghost" disabled={!visible || busy} onClick={() => void edit()}>Open in editor</Button>
+                  {selected.index !== "?" && status && <>
+                    <Button variant="ghost" title="View commits for this file" disabled={!visible} onClick={() => useGitHistory.getState().show({ hostId, root: status.root, path: selected.path, tab: "history" })}><History size={14} /> History</Button>
+                    <Button variant="ghost" title="See the last commit for each line" disabled={!visible} onClick={() => useGitHistory.getState().show({ hostId, root: status.root, path: selected.path, tab: "blame" })}>Blame</Button>
+                  </>}
+                </div>
+              </div>
 
               {doc?.readOnlyReason && <p className="m-0 text-xs text-warn">{doc.readOnlyReason}</p>}{doc?.mixedEol && <p className="m-0 text-xs text-warn">Mixed line endings. Saving uses {doc.eol.toUpperCase()}.</p>}
               {selected.conflicted && <p className="m-0 text-xs text-warn">Resolve conflict markers in Editor, save, return and reload, then Resolve to stage the saved file.</p>}

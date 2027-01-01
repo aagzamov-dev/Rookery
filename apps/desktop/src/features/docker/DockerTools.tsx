@@ -12,7 +12,7 @@ import { useDocker, useDockerImages, useDockerSudo, useImageExports, useImageImp
 import { matchedImportRefs, normalizeRef } from "./images";
 import { useHosts } from "../../stores/hosts";
 import { COMPUTER_ID } from "../local/target";
-import { Button, Field, Modal, Select, TextInput } from "../../ui/primitives";
+import { Button, Field, IconButton, Modal, Select, TextInput } from "../../ui/primitives";
 import { dateInputValue } from "../logs/history";
 import { UploadMetrics, uploadPercent, useUploadPauseLabel } from "../../ui/UploadMetrics";
 
@@ -114,7 +114,7 @@ export function SudoDialog({ hostId, onClose }: { hostId: string; onClose: () =>
             <Button className="ml-auto" type="button" onClick={() => setChangePassword(true)}>Use a different password</Button>
           </div>
         )}
-        {err && <p className="m-0 text-xs text-[#FFA8A8]">{err}</p>}
+        {err && <p role="alert" className="m-0 text-xs [overflow-wrap:anywhere] text-bad">{err}</p>}
         <button type="submit" hidden />
       </form>
     </Modal>
@@ -135,8 +135,8 @@ export function SudoButton({ hostId, onOpen, disabled }: { hostId: string; onOpe
       disabled={disabled}
       title={on ? (state?.error ?? "Docker runs with sudo on this server") : "Use sudo for Docker on this server"}
       className={clsx(
-        "flex h-7 items-center gap-1.5 rounded-md border px-2 text-xs",
-        on ? (state?.error ? "border-[#6A5828] text-[#F7CB6A]" : "border-accent-line bg-accent-bg text-text") : "border-line text-muted hover:text-text",
+        "density-control flex h-8 shrink-0 items-center gap-2 rounded-md border px-2 text-xs hover:bg-panel2",
+        on ? (state?.error ? "border-line text-warn" : "border-accent-line bg-accent-bg text-text") : "border-line text-muted hover:text-text",
       )}
     >
       <ShieldCheck size={12} className={on && !state?.error ? "text-accent" : undefined} /> sudo{on ? (state?.error ? " paused" : " on") : ""}
@@ -265,31 +265,33 @@ export function DownloadLogsDialog({ hostId, containers, preselect, onClose }: {
           </>
         )}
       </div>
-      {!range && <p className="m-0 text-xs text-[#FFA8A8]">Choose a start time before the end time.</p>}
+      {!range && <p className="m-0 text-xs text-bad">Choose a start time before the end time.</p>}
       <label className="flex items-center gap-2 text-xs">
         <input type="checkbox" checked={timestamps} onChange={(e) => setTimestamps(e.target.checked)} />
         Add Docker's timestamp to every line
       </label>
       <div className="flex flex-col overflow-hidden rounded-lg border border-line">
-        <div className="flex items-center gap-2 border-b border-line bg-panel2 px-2.5 py-1.5 text-xs">
-          <input aria-label="Filter containers" placeholder="Filter" value={q} onChange={(e) => setQ(e.target.value)} className="min-w-0 flex-1 bg-transparent text-text outline-none" />
-          <button className="text-accent" onClick={() => setChosen(new Set(containers.map((c) => c.id)))}>
+        <div className="flex flex-wrap items-center gap-1 border-b border-line bg-panel2 px-2 py-1 text-xs">
+          <input aria-label="Filter containers" placeholder="Filter containers" value={q} onChange={(e) => setQ(e.target.value)} className="h-8 min-w-0 flex-[1_1_8rem] rounded-md bg-transparent px-2 text-text" />
+          <Button variant="ghost" className={TRANSFER_ACTION} onClick={() => setChosen(new Set(containers.map((c) => c.id)))}>
             All
-          </button>
-          <button className="text-accent" onClick={() => setChosen(new Set(containers.filter((c) => c.state === "running").map((c) => c.id)))}>
+          </Button>
+          <Button variant="ghost" className={TRANSFER_ACTION} onClick={() => setChosen(new Set(containers.filter((c) => c.state === "running").map((c) => c.id)))}>
             Running
-          </button>
-          <button className="text-accent" onClick={() => setChosen(new Set())}>
+          </Button>
+          <Button variant="ghost" className={TRANSFER_ACTION} onClick={() => setChosen(new Set())}>
             None
-          </button>
+          </Button>
         </div>
         <div className="max-h-[260px] overflow-auto">
           {shown.map((c) => (
-            <label key={c.id} className="flex cursor-pointer items-center gap-2 border-b border-[#303A4E] px-2.5 py-1.5 text-xs last:border-b-0 hover:bg-panel2">
-              <input type="checkbox" checked={chosen.has(c.id)} onChange={() => toggle(c.id)} />
-              <span className="truncate font-medium">{c.name}</span>
-              {c.project && <span className="truncate text-muted">{c.project}</span>}
-              <span className={clsx("ml-auto flex-none text-[11px]", c.state === "running" ? "text-ok" : "text-muted")}>{c.state}</span>
+            <label key={c.id} className="flex cursor-pointer items-center gap-2 border-b border-line px-2 py-2 text-xs last:border-b-0 hover:bg-panel2">
+              <input type="checkbox" aria-label={c.name} checked={chosen.has(c.id)} onChange={() => toggle(c.id)} className="size-4 shrink-0 accent-accent" />
+              <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                <span className="font-medium">{c.name}</span>
+                {c.project && <span className="block text-muted">{c.project}</span>}
+              </span>
+              <span className={clsx("shrink-0", c.state === "running" ? "text-ok" : "text-muted")}>{c.state}</span>
             </label>
           ))}
           {shown.length === 0 && <div className="px-3 py-4 text-center text-xs text-muted">No containers match.</div>}
@@ -299,12 +301,15 @@ export function DownloadLogsDialog({ hostId, containers, preselect, onClose }: {
         Containers are read one at a time, straight into the zip. Only what Docker still keeps can be included: rotated logs and log drivers that send logs elsewhere
         are listed in manifest.txt.
       </p>
-      {err && <p className="m-0 text-xs text-[#FFA8A8]">{err}</p>}
+      {err && <p role="alert" className="m-0 text-xs [overflow-wrap:anywhere] text-bad">{err}</p>}
     </Modal>
   );
 }
 
 const size = (n: number) => (n < 1024 ? `${n} B` : n < 1024 ** 2 ? `${(n / 1024).toFixed(1)} KB` : n < 1024 ** 3 ? `${(n / 1024 ** 2).toFixed(1)} MB` : `${(n / 1024 ** 3).toFixed(2)} GB`);
+const TRANSFER_ACTION = "h-8 shrink-0 px-2 text-xs";
+const TRANSFER_ROW = "flex flex-wrap items-center gap-x-2 gap-y-1 bg-panel2 px-3 py-2 text-xs";
+const TRANSFER_MESSAGE = "min-w-0 flex-[1_1_12rem] [overflow-wrap:anywhere]";
 
 /** Running and finished exports of this server, under the Docker header. */
 export function LogExportStatus({ hostId }: { hostId: string }) {
@@ -312,7 +317,7 @@ export function LogExportStatus({ hostId }: { hostId: string }) {
   const jobs = Object.values(all).filter((j) => j.host_id === hostId);
   if (jobs.length === 0) return null;
   return (
-    <div className="flex flex-col border-b border-line">
+    <div className="flex flex-col divide-y divide-line border-b border-line">
       {jobs.map((j) => (
         <ExportRow key={j.id} job={j} />
       ))}
@@ -325,33 +330,33 @@ function ExportRow({ job }: { job: LogExportJob }) {
   const running = job.state === "running";
   const pct = job.total ? Math.round((job.done / job.total) * 100) : 0;
   return (
-    <div className={clsx("flex items-center gap-2 px-3.5 py-1.5 text-xs", job.state === "failed" ? "bg-[#33232A] text-[#FFA8A8]" : "bg-panel2")}>
-      {running ? <Loader2 size={12} className="animate-spin text-accent" /> : <Download size={12} className="text-muted" />}
-      <span className="min-w-0 flex-1 truncate">
+    <div className={TRANSFER_ROW}>
+      {running ? <Loader2 size={12} className="shrink-0 animate-spin text-accent" /> : <Download size={12} className="shrink-0 text-muted" />}
+      <span className={clsx(TRANSFER_MESSAGE, job.state === "failed" && "text-bad")}>
         {running && `Downloading logs: ${job.current ?? "starting"} (${Math.min(job.done + 1, job.total)} of ${job.total}) · ${size(job.bytes)}`}
         {job.state === "done" && `Logs saved (${job.total} containers, ${size(job.bytes)})${job.failed.length ? ` · not readable: ${job.failed.join(", ")}` : ""}`}
         {job.state === "cancelled" && "Log download cancelled; nothing was saved."}
         {job.state === "failed" && `Log download failed: ${job.error ?? "unknown error"}`}
       </span>
       {running && (
-        <span className="h-1.5 w-24 flex-none overflow-hidden rounded-full bg-line" aria-label={`${pct}%`}>
+        <span className="h-1 w-24 shrink-0 overflow-hidden rounded-full bg-line" role="progressbar" aria-label="Log download" aria-valuenow={pct}>
           <span className="block h-full bg-accent" style={{ width: `${pct}%` }} />
         </span>
       )}
       {running && (
-        <button className="text-accent" onClick={() => void api.dockerLogsExportCancel(job.id)}>
+        <Button className={TRANSFER_ACTION} onClick={() => void api.dockerLogsExportCancel(job.id)}>
           Cancel
-        </button>
+        </Button>
       )}
       {job.state === "done" && (
-        <button className="text-accent" onClick={() => void revealItemInDir(job.path).catch(() => {})}>
+        <Button className={TRANSFER_ACTION} onClick={() => void revealItemInDir(job.path).catch(() => {})}>
           Show in folder
-        </button>
+        </Button>
       )}
       {!running && (
-        <button aria-label="Dismiss" onClick={() => dismiss(job.id)} className="text-muted hover:text-text">
+        <IconButton label="Dismiss log download" onClick={() => dismiss(job.id)}>
           <X size={12} />
-        </button>
+        </IconButton>
       )}
     </div>
   );
@@ -363,7 +368,7 @@ export function ImageExportStatus({ hostId }: { hostId: string }) {
   const jobs = Object.values(all).filter((j) => j.host_id === hostId);
   if (jobs.length === 0) return null;
   return (
-    <div className="flex flex-col border-b border-line">
+    <div className="flex flex-col divide-y divide-line border-b border-line">
       {jobs.map((j) => (
         <ImageExportRow key={j.id} job={j} />
       ))}
@@ -378,33 +383,33 @@ function ImageExportRow({ job }: { job: ImageExportJob }) {
   const pct = job.expected_bytes ? Math.min(99, Math.round((job.bytes / job.expected_bytes) * 100)) : 0;
   const noun = job.total === 1 ? "image" : "images";
   return (
-    <div className={clsx("flex items-center gap-2 px-3.5 py-1.5 text-xs", job.state === "failed" ? "bg-[#33232A] text-[#FFA8A8]" : "bg-panel2")}>
-      {running ? <Loader2 size={12} className="animate-spin text-accent" /> : <Download size={12} className="text-muted" />}
-      <span className="min-w-0 flex-1 truncate" title={job.state === "failed" ? (job.error ?? undefined) : undefined}>
+    <div className={TRANSFER_ROW}>
+      {running ? <Loader2 size={12} className="shrink-0 animate-spin text-accent" /> : <Download size={12} className="shrink-0 text-muted" />}
+      <span className={clsx(TRANSFER_MESSAGE, job.state === "failed" && "text-bad")} title={job.state === "done" ? job.path : undefined}>
         {running && `Saving ${job.current ?? "images"} · ${size(job.bytes)}${job.expected_bytes ? ` of about ${size(job.expected_bytes)}` : ""}`}
-        {job.state === "done" && `Saved ${job.total} ${noun} (${size(job.file_bytes)} file${job.gzip ? `, compressed from ${size(job.bytes)}` : ""})`}
+        {job.state === "done" && `Saved ${job.total} ${noun} to ${baseName(job.path)} (${size(job.file_bytes)}${job.gzip ? `, compressed from ${size(job.bytes)}` : ""})`}
         {job.state === "cancelled" && "Image download cancelled; nothing was saved."}
         {job.state === "failed" && `Image download failed: ${job.error ?? "unknown error"}`}
       </span>
       {running && job.expected_bytes > 0 && (
-        <span className="h-1.5 w-24 flex-none overflow-hidden rounded-full bg-line" aria-label={`${pct}%`}>
+        <span className="h-1 w-24 shrink-0 overflow-hidden rounded-full bg-line" role="progressbar" aria-label="Image download" aria-valuenow={pct}>
           <span className="block h-full bg-accent" style={{ width: `${pct}%` }} />
         </span>
       )}
       {running && (
-        <button className="text-accent" onClick={() => void api.dockerImagesExportCancel(job.id)}>
+        <Button className={TRANSFER_ACTION} onClick={() => void api.dockerImagesExportCancel(job.id)}>
           Cancel
-        </button>
+        </Button>
       )}
       {job.state === "done" && (
-        <button className="text-accent" onClick={() => void revealItemInDir(job.path).catch(() => {})}>
+        <Button className={TRANSFER_ACTION} onClick={() => void revealItemInDir(job.path).catch(() => {})}>
           Show in folder
-        </button>
+        </Button>
       )}
       {!running && (
-        <button aria-label="Dismiss" onClick={() => dismiss(job.id)} className="text-muted hover:text-text">
+        <IconButton label="Dismiss image download" onClick={() => dismiss(job.id)}>
           <X size={12} />
-        </button>
+        </IconButton>
       )}
     </div>
   );
@@ -416,7 +421,7 @@ export function ImageImportStatus({ hostId, disconnected = false, activeOnly = f
   const jobs = Object.values(all).filter((j) => j.host_id === hostId && (!activeOnly || j.state === "running"));
   if (jobs.length === 0) return null;
   return (
-    <div className="flex flex-col border-b border-line">
+    <div className="flex flex-col divide-y divide-line border-b border-line">
       {jobs.map((j) => (
         <ImageImportRow key={j.id} job={j} disconnected={disconnected} onViewImages={onViewImages} onReviewImport={onReviewImport} />
       ))}
@@ -477,43 +482,43 @@ function ImageImportRow({ job, disconnected, onViewImages, onReviewImport }: { j
     : matches.length > 0 ? `Imported ${name} · ${matches.length} ${matches.length === 1 ? "match" : "matches"} in the image list`
     : `Docker load finished for ${name}. No image references were reported.`;
   return (
-    <div className={clsx("flex flex-wrap items-start gap-2 px-3.5 py-1.5 text-xs", job.state === "failed" ? "bg-[#33232A] text-[#FFA8A8]" : "bg-panel2")}>
-      <span className="mt-0.5 flex-none">{(running && !paused) || checking ? <Loader2 size={12} className="animate-spin text-accent" /> : <Upload size={12} className="text-muted" />}</span>
-      <span className="min-w-0 flex-1 break-words">
-        <span className="block" aria-live="polite">{message}</span>
+    <div className={TRANSFER_ROW}>
+      <span className="shrink-0">{(running && !paused) || checking ? <Loader2 size={12} className="animate-spin text-accent" /> : <Upload size={12} className="text-muted" />}</span>
+      <span className={TRANSFER_MESSAGE}>
+        <span className={clsx("block", job.state === "failed" && "text-bad", paused && "text-warn")} aria-live="polite">{message}</span>
         {showUploadProgress && <UploadMetrics hostId={job.host_id} sent={job.bytes} total={job.total} sample={uploading && !disconnected ? job.uploadSample : undefined} />}
-        {job.note && <span className={clsx("block", job.state === "failed" ? "" : "text-muted")}>{job.note}</span>}
+        {job.note && <span className="block text-muted">{job.note}</span>}
         {(done || uncertain) && inventory?.error && <span className="block text-muted">{inventory.error}</span>}
       </span>
       {showUploadProgress && (
-        <span className="mt-1 h-1.5 w-24 flex-none overflow-hidden rounded-full bg-line" role="progressbar" aria-label="Archive upload" aria-valuenow={pct}>
+        <span className="h-1 w-24 shrink-0 overflow-hidden rounded-full bg-line" role="progressbar" aria-label="Archive upload" aria-valuenow={pct}>
           <span className={clsx("block h-full", paused ? "bg-warn" : "bg-accent")} style={{ width: `${pct}%` }} />
         </span>
       )}
       {needsCheck && (
-        <button className="flex-none text-accent disabled:opacity-50" disabled={disconnected} onClick={() => void useDockerImages.getState().load(job.host_id)}>
+        <Button className={TRANSFER_ACTION} disabled={disconnected} onClick={() => void useDockerImages.getState().load(job.host_id)}>
           Retry image check
-        </button>
+        </Button>
       )}
       {matches.length > 0 && onViewImages && (
-        <button className="flex-none text-accent" onClick={() => onViewImages(matches)}>View imported images</button>
+        <Button className={TRANSFER_ACTION} onClick={() => onViewImages(matches)}>View imported images</Button>
       )}
       {(uncertain || job.state === "failed") && onReviewImport && (
-        <button className="flex-none text-accent disabled:opacity-50" disabled={disconnected} onClick={() => onReviewImport(job.path)}>Review import again</button>
+        <Button className={TRANSFER_ACTION} disabled={disconnected} onClick={() => onReviewImport(job.path)}>Review import again</Button>
       )}
       {running && (
-        <button
-          className="flex-none text-accent"
+        <Button
+          className={TRANSFER_ACTION}
           title={stopsWaiting ? "Stops waiting while Docker may continue loading on the server." : undefined}
           onClick={() => void api.dockerImagesImportCancel(job.id)}
         >
           {stopsWaiting ? "Stop waiting" : "Cancel"}
-        </button>
+        </Button>
       )}
       {!running && (
-        <button aria-label="Dismiss" onClick={() => dismiss(job.id)} className="mt-0.5 flex-none text-muted hover:text-text">
+        <IconButton label="Dismiss image import" onClick={() => dismiss(job.id)}>
           <X size={12} />
-        </button>
+        </IconButton>
       )}
     </div>
   );

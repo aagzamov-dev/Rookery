@@ -54,7 +54,7 @@ export function Security() {
   const [pinChanged, setPinChanged] = useState(false);
   return (
     <Section title="Security">
-      <Row label="Device PIN" hint={pinChanged ? "Your PIN was updated." : status?.pin_disabled ? "PIN disabled. Reset it with your master password." : "Change your PIN using your current PIN or master password."}>
+      <Row label="Device PIN" hint={pinChanged ? "Your PIN was updated." : status?.pin_disabled ? "PIN disabled. Reset it with your master password." : status?.pin_set ? "Change your PIN using your current PIN or master password." : "You use your master password. Add a PIN for faster unlock on this device."}>
         <Button onClick={() => { setPinChanged(false); setChangingPin(true); }}>{status?.pin_set ? "Change PIN" : "Set PIN"}</Button>
       </Row>
       {changingPin && status?.unlocked && <Modal title={status.pin_set ? "Change PIN" : "Set PIN"} onClose={() => setChangingPin(false)} width={440}><PinChangeForm onCancel={() => setChangingPin(false)} onDone={(updated) => {
@@ -64,7 +64,7 @@ export function Security() {
         setChangingPin(false);
         setPinChanged(true);
       }} /></Modal>}
-      <Row label="Lock after" hint="No mouse or keyboard input for this long locks Rookery. Unlock with your PIN.">
+      <Row label="Lock after" hint="No mouse or keyboard input for this long locks Rookery. Unlock with your PIN or master password.">
         <Select className="w-36" value={app.autoLockMin} onChange={(e) => void setApp({ autoLockMin: Number(e.target.value) })}>
           {[1, 5, 10, 15, 30, 60, 120].map((m) => (
             <option key={m} value={m}>

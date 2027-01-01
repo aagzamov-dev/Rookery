@@ -110,9 +110,19 @@ export type Level = "error" | "warn" | "info" | null;
 
 const ERR = /\b(ERROR|ERR|FATAL|CRIT(ICAL)?|EMERG(ENCY)?|ALERT|PANIC|EXCEPTION)\b|\bfailed\b|Traceback/i;
 const WARN = /\b(WARN(ING)?|DEPRECATED)\b/i;
-const INFO = /\b(INFO|NOTICE)\b/;
+const INFO = /\b(INFO|NOTICE)\b/i;
+const LEVEL_FIELD = /\b(?:level|severity|loglevel)["']?\s*[:=]\s*["']?([a-z]+)\b/i;
+const LEVEL_TOKEN = /\b(?:WARN(?:ING)?|INFO|NOTICE|ERROR|ERR|FATAL|CRIT(?:ICAL)?|EMERG(?:ENCY)?|ALERT|PANIC|EXCEPTION)\b/;
 
 export function levelOf(line: string): Level {
+  // A warning can describe a failed operation. Prefer the reported severity over prose.
+  const label = LEVEL_FIELD.exec(line)?.[1] ?? LEVEL_TOKEN.exec(line)?.[0];
+  if (label) {
+    if (WARN.test(label)) return "warn";
+    if (INFO.test(label)) return "info";
+    if (ERR.test(label)) return "error";
+    if (/^(debug|trace|verbose)$/i.test(label)) return null;
+  }
   if (ERR.test(line)) return "error";
   if (WARN.test(line)) return "warn";
   if (INFO.test(line)) return "info";

@@ -97,9 +97,9 @@ function HistoryDialog({ target, onClose }: { target: Target; onClose: () => voi
     <Modal title={`${tab === "history" ? "History" : "Blame"}: ${path}`} onClose={onClose} width={1100}>
       <div className="flex h-[70vh] min-h-0 flex-col gap-2">
         <div className="flex items-center gap-2 text-xs">
-          <div role="tablist" className="flex rounded-md border border-line p-0.5">
+          <div role="group" aria-label="File history view" className="flex rounded-md border border-line p-0.5">
             {(["history", "blame"] as const).map((t) => (
-              <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)} className={clsx("rounded px-2.5 py-1", tab === t ? "bg-accent-bg text-text" : "text-muted hover:text-text")}>
+              <button key={t} aria-pressed={tab === t} onClick={() => setTab(t)} className={clsx("h-7 rounded px-2.5", tab === t ? "bg-accent-bg text-text" : "text-muted hover:text-text")}>
                 {t === "history" ? "History" : "Blame"}
               </button>
             ))}
@@ -107,30 +107,30 @@ function HistoryDialog({ target, onClose }: { target: Target; onClose: () => voi
           <span className="truncate font-mono text-muted" title={root}>
             {root}
           </span>
-          {!disconnected && loading && <Loader2 size={13} className="animate-spin text-muted" />}
+          {!disconnected && loading && <span role="status" className="flex shrink-0 items-center gap-1 text-muted"><Loader2 size={14} className="motion-safe:animate-spin" /> Loading…</span>}
         </div>
         {disconnected && <div role="status" className="text-xs text-warn">Server disconnected. Reconnect to load more history.</div>}
-        {!disconnected && error && <div role="alert" className="rounded-md border border-[#5A2D33] bg-[#33232A] px-3 py-2 text-xs text-[#FFA8A8]">{error}</div>}
+        {!disconnected && error && <div role="alert" className="rounded-md border border-line bg-prod-bg px-3 py-2 text-xs text-prod-fg">{error}</div>}
         {tab === "history" ? (
           <div className="flex min-h-0 flex-1 gap-2">
-            <div role="listbox" aria-label="Commits" className="w-[300px] flex-none overflow-auto rounded-md border border-line">
+            <div role="group" aria-label="Commits" className="w-64 max-w-[42%] flex-none overflow-auto rounded-md border border-line">
               {commits?.length === 0 && <div className="p-3 text-xs text-muted">No commits for this file yet.</div>}
               {commits?.map((c) => (
-                <button key={c.hash} disabled={disconnected} role="option" aria-selected={picked?.hash === c.hash} onClick={() => setPicked(c)} className={clsx("flex w-full flex-col gap-0.5 border-b border-line px-2.5 py-1.5 text-left", picked?.hash === c.hash ? "bg-accent-bg" : "hover:bg-panel2")}>
-                  <span className="truncate text-xs text-text" title={c.subject}>
+                <button key={c.hash} disabled={disconnected} aria-current={picked?.hash === c.hash || undefined} onClick={() => setPicked(c)} className={clsx("flex w-full min-w-0 flex-col gap-0.5 border-b border-line px-2 py-1.5 text-left focus-visible:-outline-offset-2", picked?.hash === c.hash ? "bg-accent-bg" : "hover:bg-panel2")}>
+                  <span className="max-w-full truncate text-xs text-text" title={c.subject}>
                     {c.subject}
                   </span>
-                  <span className="flex gap-2 text-[11px] text-muted">
+                  <span className="flex max-w-full flex-wrap items-baseline gap-x-2 text-[11px] text-muted">
                     <span className="font-mono">{c.short}</span>
                     <span className="truncate">{c.author}</span>
-                    <span className="ml-auto flex-none">{date(c.time)}</span>
+                    <span className="flex-none tabular-nums">{date(c.time)}</span>
                   </span>
-                  {c.path !== path && <span className="truncate font-mono text-[10px] text-muted">was {c.path}</span>}
+                  {c.path !== path && <span className="max-w-full truncate font-mono text-[11px] text-muted" title={c.path}>was {c.path}</span>}
                 </button>
               ))}
               {commits && commits.length >= 200 && <div className="p-2 text-[11px] text-muted">The newest 200 commits.</div>}
             </div>
-            <div className="min-w-0 flex-1 overflow-hidden rounded-md border border-line">
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-md border border-line">
               {!picked ? null : !diff ? (
                 <div role="status" className="p-3 text-xs text-muted">{disconnected ? "Diff unavailable while disconnected" : "Loading…"}</div>
               ) : diff.notice ? (

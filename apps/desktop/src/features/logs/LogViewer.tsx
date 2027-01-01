@@ -14,12 +14,14 @@ export interface Props {
   live: boolean;
   onClear?: () => void;
   actions?: ReactNode;
+  controls?: ReactNode;
+  historical?: boolean;
   dropped?: number;
 }
 
 type Filter = "all" | "error" | "warn";
 
-export function LogViewer({ title, lines, ended, live, onClear, actions, dropped = 0 }: Props) {
+export function LogViewer({ title, lines, ended, live, onClear, actions, controls, historical, dropped = 0 }: Props) {
   const [filter, setFilter] = useState<Filter>("all");
   const [q, setQ] = useState("");
   const [wrap, setWrap] = useState(false);
@@ -78,18 +80,25 @@ export function LogViewer({ title, lines, ended, live, onClear, actions, dropped
   };
 
   return (
-    <section className="relative flex h-full min-h-0 flex-col bg-term">
-      <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-3 py-2">
-        <h2 className="m-0 text-[13px] font-semibold">{title}</h2>
+    <section className="relative flex h-full min-h-0 flex-col bg-bg">
+      <div className="flex items-center gap-2 border-b border-line bg-panel px-3 py-1.5">
+        <h2 className="m-0 min-w-0 truncate text-[13px] font-semibold">{title}</h2>
         {live && !ended && (
           <span className="flex items-center gap-1.5 text-[11px] text-ok">
             <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-ok" /> Live
           </span>
         )}
-        {!live && !ended && <span className="text-[11px] text-muted">Paused</span>}
-        {ended && <span className="text-[11px] text-[#F7CB6A]">{ended}</span>}
-        <div className="ml-auto flex items-center gap-1">
-          {actions}
+        {!live && !ended && <span className="text-[11px] text-muted">{historical ? "History" : "Paused"}</span>}
+        {ended && <span className="text-[11px] text-warn">{ended}</span>}
+        {actions && <div className="ml-auto flex shrink-0 items-center gap-1">{actions}</div>}
+      </div>
+      {controls}
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-line px-3 py-1.5">
+        <label className="flex h-7 min-w-24 flex-1 items-center gap-1.5 rounded-md border border-line px-2 text-muted focus-within:border-accent">
+          <Search size={13} />
+          <input aria-label="Search logs" placeholder="Search logs" value={q} onChange={(e) => setQ(e.target.value)} className="min-w-0 flex-1 bg-transparent text-xs text-text outline-none" />
+        </label>
+        <div className="flex items-center gap-1">
           <IconBtn label={wrap ? "Don't wrap lines" : "Wrap lines"} active={wrap} onClick={() => setWrap(!wrap)}>
             <WrapText size={13} />
           </IconBtn>
@@ -97,7 +106,7 @@ export function LogViewer({ title, lines, ended, live, onClear, actions, dropped
             <Copy size={13} />
           </IconBtn>
           {onClear && (
-            <IconBtn label="Clear" onClick={onClear}>
+            <IconBtn label="Clear local log view" onClick={onClear}>
               <Eraser size={13} />
             </IconBtn>
           )}
@@ -113,13 +122,9 @@ export function LogViewer({ title, lines, ended, live, onClear, actions, dropped
         <Chip active={filter === "warn"} onClick={() => setFilter("warn")} tone="warn">
           Warnings {counts.w}
         </Chip>
-        <label className="ml-auto flex h-6 items-center gap-1.5 rounded-md border border-line px-2 text-muted">
-          <Search size={11} />
-          <input aria-label="Search logs" placeholder="Search" value={q} onChange={(e) => setQ(e.target.value)} className="w-28 bg-transparent text-xs text-text outline-none" />
-        </label>
       </div>
       {dropped > 0 && <div className="px-3 py-1 text-xs text-warn">History is incomplete: {dropped} lines trimmed, shortened, or delivery gaps detected.</div>}
-      <div ref={boxRef} onScroll={onScroll} className="relative min-h-0 flex-1 overflow-auto px-2 py-1.5 font-mono text-xs leading-[1.7] text-[#D3D9E4]">
+      <div ref={boxRef} onScroll={onScroll} className="relative min-h-0 flex-1 overflow-auto px-2 py-1.5 font-mono text-xs leading-[1.7] text-text">
         <div style={{ height: totalSize, position: "relative", minWidth: "100%", width: wrap ? "100%" : "max-content" }}>
         {virtual.getVirtualItems().map((item) => {
           const p = shown[item.index];
@@ -132,18 +137,19 @@ export function LogViewer({ title, lines, ended, live, onClear, actions, dropped
             className={clsx(
               "flex gap-2.5 rounded px-1.5",
               wrap ? "whitespace-pre-wrap break-all" : "whitespace-pre",
-              p.level === "error" && "bg-[#3A2329]",
-              p.level === "warn" && "bg-[#352F20]",
+              p.level === "error" && "bg-bad/15",
+              p.level === "warn" && "bg-warn/15",
             )}
           >
-            {p.time && <span className="flex-none text-[#8390A8]">{p.time}</span>}
+            {p.time && <span className="flex-none text-muted">{p.time}</span>}
             <span>{needle ? highlight(p.text, needle) : p.text}</span>
           </div>
         ); })}
         </div>
+        {lines.length > 0 && !shown.length && <div className="px-1.5 py-2 text-muted">No matching lines.</div>}
         {lines.length === 0 && <div className="px-1.5 py-2 text-muted">{live ? "Waiting for log lines…" : "No lines yet."}</div>}
       </div>
-      <div className="flex items-center gap-2 border-t border-line px-3 py-1 text-[11px] text-muted"><span>{shown.length.toLocaleString()} shown · {lines.length.toLocaleString()} retained</span><button className="ml-auto text-accent" onClick={() => setStick(!stick)}>{stick ? "Following bottom · pause" : "Follow bottom"}</button></div>
+      <div className="flex items-center gap-2 border-t border-line px-3 py-1 text-[11px] text-muted"><span>{shown.length.toLocaleString()} shown · {lines.length.toLocaleString()} retained</span><button className="ml-auto text-accent" onClick={() => setStick(!stick)}>{stick ? "Stop auto-scroll" : "Auto-scroll"}</button></div>
       {!stick && (
         <button
           onClick={() => setStick(true)}
@@ -171,12 +177,13 @@ function highlight(text: string, needle: string) {
 function Chip({ active, onClick, tone, children }: { active: boolean; onClick: () => void; tone?: "bad" | "warn"; children: ReactNode }) {
   return (
     <button
+      aria-pressed={active}
       onClick={onClick}
       className={clsx(
         "h-6 rounded-full px-2.5 text-xs",
         active ? "bg-accent-bg text-text" : "border border-line",
-        !active && tone === "bad" && "text-[#FFA8A8]",
-        !active && tone === "warn" && "text-[#F7CB6A]",
+        !active && tone === "bad" && "text-bad",
+        !active && tone === "warn" && "text-warn",
         !active && !tone && "text-muted",
       )}
     >
@@ -187,7 +194,7 @@ function Chip({ active, onClick, tone, children }: { active: boolean; onClick: (
 
 function IconBtn({ label, onClick, active, children }: { label: string; onClick: () => void; active?: boolean; children: ReactNode }) {
   return (
-    <button aria-label={label} title={label} onClick={onClick} className={clsx("grid h-7 w-7 place-items-center rounded-md border border-line", active ? "bg-accent-bg text-text" : "text-muted hover:text-text")}>
+    <button aria-label={label} aria-pressed={active} title={label} onClick={onClick} className={clsx("grid h-7 w-7 place-items-center rounded-md border border-line", active ? "bg-accent-bg text-text" : "text-muted hover:text-text")}>
       {children}
     </button>
   );

@@ -1,11 +1,14 @@
 import { COMPUTER_ID } from "../local/target";
-import { useMemo, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
-import { Box, Database, Download, Loader2, Play, RotateCw, ScrollText, Search, ShieldCheck, Square, SquareTerminal, Trash2, X, Zap } from "lucide-react";
+import { Box, Database, Download, Loader2, Maximize2, Minimize2, MoreHorizontal, Play, RotateCw, ScrollText, Search, ShieldCheck, Square, SquareTerminal, Trash2, X, Zap } from "lucide-react";
 import { api, asCoreError } from "../../ipc/api";
 import type { Container } from "../../ipc/bindings/Container";
-import { askConfirm } from "../../stores/dialogs";
-import { dockerCli, isProblem, statsFor, useDocker, useDockerSudo, useImageImports } from "../../stores/docker";
+import { askConfirm, askText } from "../../stores/dialogs";
+import { ContextMenu, type MenuItem } from "../../ui/ContextMenu";
+import { ResizablePanel } from "../../ui/ResizablePanel";
+import { ContainerTable, type ContainerFilter } from "./ContainerTable";
+import { dockerCli, isProblem, useDocker, useDockerSudo, useImageImports } from "../../stores/docker";
 import { DownloadLogsDialog, ImageExportStatus, ImageImportStatus, LogExportStatus, SudoButton, SudoDialog } from "./DockerTools";
 import { DockerTabs, ImagesView, type DockerTab } from "./ImagesView";
 import { useHosts } from "../../stores/hosts";
@@ -16,7 +19,6 @@ import { streamKey, useLogs } from "../../stores/logs";
 import { useTabs } from "../../stores/tabs";
 import { HistoryLogViewer } from "../logs/HistoryLogViewer";
 import { appliesToContainer, useSnippets } from "../../stores/snippets";
-import { askText } from "../../stores/dialogs";
 import { runInContainer } from "../snippets/run";
 import { shellQuote } from "../files/quote";
 import { terminalRegistry } from "../server-tab/terminal/registry";
@@ -33,7 +35,10 @@ export function DockerView({ hostId, visible: active = true, disconnected = fals
   const select = useDocker((s) => s.select);
   const host = useHosts((s) => s.hosts.find((h) => h.id === hostId));
   const [q, setQ] = useState("");
-  const [problems, setProblems] = useState(false);
+  const [filter, setFilter] = useState<ContainerFilter>("all");
+  const [expandedFor, setExpandedFor] = useState<string | null>(null);
+  const table = useRef<HTMLElement>(null);
+  const restoreFocus = useRef<HTMLElement | null>(null);
   const [busy, setBusy] = useState<Record<string, Act | "sql" | undefined>>({});
   const [err, setErr] = useState<string | null>(null);
   const [dialog, setDialog] = useState<"sudo" | "logs" | null>(null);
@@ -41,7 +46,6 @@ export function DockerView({ hostId, visible: active = true, disconnected = fals
   const remote = hostId !== COMPUTER_ID;
 
   const containers = d?.containers ?? noContainers;
-  const f = q.trim().toLowerCase();
   const { running, problemCount } = useMemo(() => {
     let running = 0;
     let problemCount = 0;
@@ -52,23 +56,29 @@ export function DockerView({ hostId, visible: active = true, disconnected = fals
     return { running, problemCount };
   }, [containers]);
 
-  // The Problems toggle hides once no container is a problem (e.g. after a restart),
-  // so the filter must switch off with it or every row stays hidden with no way back.
-  const onlyProblems = problems && problemCount > 0;
-  const groups = useMemo(() => {
-    const m = new Map<string, Container[]>();
-    for (const c of containers) {
-      if (onlyProblems && !isProblem(c)) continue;
-      if (f && !c.name.toLowerCase().includes(f) && !c.image.toLowerCase().includes(f) && !(c.project ?? "").toLowerCase().includes(f)) continue;
-      const k = c.project ?? "";
-      const group = m.get(k);
-      if (group) group.push(c);
-      else m.set(k, [c]);
-    }
-    return [...m.entries()].sort(([a], [b]) => (a === "" ? 1 : b === "" ? -1 : a.localeCompare(b)));
-  }, [containers, f, onlyProblems]);
-
   const selected = containers.find((c) => c.id === d?.selected) ?? null;
+  const showLogs = selected && (active || disconnected);
+  const expanded = !!showLogs && expandedFor === selected?.id;
+  const filters = [
+    { value: "all", label: "All", count: containers.length },
+    { value: "running", label: "Running", count: running },
+    { value: "stopped", label: "Stopped", count: containers.length - running },
+    { value: "problems", label: "Problems", count: problemCount },
+  ] as const;
+
+  const closeLogs = () => {
+    const trigger = [...(table.current?.querySelectorAll<HTMLButtonElement>("[data-log-container]") ?? [])]
+      .find((button) => button.dataset.logContainer === selected?.id);
+    restoreFocus.current = trigger ?? table.current?.querySelector<HTMLInputElement>("input") ?? null;
+    setExpandedFor(null);
+    select(hostId, null);
+  };
+  useLayoutEffect(() => {
+    if (selected || !restoreFocus.current) return;
+    restoreFocus.current.focus();
+    restoreFocus.current = null;
+  }, [selected]);
+
   const prod = host?.env_label === "prod";
 
   const act = async (c: Container, a: Act) => {
@@ -170,18 +180,16 @@ export function DockerView({ hostId, visible: active = true, disconnected = fals
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-3 bg-bg p-3 min-[1250px]:flex-row">
-      <section aria-label="Containers" className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-panel">
+    <div className="flex h-full min-h-0 gap-2 bg-bg p-2" onKeyDown={(event) => {
+      if (event.key !== "Escape" || event.defaultPrevented || !active || !showLogs || dialog) return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeLogs();
+    }}>
+      <section ref={table} aria-label="Containers" hidden={expanded}
+        className={clsx("min-w-0 flex-1 flex-col overflow-hidden rounded-lg border border-line bg-panel", expanded ? "hidden" : "flex")}>
         <div className="flex flex-wrap items-center gap-2.5 border-b border-line px-3.5 py-2.5">
           <DockerTabs value={tab} onChange={setTab} />
-          <span className="text-xs text-muted">
-            {running} running · {containers.length - running} stopped
-          </span>
-          {problemCount > 0 && (
-            <button onClick={() => setProblems(!onlyProblems)} className={clsx("h-6 rounded-full px-2.5 text-xs", onlyProblems ? "bg-[#352F20] text-[#F7CB6A]" : "border border-[#6A5828] text-[#F7CB6A]")}>
-              Problems {problemCount}
-            </button>
-          )}
           {d.error && !disconnected && (
             <span className="text-xs text-[#F7CB6A]">
               {d.error} <button className="underline" onClick={() => useDocker.getState().forget(hostId)}>Reload Docker</button>
@@ -198,116 +206,57 @@ export function DockerView({ hostId, visible: active = true, disconnected = fals
             title="Download logs of chosen containers as a zip"
             className="flex h-7 items-center gap-1.5 rounded-md border border-line px-2 text-xs text-muted hover:text-text disabled:opacity-50"
           >
-            <Download size={12} /> Logs zip
+            <Download size={12} /> Export logs
           </button>
           {remote && <SudoButton hostId={hostId} onOpen={() => setDialog("sudo")} disabled={disconnected} />}
+        </div>
+        <div className="flex flex-wrap gap-1 border-b border-line px-3 py-1.5" role="group" aria-label="Container state">
+          {filters.map(({ value, label, count }) => (
+            <button key={value} type="button" aria-pressed={filter === value} aria-label={`${label} ${count}`} onClick={() => setFilter(value)}
+              className={clsx("flex h-6 items-center gap-1.5 rounded px-2 text-xs hover:bg-panel2", filter === value ? "bg-accent-bg text-text" : "text-muted")}>
+              {label}
+              <span className={clsx("tabular-nums", value === "problems" && count > 0 ? "text-warn" : "text-muted")}>{count}</span>
+            </button>
+          ))}
         </div>
         <LogExportStatus hostId={hostId} />
         <ImageExportStatus hostId={hostId} />
         <ImageImportStatus hostId={hostId} disconnected={disconnected} onViewImages={viewImported} />
         {disconnected && <p className="m-0 border-b border-line px-3.5 py-2 text-xs text-warn">Server disconnected. Cached containers may be out of date. Reconnect to use Docker actions.</p>}
         {err && <div className="border-b border-[#5A2D33] bg-[#33232A] px-3.5 py-2 text-xs text-[#FFA8A8]">{err}</div>}
-        <div className="min-h-0 flex-1 overflow-auto">
-          <div className="min-w-[640px]">
-            <div className="grid grid-cols-[minmax(0,1.7fr)_minmax(0,1.3fr)_60px_120px_182px] gap-x-3 px-3.5 py-2 text-[11px] tracking-wider text-muted uppercase">
-              <span>Name</span>
-              <span>Image</span>
-              <span className="text-right">CPU</span>
-              <span className="text-right">Memory</span>
-              <span className="text-right">Actions</span>
-            </div>
-            {groups.map(([project, list]) => (
-              <div key={project || "_standalone"}>
-                <div className="flex items-center gap-2 border-y border-line bg-panel2 px-3.5 py-1.5 text-xs">
-                  <Box size={13} className="text-accent" />
-                  <span className="font-semibold">{project || "Standalone"}</span>
-                  <span className="text-muted">{project ? "compose" : ""} · {list.length}</span>
-                </div>
-                {list.map((c) => {
-                  const run = c.state === "running";
-                  const st = run ? statsFor(d, c) : undefined;
-                  const b = busy[c.id];
-                  return (
-                    <div
-                      key={c.id}
-                      onClick={() => select(hostId, c.id)}
-                      className={clsx(
-                        "grid h-[42px] cursor-pointer grid-cols-[minmax(0,1.7fr)_minmax(0,1.3fr)_60px_120px_182px] items-center gap-x-3 border-b border-[#303A4E] px-3.5",
-                        selected?.id === c.id ? "bg-[#26385A]" : "hover:bg-panel2",
-                      )}
-                    >
-                      <span className="flex min-w-0 items-center gap-2">
-                        <Dot c={c} />
-                        <span className="truncate font-medium">{c.name}</span>
-                        <span className={clsx("truncate text-[11px]", isProblem(c) ? "text-[#F7CB6A]" : "text-muted")} title={c.status}>
-                          {c.health === "unhealthy" ? "unhealthy" : c.state === "running" ? (c.health ?? "") : c.status.replace(/ ago$/, "")}
-                        </span>
-                      </span>
-                      <span className="truncate font-mono text-xs text-muted" title={c.image}>
-                        {c.image}
-                      </span>
-                      <span className="text-right font-mono text-xs">{run && st ? `${st.cpu_pct.toFixed(1)}%` : "—"}</span>
-                      <span className="truncate text-right font-mono text-xs" title={st?.mem_usage}>
-                        {run && st ? st.mem_usage.split(" / ")[0] : "—"}
-                      </span>
-                      <span className="flex justify-end gap-0.5" onClick={(e) => e.stopPropagation()}>
-                        <Btn label="Logs" onClick={() => select(hostId, c.id)}>
-                          <ScrollText size={14} />
-                        </Btn>
-                        <Btn label="Shell in container (opens a terminal in this tab)" onClick={() => shell(c)} disabled={disconnected || !run}>
-                          <SquareTerminal size={14} />
-                        </Btn>
-                        {isDatabaseImage(c.image) && (
-                          <Btn label="Open in SQL (this server's Database view)" onClick={() => void openInSql(c)} disabled={disconnected || !run || !!b}>
-                            {b === "sql" ? <Loader2 size={14} className="animate-spin" /> : <Database size={14} />}
-                          </Btn>
-                        )}
-                        <Btn label="Restart" onClick={() => void act(c, "restart")} disabled={disconnected || !!b}>
-                          {b === "restart" ? <Loader2 size={14} className="animate-spin" /> : <RotateCw size={14} />}
-                        </Btn>
-                        {run ? (
-                          <Btn label="Stop" onClick={() => void act(c, "stop")} disabled={disconnected || !!b}>
-                            {b === "stop" ? <Loader2 size={14} className="animate-spin" /> : <Square size={13} />}
-                          </Btn>
-                        ) : (
-                          <Btn label="Start" onClick={() => void act(c, "start")} disabled={disconnected || !!b}>
-                            {b === "start" ? <Loader2 size={14} className="animate-spin" /> : <Play size={13} />}
-                          </Btn>
-                        )}
-                        <Btn label="Remove" onClick={() => void act(c, "remove")} disabled={disconnected || !!b || run}>
-                          <Trash2 size={13} />
-                        </Btn>
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            ))}
-            {containers.length === 0 && <div className="px-4 py-6 text-center text-muted">No containers.</div>}
-            {containers.length > 0 && groups.length === 0 && (
-              <div className="px-4 py-6 text-center text-muted">
-                No containers match{onlyProblems ? " the Problems filter" : ""}{f ? ` “${q.trim()}”` : ""}.{" "}
-                <button
-                  className="underline"
-                  onClick={() => {
-                    setQ("");
-                    setProblems(false);
-                  }}
-                >
-                  Show all
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
+        <ContainerTable
+          docker={d}
+          containers={containers}
+          filter={filter}
+          query={q}
+          selected={selected?.id ?? null}
+          onSelect={(container) => select(hostId, container.id)}
+          onReset={() => { setFilter("all"); setQ(""); }}
+          actions={(container) => (
+            <ContainerActions
+              container={container}
+              active={active}
+              disconnected={disconnected}
+              busy={busy[container.id]}
+              logsOpen={selected?.id === container.id}
+              onLogs={() => select(hostId, container.id)}
+              onShell={() => shell(container)}
+              onAction={(action) => void act(container, action)}
+              onSql={() => void openInSql(container)}
+            />
+          )}
+        />
       </section>
 
       {!disconnected && dialog === "sudo" && <SudoDialog hostId={hostId} onClose={() => setDialog(null)} />}
       {!disconnected && dialog === "logs" && <DownloadLogsDialog hostId={hostId} containers={containers} preselect={selected?.id ?? null} onClose={() => setDialog(null)} />}
-      {selected && (active || disconnected) && (
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-line min-[1250px]:w-[44%] min-[1250px]:flex-none">
-          <ContainerLogs key={selected.id} hostId={hostId} container={selected} disconnected={disconnected} onClose={() => select(hostId, null)} />
-        </div>
+      {showLogs && (
+        <ResizablePanel id="docker-logs" label="Resize container logs" side="right" initialWidth={416}
+          minWidth={304} maxWidth={900} maxViewportRatio={0.68} minRemainingWidth={244}
+          className={clsx("min-w-0 rounded-lg border border-line bg-panel", expanded && "w-full! max-w-none! [&>[role=separator]]:hidden")}>
+          <ContainerLogs key={selected.id} hostId={hostId} container={selected} disconnected={disconnected}
+            expanded={expanded} onExpand={() => setExpandedFor(expanded ? null : selected.id)} onClose={closeLogs} />
+        </ResizablePanel>
       )}
     </div>
   );
@@ -352,49 +301,107 @@ function QuickCommands({ hostId, container }: { hostId: string; container: Conta
   );
 }
 
-function ContainerLogs({ hostId, container, disconnected, onClose }: { hostId: string; container: Container; disconnected: boolean; onClose: () => void }) {
+function ContainerLogs({ hostId, container, disconnected, expanded, onExpand, onClose }: {
+  hostId: string;
+  container: Container;
+  disconnected: boolean;
+  expanded: boolean;
+  onExpand: () => void;
+  onClose: () => void;
+}) {
   const stream = useLogs((s) => s.streams[streamKey(hostId, `docker:${container.id}`)]);
   const clear = useLogs((s) => s.clear);
+  const expandLabel = expanded ? "Restore log panel" : "Expand logs";
+  const logButton = "flex h-7 items-center gap-1.5 rounded-md border border-line px-2 text-xs text-muted hover:bg-panel2 hover:text-text";
   return (
-    <div className="flex h-full min-h-0 flex-col">
-    {hostId !== COMPUTER_ID && !disconnected && <QuickCommands hostId={hostId} container={container} />}
-    <div className="min-h-0 flex-1">
-    <HistoryLogViewer
-      hostId={hostId}
-      source="docker"
-      target={container.id}
-      visible={!disconnected}
-      title={
-        <span>
-          Logs <span className="ml-1 font-mono text-xs font-normal text-accent">{container.name}</span>
-        </span>
-      }
-      lines={stream?.lines ?? []}
-      ended={stream?.ended ?? null}
-      dropped={stream?.dropped ?? 0}
-      live
-      onClear={() => clear(hostId, `docker:${container.id}`)}
-      actions={
-        <button aria-label="Close logs" title="Close logs" onClick={onClose} className="grid h-7 w-7 place-items-center rounded-md border border-line text-muted hover:text-text">
-          <X size={13} />
-        </button>
-      }
-    />
-    </div>
+    <div className="h-full min-h-0 overflow-hidden rounded-lg">
+      <HistoryLogViewer
+        hostId={hostId}
+        source="docker"
+        target={container.id}
+        visible={!disconnected}
+        tools={hostId !== COMPUTER_ID && !disconnected && <QuickCommands hostId={hostId} container={container} />}
+        title={
+          <span className="flex min-w-0 items-center gap-2">
+            <span>Logs</span>
+            <span className="truncate font-mono text-xs font-normal text-accent" title={container.name}>{container.name}</span>
+          </span>
+        }
+        lines={stream?.lines ?? []}
+        ended={stream?.ended ?? null}
+        dropped={stream?.dropped ?? 0}
+        live
+        onClear={() => clear(hostId, `docker:${container.id}`)}
+        actions={
+          <>
+            <button type="button" aria-label={expandLabel} title={expandLabel} onClick={onExpand} className={logButton}>
+              {expanded ? <Minimize2 size={12} aria-hidden /> : <Maximize2 size={12} aria-hidden />}
+              {expanded ? "Restore" : "Expand"}
+            </button>
+            <button type="button" aria-label="Close logs" title="Close logs" onClick={onClose} className={logButton}>
+              <X size={12} aria-hidden /> Close
+            </button>
+          </>
+        }
+      />
     </div>
   );
 }
 
-function Dot({ c }: { c: Container }) {
-  const color =
-    c.state === "running" ? (c.health === "unhealthy" ? "bg-bad" : c.health === "starting" ? "bg-warn" : "bg-ok") : c.state === "restarting" ? "bg-warn" : isProblem(c) ? "bg-bad" : "bg-[#6B7690]";
-  return <span aria-label={c.state} className={clsx("h-2 w-2 flex-none rounded-full", color)} />;
-}
-
-function Btn({ label, onClick, disabled, children }: { label: string; onClick: () => void; disabled?: boolean; children: React.ReactNode }) {
+function ContainerActions({ container, active, disconnected, busy, logsOpen, onLogs, onShell, onAction, onSql }: {
+  container: Container;
+  active: boolean;
+  disconnected: boolean;
+  busy: Act | "sql" | undefined;
+  logsOpen: boolean;
+  onLogs: () => void;
+  onShell: () => void;
+  onAction: (action: Act) => void;
+  onSql: () => void;
+}) {
+  const [anchor, setAnchor] = useState<{ x: number; y: number } | null>(null);
+  const moreButton = useRef<HTMLButtonElement>(null);
+  const close = useCallback(() => {
+    setAnchor(null);
+    moreButton.current?.focus();
+  }, []);
+  useLayoutEffect(() => {
+    if (!active || disconnected) setAnchor(null);
+  }, [active, disconnected]);
+  const running = container.state === "running";
+  const disabled = disconnected || !!busy;
+  const open = active && !disabled && anchor;
+  const items: MenuItem[] = [];
+  if (open) {
+    if (isDatabaseImage(container.image)) {
+      items.push({ label: "Open in SQL", icon: <Database size={12} />, disabled: !running, onClick: onSql }, { kind: "separator" });
+    }
+    items.push(
+      { label: "Restart", icon: <RotateCw size={12} />, onClick: () => onAction("restart") },
+      running
+        ? { label: "Stop", icon: <Square size={12} />, onClick: () => onAction("stop") }
+        : { label: "Start", icon: <Play size={12} />, onClick: () => onAction("start") },
+      { label: "Remove", icon: <Trash2 size={12} />, disabled: running, danger: true, onClick: () => onAction("remove") },
+    );
+  }
+  const button = "flex h-6 items-center gap-1 rounded px-1 text-xs text-muted hover:bg-line hover:text-text";
   return (
-    <button aria-label={label} title={label} onClick={onClick} disabled={disabled} className="grid h-[30px] w-[30px] place-items-center rounded-md text-muted hover:bg-line hover:text-text">
-      {children}
-    </button>
+    <div className="flex justify-end gap-1">
+      <button type="button" aria-label={`Logs for ${container.name}`} aria-pressed={logsOpen} data-log-container={container.id} onClick={onLogs}
+        className={clsx(button, logsOpen && "text-accent")}>
+        <ScrollText size={12} aria-hidden /> Logs
+      </button>
+      <button type="button" aria-label={`Shell in ${container.name}`} disabled={disconnected || !running} onClick={onShell} className={button}>
+        <SquareTerminal size={12} aria-hidden /> Shell
+      </button>
+      <button type="button" ref={moreButton} aria-label={`More actions for ${container.name}`} aria-haspopup="menu" aria-expanded={!!open}
+        disabled={disabled} className={button} onClick={(event) => {
+          const bounds = event.currentTarget.getBoundingClientRect();
+          setAnchor({ x: bounds.left, y: bounds.bottom + 2 });
+        }}>
+        {busy ? <Loader2 size={12} className="animate-spin" aria-hidden /> : <MoreHorizontal size={12} aria-hidden />} More
+      </button>
+      {open && <ContextMenu {...open} items={items} onClose={close} />}
+    </div>
   );
 }
