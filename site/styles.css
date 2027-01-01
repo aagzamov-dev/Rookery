@@ -224,34 +224,17 @@ h3 {
 /* ---------------------------------------------------------------- hero */
 
 .hero {
-  padding-top: 96px;
+  padding-top: 64px;
   display: flex;
   flex-direction: column;
   align-items: center;
   text-align: center;
-  gap: 24px;
-}
-.pill {
-  margin: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  padding: 6px 14px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  font-size: 14px;
-  color: var(--muted);
-}
-.dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--ok);
+  gap: 16px;
 }
 .hero h1 {
-  font-size: clamp(40px, 6vw, 64px);
-  line-height: 1.05;
-  font-weight: 700;
+  font-size: clamp(36px, 5vw, 60px);
+  line-height: 1.08;
+  font-weight: 600;
   letter-spacing: -0.03em;
   max-width: 860px;
 }
@@ -269,7 +252,7 @@ h3 {
   margin-top: 8px;
 }
 .dl-buttons .btn {
-  min-width: 260px;
+  min-width: 220px;
 }
 .meta {
   margin: 0;
@@ -300,22 +283,23 @@ h3 {
 /* ---------------------------------------------------------------- tour (slider) */
 
 .tour {
-  padding-top: 64px;
+  padding-top: 48px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 8px;
 }
 .tour-tabs {
   display: flex;
   justify-content: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 4px;
+  padding: 4px;
 }
 .tour-tabs button {
   height: 36px;
   padding: 0 14px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
+  border-radius: 8px;
+  border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
   font: inherit;
@@ -325,6 +309,7 @@ h3 {
 }
 .tour-tabs button:hover {
   color: var(--text);
+  background: var(--panel);
 }
 .tour-tabs button[aria-selected="true"] {
   background: var(--accent-bg);
@@ -342,25 +327,34 @@ h3 {
   border: 1px solid var(--line);
   border-radius: 16px;
   background: var(--term);
-  box-shadow: 0 40px 120px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.24);
 }
 .tour-track::-webkit-scrollbar {
   display: none;
 }
 .slide {
   flex: 0 0 100%;
-  margin: 0;
+  min-width: 0;
   scroll-snap-align: start;
+  display: flex;
+  flex-direction: column;
+}
+.slide figure {
+  flex: 1;
+  margin: 0;
   display: flex;
   flex-direction: column;
 }
 .slide img {
   width: 100%;
   aspect-ratio: 16 / 10;
-  object-fit: cover;
-  object-position: top left;
+  object-fit: contain;
 }
 .slide figcaption {
+  flex: 1;
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
   padding: 16px 20px;
   border-top: 1px solid var(--line);
   background: var(--panel);
@@ -368,6 +362,7 @@ h3 {
   color: var(--muted);
 }
 .slide figcaption b {
+  flex: none;
   color: var(--text);
   font-weight: 600;
 }
@@ -398,10 +393,10 @@ h3 {
 /* ---------------------------------------------------------------- sections */
 
 .section {
-  padding-top: 128px;
+  padding-top: 96px;
   display: flex;
   flex-direction: column;
-  gap: 40px;
+  gap: 32px;
 }
 .section > h2,
 .section-head h2,
@@ -435,7 +430,7 @@ h3 {
   padding: 24px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 .card svg {
   width: 24px;
@@ -457,7 +452,7 @@ h3 {
 }
 
 .show {
-  padding-top: 112px;
+  padding-top: 96px;
   display: grid;
   grid-template-columns: minmax(0, 4fr) minmax(0, 8fr);
   gap: 48px;
@@ -484,20 +479,14 @@ h3 {
 }
 .checks {
   margin: 0;
-  padding: 0;
-  list-style: none;
+  padding: 0 0 0 20px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   color: var(--muted);
 }
-.checks li {
-  display: flex;
-  gap: 10px;
-}
-.checks li::before {
-  content: "✓";
-  color: var(--ok);
+.checks li::marker {
+  color: var(--accent);
 }
 .shot {
   border: 1px solid var(--line);
@@ -637,12 +626,6 @@ h3 {
   text-align: center;
   gap: 16px;
 }
-.cta p {
-  margin: 0;
-  font-size: 18px;
-  color: var(--muted);
-}
-
 .foot {
   padding-top: 80px;
   padding-bottom: 48px;
@@ -823,13 +806,10 @@ h3 {
     margin-right: auto;
   }
   .hero {
-    padding-top: 48px;
+    padding-top: 40px;
     align-items: stretch;
     text-align: left;
-    gap: 18px;
-  }
-  .pill {
-    align-self: flex-start;
+    gap: 16px;
   }
   .phone-note {
     flex-wrap: wrap;
@@ -842,19 +822,20 @@ h3 {
   }
   .dl-buttons {
     flex-direction: column;
+    gap: 8px;
   }
   .dl-buttons .btn {
+    height: 48px;
     min-width: 0;
     width: 100%;
   }
   .tour {
-    padding-top: 40px;
+    padding-top: 32px;
   }
   .tour-tabs {
     justify-content: flex-start;
     flex-wrap: nowrap;
     overflow-x: auto;
-    scrollbar-width: none;
     margin-inline: -20px;
     padding-inline: 20px;
   }
@@ -863,6 +844,11 @@ h3 {
   }
   .tour-arrow {
     display: none;
+  }
+  .slide figcaption {
+    flex-direction: column;
+    gap: 4px;
+    padding: 12px 16px;
   }
   .section {
     padding-top: 72px;
@@ -873,10 +859,10 @@ h3 {
   }
   .cards {
     grid-template-columns: minmax(0, 1fr);
-    gap: 10px;
+    gap: 12px;
   }
   .card {
-    padding: 18px;
+    padding: 20px;
   }
   .panel {
     padding: 20px;

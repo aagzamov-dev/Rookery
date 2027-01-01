@@ -10,7 +10,7 @@ export type MenuItem =
   | { kind: "separator" }
   | { kind: "label"; label: string };
 
-type MenuProps = { x: number; y: number; items: MenuItem[]; onClose: () => void; className?: string };
+type MenuProps = { x: number; y: number; items: MenuItem[]; onClose: () => void; className?: string; label?: string; trigger?: HTMLElement };
 
 /** Portals live outside the hidden shell. Unmount their global handlers on lock too. */
 export function ContextMenu(props: MenuProps) {
@@ -18,55 +18,75 @@ export function ContextMenu(props: MenuProps) {
 }
 
 /** Right-click menu at the pointer. Closes on outside click, Esc, scroll or blur. */
-function VisibleMenu({ x, y, items, onClose, className }: MenuProps) {
+function VisibleMenu({ x, y, items, onClose, className, label, trigger }: MenuProps) {
   const ref = useRef<HTMLDivElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
   const [pos, setPos] = useState({ x, y });
 
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && !el.contains(active)) opener.current ??= active;
     const r = el.getBoundingClientRect();
-    setPos({ x: Math.min(x, window.innerWidth - r.width - 8), y: Math.min(y, window.innerHeight - r.height - 8) });
-    el.querySelector<HTMLButtonElement>("button:not([disabled])")?.focus();
-  }, [x, y]);
+    setPos({ x: Math.max(8, Math.min(x, window.innerWidth - r.width - 8)), y: Math.max(8, Math.min(y, window.innerHeight - r.height - 8)) });
+    if (active === el || !el.contains(active)) (el.querySelector<HTMLButtonElement>("button:not([disabled])") ?? el).focus();
+  }, [x, y, items]);
+
+  const closeWithFocus = useCallback(() => {
+    const previous = trigger ?? opener.current;
+    if (previous?.isConnected && !previous.closest("[hidden], [inert]")) previous.focus();
+    onClose();
+  }, [onClose, trigger]);
 
   useEffect(() => {
-    const down = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && onClose();
+    const outside = (e: Event) => {
+      if (!(e.target instanceof Node) || ref.current?.contains(e.target)) return;
+      if (e.type === "mousedown" && trigger?.contains(e.target)) return;
+      onClose();
+    };
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        onClose();
-      } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        closeWithFocus();
+      } else if (e.key === "Tab") {
+        closeWithFocus();
+      } else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) {
         e.preventDefault();
         const list = [...(ref.current?.querySelectorAll<HTMLButtonElement>("button:not([disabled])") ?? [])];
-        const i = list.indexOf(document.activeElement as HTMLButtonElement);
-        list[(i + (e.key === "ArrowDown" ? 1 : -1) + list.length) % list.length]?.focus();
+        if (!list.length) return;
+        const index = list.findIndex((item) => item === document.activeElement);
+        if (e.key === "Home" || (index < 0 && e.key === "ArrowDown")) list[0].focus();
+        else if (e.key === "End" || index < 0) list.at(-1)?.focus();
+        else list[(index + (e.key === "ArrowDown" ? 1 : -1) + list.length) % list.length].focus();
       }
     };
-    window.addEventListener("mousedown", down, true);
+    window.addEventListener("mousedown", outside, true);
     window.addEventListener("keydown", key, true);
     window.addEventListener("blur", onClose);
-    window.addEventListener("wheel", onClose, { passive: true });
+    window.addEventListener("wheel", outside, { passive: true });
     return () => {
-      window.removeEventListener("mousedown", down, true);
+      window.removeEventListener("mousedown", outside, true);
       window.removeEventListener("keydown", key, true);
       window.removeEventListener("blur", onClose);
-      window.removeEventListener("wheel", onClose);
+      window.removeEventListener("wheel", outside);
     };
-  }, [onClose]);
+  }, [closeWithFocus, onClose, trigger]);
 
   return createPortal(
     <div
       ref={ref}
       role="menu"
-      className={clsx("fixed z-50 min-w-[200px] rounded-lg border border-line bg-panel p-1 shadow-xl", className)}
+      aria-label={label}
+      tabIndex={-1}
+      className={clsx("fixed z-50 max-h-[calc(100vh-16px)] min-w-[min(200px,calc(100vw-16px))] max-w-[calc(100vw-16px)] overflow-auto rounded-lg border border-line bg-panel p-1 shadow-xl", className)}
       style={{ left: pos.x, top: pos.y }}
       onContextMenu={(e) => e.preventDefault()}
     >
       {items.map((it, i) =>
         it.kind === "separator" ? (
-          <div key={i} className="my-1 h-px bg-line" />
+          <div key={i} role="separator" className="my-1 h-px bg-line" />
         ) : it.kind === "label" ? (
           <div key={i} className="px-2.5 pt-1.5 pb-1 text-[11px] font-semibold text-muted">
             {it.label}
@@ -76,18 +96,19 @@ function VisibleMenu({ x, y, items, onClose, className }: MenuProps) {
             key={i}
             role={it.checked === undefined ? "menuitem" : "menuitemcheckbox"}
             aria-checked={it.checked}
+            tabIndex={-1}
             disabled={it.disabled}
             onClick={() => {
-              onClose();
+              closeWithFocus();
               it.onClick();
             }}
             className={clsx(
-              "flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-[13px] outline-none disabled:opacity-40",
+              "flex min-h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-[13px] outline-none disabled:opacity-40",
               it.danger ? "text-prod-fg hover:bg-[#33232A] focus:bg-[#33232A]" : "hover:bg-panel2 focus:bg-panel2",
             )}
           >
             <span className="grid w-4 place-items-center text-muted">{it.checked ? <Check size={13} className="text-accent" /> : it.icon}</span>
-            <span className="flex-1">{it.label}</span>
+            <span className="flex-1 [overflow-wrap:anywhere]">{it.label}</span>
           </button>
         ),
       )}
@@ -98,12 +119,13 @@ function VisibleMenu({ x, y, items, onClose, className }: MenuProps) {
 
 /** `const menu = useContextMenu(); <div onContextMenu={menu.open(items)}>…{menu.node}` */
 export function useContextMenu(className?: string) {
-  const [state, setState] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
+  const [state, setState] = useState<{ x: number; y: number; items: MenuItem[]; trigger?: HTMLElement } | null>(null);
   const unlocked = useVault((s) => !!s.status?.unlocked);
   const close = useCallback(() => setState(null), []);
   useEffect(() => { if (!unlocked) setState(null); }, [unlocked]);
   return {
     close,
+    isOpen: state !== null && unlocked,
     open: (items: MenuItem[] | (() => MenuItem[])) => (e: React.MouseEvent) => {
       e.preventDefault();
       e.stopPropagation();
@@ -114,8 +136,10 @@ export function useContextMenu(className?: string) {
       e.preventDefault();
       e.stopPropagation();
       const r = e.currentTarget.getBoundingClientRect();
-      setState({ x: r.left, y: r.bottom + 2, items: typeof items === "function" ? items() : items });
+      const trigger = e.currentTarget;
+      const nextItems = typeof items === "function" ? items() : items;
+      setState((current) => current?.trigger === trigger ? null : { x: r.left, y: r.bottom + 2, items: nextItems, trigger });
     },
-    node: state && unlocked && <ContextMenu x={state.x} y={state.y} items={state.items} onClose={() => setState(null)} className={className} />,
+    node: state && unlocked && <ContextMenu {...state} onClose={close} className={className} />,
   };
 }

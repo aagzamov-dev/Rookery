@@ -358,14 +358,16 @@ export function FileTree({ hostId, visible, disconnected, activePath, onOpen, on
             <button
               key="more"
               disabled={disconnected}
+              aria-label="Show parent folders"
+              aria-haspopup="menu"
               title={hidden.map((h) => h[1]).join("\n")}
-              onClick={menu.open(() => hidden.map(([name, path]) => ({ label: name, icon: <Folder size={13} />, onClick: () => go(path) })))}
+              onClick={menu.below(() => hidden.map(([name, path]) => ({ label: name, icon: <Folder size={13} />, onClick: () => go(path) })))}
               className="flex-none rounded px-1 text-muted hover:bg-panel2 hover:text-text"
             >
               …
             </button>
           ) : (
-            <span key={c[1]} className={clsx("flex min-w-0 items-center", i === shown.length - 1 ? "flex-none" : "")}>
+            <span key={c[1]} className="flex min-w-0 items-center">
               {i > 1 && <span className="flex-none px-0.5 text-line">/</span>}
               <button
                 disabled={disconnected}
@@ -385,11 +387,11 @@ export function FileTree({ hostId, visible, disconnected, activePath, onOpen, on
           {pins.map((p) => (
             <div key={p} className={clsx("group/p flex h-6 items-center gap-1.5 pr-1 pl-3 text-[13px] hover:bg-panel2", activePath === p && "bg-accent-bg")}>
               <Pin size={11} className="flex-none text-accent" />
-              <button disabled={disconnected} onClick={() => onOpen(p)} title={p} className="min-w-0 flex-1 truncate text-left outline-none">
+              <button disabled={disconnected} onClick={() => onOpen(p)} title={p} className="min-w-0 flex-1 truncate rounded text-left">
                 {p.slice(p.lastIndexOf("/") + 1)} <span className="text-[11px] text-muted">{parentPath(p)}</span>
               </button>
-              <button aria-label={`Unpin ${p}`} onClick={() => useEditor.getState().togglePin(hostId, p)} className="invisible grid h-5 w-5 place-items-center rounded text-muted group-hover/p:visible hover:text-text">
-                <X size={11} />
+              <button aria-label={`Unpin ${p}`} onClick={() => useEditor.getState().togglePin(hostId, p)} className="grid h-5 w-5 flex-none place-items-center rounded text-muted opacity-0 group-focus-within/p:opacity-100 group-hover/p:opacity-100 hover:text-text [@media(hover:none)]:opacity-100">
+                <X size={11} aria-hidden />
               </button>
             </div>
           ))}

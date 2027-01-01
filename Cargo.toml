@@ -4,7 +4,7 @@ members = ["crates/rookery-core", "crates/rookery-tauri"]
 exclude = ["vendor/glib"]
 
 [workspace.package]
-version = "1.4.1"
+version = "1.5.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.94"

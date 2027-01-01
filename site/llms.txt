@@ -1,6 +1,6 @@
 # Rookery
 
-> Rookery is a free, open-source (MIT) SSH client and server manager for Windows 10 / 11 and macOS (Apple Silicon and Intel). One tab per server with its terminal, SFTP files, a safe remote file editor, Docker, logs, services, processes and databases. Everything is stored encrypted on the user's own computer: no account, no cloud, no tracking.
+> Rookery is a free, open-source (MIT) SSH client and server manager for Windows 10 and 11, macOS (Apple Silicon and Intel), and Ubuntu 22.04 or newer (x64). Each server has a workspace for its terminal, files, editor, Git, Docker, logs, services, processes, and databases.
 
 - Website: https://aagzamov-dev.github.io/Rookery/
 - Source code: https://github.com/aagzamov-dev/Rookery
@@ -9,19 +9,22 @@
 
 ## What it does
 
-- Terminal: fast SSH terminal with tabs, snippets with variables, search, session logs and highlighted ERROR / WARN lines.
-- Files: SFTP browser with drag and drop that can follow the terminal's current folder.
-- Editor: edit remote text files (.env, YAML, nginx, JSON, code) with highlighting, formatting and problem checks. Saving checks the file was not changed by someone else (SHA-256); if it was, a three-way merge is shown instead of overwriting. A backup of the previous version is kept locally. Can save with sudo.
-- Docker: containers grouped by compose project, live CPU and memory, logs, start / stop / restart, shell.
-- Databases: PostgreSQL, MySQL and MariaDB through the server's SSH session or directly. Tables open like HeidiSQL (data, filters, sorting, structure, foreign keys). Production connections are read-only until changes are allowed and committed.
-- Dashboard: all servers at a glance (CPU, RAM, disk, containers) with a needs-attention list.
+- Terminal: SSH shell tabs, persistent tmux sessions, snippets with variables, and selective command output export to Markdown.
+- Files: SFTP browsing, drag and drop, a panel that can follow the terminal folder, and transfer progress and history.
+- Editor: search remote file names or contents and open matches at the matching line. Edit remote files with local version history and a merge view when the remote file changes.
+- Git: review diffs, stage changes, and browse stashes, history, and blame in the server workspace.
+- Docker: filter by container status, collapse Compose groups, and view live CPU and memory use beside a resizable log panel.
+- Databases: access PostgreSQL, MySQL, and MariaDB directly or through an SSH tunnel. Search for tables and columns, filter rows, view structure, and pin tabs. Production connections open read-only by default.
+- Dashboard: find servers in list or grid view and check CPU, memory, disk use, and what needs attention.
+- Services, processes, and logs: inspect services and processes, filter logs, and copy or download matching lines.
+- Server logins: store a private login for a single server, reuse a saved identity, or inherit a group's login.
 - Import servers from MobaXterm, PuTTY and ~/.ssh/config.
 - Backup and sync between your computers through an encrypted file in a folder you choose (for example Google Drive or Dropbox).
 
 ## Security
 
-- Passwords, keys and tokens are kept in a local vault encrypted with the user's master password.
-- Rookery only connects to the user's own servers.
+- Passwords, keys, and tokens are kept in a local vault encrypted with the user's master password. Workspace settings and optional session logs are stored locally outside the vault.
+- No Rookery account or hosted sync service is required.
 - Updates are signed and verified before they install.
 
 ## Install
@@ -29,8 +32,9 @@
 - Download Rookery from the [official releases](https://github.com/aagzamov-dev/Rookery/releases). Check the platform, version and filename. Compare the SHA-256 digest with the release asset digest when available.
 - **Windows** uses a per-user installer. If SmartScreen warns you, pause installation until you can verify the unsigned file.
 - **macOS** uses a disk image. Drag Rookery to Applications. If macOS reports damage, stop and review [Apple’s guidance](https://support.apple.com/en-us/102445). Keep system protections enabled and report persistent warnings to the maintainers.
+- **Ubuntu** offers a .deb package and AppImage for 64-bit Intel and AMD desktop systems.
 - Rookery offers updates in the app. You choose when to install them.
 
 ## Not available yet
 
-- Linux, Android and iOS versions.
+- Android and iOS versions.

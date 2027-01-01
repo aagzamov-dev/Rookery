@@ -101,6 +101,10 @@ export function FileBrowser({ hostId, visible, disconnected = false, variant }: 
     setSelection({ directory, paths: [p], anchor: p });
   };
   const menu = useContextMenu();
+  const rowMenuPath = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (!menu.isOpen) rowMenuPath.current = null;
+  }, [menu.isOpen]);
   const closeMenu = menu.close;
   const ctx: FileCtx = { hostId, note: setNote };
 
@@ -365,6 +369,15 @@ export function FileBrowser({ hostId, visible, disconnected = false, variant }: 
     }
     if (!path || !entries.length) return;
     const current = entries[activeIndex];
+    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+      const row = current && document.getElementById(rowId(activeIndex));
+      if (!row) return;
+      event.preventDefault();
+      const { left, top, bottom } = event.currentTarget.getBoundingClientRect();
+      const y = Math.max(top, Math.min(bottom, row.getBoundingClientRect().bottom));
+      row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: left, clientY: y }));
+      return;
+    }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
       event.preventDefault();
       setSelection({ directory: path, paths: entries.map((entry) => entry.path), anchor: current?.path ?? entries[0].path });
@@ -442,30 +455,30 @@ export function FileBrowser({ hostId, visible, disconnected = false, variant }: 
           </Tool>
         </div>
         {/* Keep the grid still between the first and second clicks of a double-click. */}
-        <div className="flex h-[calc(var(--file-tool-height)+4px)] min-w-0 basis-96 items-center overflow-x-auto">
+        <div className="@container flex h-[calc(var(--file-tool-height)+4px)] min-w-0 max-w-full basis-96 items-center">
           {picked.length === 0 ? (
             <span className="truncate px-1.5 text-xs text-muted">Select a file or folder for actions</span>
           ) : (
             <div role="group" aria-label={selected ? `Actions for ${selected.name}` : `Actions for ${picked.length} selected items`}
-              className="flex min-w-max items-center gap-0.5 rounded-md border border-accent-line bg-accent-bg/40 p-px">
+              className="flex min-w-0 items-center gap-0.5 rounded-md border border-accent-line bg-accent-bg/40 p-px">
               <span className="min-w-0 max-w-32 truncate px-1.5 text-xs font-medium" title={selected?.path}>{selected?.name ?? `${picked.length} selected`}</span>
               {!local && selected?.kind === "file" && (
-                <Tool label={`Download ${selected.name}`} text="Download" disabled={disconnected} onClick={() => void download(selected)}>
+                <Tool label={`Download ${selected.name}`} text="Download" collapseText disabled={disconnected} onClick={() => void download(selected)}>
                   <Download size={14} />
                 </Tool>
               )}
               {selected && (
                 <Tool label={selected.kind === "dir" ? `Open ${selected.name}` : `Edit ${selected.name}`}
-                  text={selected.kind === "dir" ? "Open" : "Edit"} disabled={disconnected}
+                  text={selected.kind === "dir" ? "Open" : "Edit"} collapseText disabled={disconnected}
                   onClick={() => void (selected.kind === "dir" ? activate(selected) : editInRookery(selected))}>
                   {selected.kind === "dir" ? <Folder size={14} /> : <FileCode2 size={14} />}
                 </Tool>
               )}
               <Tool label={selected ? `Actions for ${selected.name}` : `Actions for ${picked.length} selected items`} text={selected ? "More" : "Bulk actions"}
-                dropdown onClick={menu.below(selected ? () => itemsFor(selected) : multiMenu)}>
+                collapseText dropdown onClick={menu.below(selected ? () => itemsFor(selected) : multiMenu)}>
                 <MoreVertical size={14} />
               </Tool>
-              <Tool label="Clear selection" text="Clear" onClick={clearSelection}>
+              <Tool label="Clear selection" text="Clear" collapseText onClick={clearSelection}>
                 <X size={14} />
               </Tool>
             </div>
@@ -523,6 +536,7 @@ export function FileBrowser({ hostId, visible, disconnected = false, variant }: 
           ref={scrollRef}
           role="grid"
           aria-label="Files"
+          aria-describedby={`${gridId}-instructions`}
           aria-rowcount={entries.length + (panel ? 0 : 1)}
           aria-multiselectable="true"
           aria-activedescendant={virtualRows.some((item) => item.index === activeIndex) ? rowId(activeIndex) : undefined}
@@ -536,6 +550,7 @@ export function FileBrowser({ hostId, visible, disconnected = false, variant }: 
           className="group/grid min-h-0 flex-1 overflow-auto focus-visible:outline-offset-[-2px]"
           onContextMenu={path && !disconnected ? menu.open(() => folderMenu(ctx, path, { more: [{ label: "Refresh", icon: <RefreshCw size={13} />, onClick: refresh }] })) : undefined}
         >
+          <span id={`${gridId}-instructions`} className="sr-only">Use arrow keys to move, Space to select, Enter to open, and Shift+F10 for actions.</span>
           {!panel && (
             <FileColumnHeader
               sort={sort}
@@ -549,6 +564,7 @@ export function FileBrowser({ hostId, visible, disconnected = false, variant }: 
             {virtualRows.map((item) => {
               const entry = entries[item.index];
               const focused = item.index === activeIndex;
+              const rowMenuOpen = menu.isOpen && rowMenuPath.current === entry.path;
               return (
                 <div
                   key={entry.path}
@@ -580,15 +596,16 @@ export function FileBrowser({ hostId, visible, disconnected = false, variant }: 
                     <EntryIcon entry={entry} />
                     <span className="truncate" title={entry.name}>{entry.name}</span>
                   </span>
-                  <span role="gridcell" className={clsx("truncate text-right text-xs text-muted tabular-nums", panel ? "w-16 flex-none group-hover/row:hidden" : "px-2", panel && focused && "group-focus-visible/grid:hidden")}>
+                  <span role="gridcell" className={clsx("truncate text-right text-xs text-muted tabular-nums", panel ? "w-16 flex-none group-hover/row:hidden" : "px-2", panel && focused && "group-focus-within/grid:hidden", panel && rowMenuOpen && "hidden")}>
                     {entry.kind === "dir" ? "" : bytes(entry.size)}
                   </span>
                   {!panel && <span role="gridcell" className="truncate px-2 text-right text-xs text-muted tabular-nums">{fmtDate(entry.mtime)}</span>}
                   {!panel && <span role="gridcell" className="truncate px-2 font-mono text-[11px] text-muted">{fmtMode(entry.mode)}</span>}
                   <span role="gridcell" className={clsx(
                     "flex justify-end gap-0.5",
-                    panel ? "hidden flex-none group-hover/row:flex group-focus-within/row:flex" : "invisible px-2 group-hover/row:visible group-focus-within/row:visible",
-                    focused && (panel ? "group-focus-visible/grid:flex" : "group-focus-visible/grid:visible"),
+                    panel ? "flex-none group-hover/row:flex group-focus-within/row:flex" : "px-2 group-hover/row:visible group-focus-within/row:visible",
+                    !rowMenuOpen && (panel ? "hidden" : "invisible"),
+                    focused && (panel ? "group-focus-within/grid:flex" : "group-focus-within/grid:visible"),
                   )}>
                     {!disconnected && (entry.kind === "dir" ? (
                       <RowBtn label="cd here in terminal" onClick={() => cdInTerminal(entry.path)}>
@@ -610,7 +627,10 @@ export function FileBrowser({ hostId, visible, disconnected = false, variant }: 
                     <RowBtn label={copied === entry.path ? "Copied" : "Copy path"} onClick={() => void copyPath(entry.path)}>
                       {copied === entry.path ? <Check size={14} className="text-ok" /> : <Copy size={14} />}
                     </RowBtn>
-                    <RowBtn label={`Actions for ${entry.name}`} onClick={menu.below(() => itemsFor(entry))}>
+                    <RowBtn label={`Actions for ${entry.name}`} expanded={rowMenuOpen} onClick={(event) => {
+                      rowMenuPath.current = entry.path;
+                      menu.below(() => itemsFor(entry))(event);
+                    }}>
                       <MoreVertical size={14} />
                     </RowBtn>
                   </span>
@@ -665,9 +685,10 @@ function EntryIcon({ entry }: { entry: FileEntry }) {
   return <Icon size={14} aria-hidden="true" className={clsx("flex-none", entry.kind === "dir" ? "fill-accent-bg text-accent" : "text-muted")} />;
 }
 
-function Tool({ label, text = label, dropdown, onClick, disabled, children }: {
+function Tool({ label, text = label, collapseText, dropdown, onClick, disabled, children }: {
   label: string;
   text?: string;
+  collapseText?: boolean;
   dropdown?: boolean;
   onClick: (event: React.MouseEvent<HTMLButtonElement>) => void;
   disabled?: boolean;
@@ -684,16 +705,18 @@ function Tool({ label, text = label, dropdown, onClick, disabled, children }: {
       className="flex h-[var(--file-tool-height)] shrink-0 items-center gap-1 rounded px-1.5 text-xs whitespace-nowrap text-muted enabled:hover:bg-panel2 enabled:hover:text-text"
     >
       {children}
-      {text}
+      {collapseText ? <span className="hidden @[23.5rem]:inline">{text}</span> : text}
       {dropdown && <ChevronDown size={12} aria-hidden="true" />}
     </button>
   );
 }
 
-function RowBtn({ label, onClick, children }: { label: string; onClick: (e: React.MouseEvent<HTMLButtonElement>) => void; children: React.ReactNode }) {
+function RowBtn({ label, expanded, onClick, children }: { label: string; expanded?: boolean; onClick: (e: React.MouseEvent<HTMLButtonElement>) => void; children: React.ReactNode }) {
   return (
     <button
       aria-label={label}
+      aria-haspopup={expanded === undefined ? undefined : "menu"}
+      aria-expanded={expanded}
       title={label}
       onClick={(e) => {
         e.stopPropagation();

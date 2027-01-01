@@ -341,7 +341,7 @@ The locked suite passed 534 core tests, passwordless integration, five SSH recov
 
 ### Remaining verification
 
-- Confirm the new Windows shutdown step and Ubuntu SQL job on hosted runners. The native Windows event has not run locally.
+- [M8 hosted CI](https://github.com/aagzamov-dev/Rookery/actions/runs/53181507632) passed the Windows shutdown and Ubuntu SQL checks. Repeat them on release changes.
 - Verify signed installation, update cancellation, pending vault writes and profile recovery on disposable machines before release. A cancelled import can leave committed statements. Check the destination before retrying.
 - GitHub release operations are separate requests. An outage or terminated runner can still require a retry. The mock tests cannot confirm live service timing or installation on each target system.
 
@@ -442,9 +442,17 @@ The final M8 review added checks for changes made in another window. Auto sudo n
 
 The final local run passed 684 desktop tests, 549 core tests, four Tauri tests, passwordless SSH integration and three live SSH/SFTP checks. An isolated M7 vault retained its original credentials after upgrading, copying a login and restarting. The macOS app reconnected with a saved encrypted key without repeating PIN setup.
 
-### Remaining milestone — Not started
+### M9 — Workspace accessibility and release checks
 
-- **M9** — Cross-platform layout, accessibility, live workflow regression checks and final acceptance. The M2 macOS fixture run did not exercise remote servers or Windows and Linux desktops.
+Keyboard users can reach server groups, local shells, session menus and file actions. In Files, Shift+F10 opens the active row’s menu. Escape returns to the opener. Narrow layouts retain the selected file and its actions. Logs, Services and the editor tree expose clearer labels and focus states.
+
+The macOS desktop build opened an isolated vault created with M7, connected to a disposable SSH server with an inherited login, attached to tmux and displayed a real Git diff. The [Git screenshot](screenshots/git.png) shows this fixture. The other public screenshots use the desktop demo with sample data.
+
+- Chrome checked 21 views at 1024 pixels across eight themes and three spacing settings for overflow and missing button names. The website was checked from 320 to 1440 pixels.
+- Local checks passed 696 desktop tests, 549 core tests, four Tauri tests, passwordless SSH and six recovery and search checks. The disposable integration run passed 18 checks covering PostgreSQL, MySQL, MariaDB, backup and restore, cancellation, SSH and SFTP.
+- Type checking, production builds, binding and source map checks, 58 release and website checks, four updater checks and two archive tests passed. Vite still warns about large bundles.
+
+Native Windows and Ubuntu visual checks and installation of the final published packages remain separate from local acceptance. CI and release workflows report platform results independently.
 
 ## Phase 6 — Feature expansion
 

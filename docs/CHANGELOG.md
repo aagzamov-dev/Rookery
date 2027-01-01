@@ -2,6 +2,16 @@
 
 The release workflow copies the section for the version (e.g. `## 0.7.0`), plus any versions since the last published release, into the GitHub Release notes, which the in-app updater shows under "What's new".
 
+## 1.5.0
+
+- **Workspace** — Choose one of eight themes, customize colors and adjust spacing. The Dashboard shows which servers need attention.
+- **Server logins** — Keep credentials private to one server, reuse a saved login or inherit a group default. Pick an SSH key from your computer or add a custom path. Shared login changes show which servers they affect.
+- **Terminal and files** — Manage shells and tmux sessions beside the server tabs. Select command output to copy or save as Markdown. In Files, use the outlined selection tools or Shift+F10 for file actions.
+- **Git and Docker** — Review changes and stashes, filter containers by status and open logs beside the container list.
+- **Database** — Search tables and columns, recover from invalid filters, and review transaction state before reconnecting. Failed queries are distinguished from empty results.
+- **Editor and logs** — Search remote files, review conflicting edits and export matching log lines. Keyboard focus returns more reliably when you close a menu, journal or dialog.
+- **Recovery** — Improved handling of interrupted transfers, database backups and shutdown while work is pending.
+
 ## 1.4.1
 
 - **Files and Docker uploads** resume from verified partial data after an SSH interruption. Follow progress, speed and estimated time remaining. If cleanup cannot be confirmed, Rookery shows the temporary file path.

@@ -26,11 +26,13 @@ export function useButtonHints() {
       if (!button || button === owner || button.textContent?.trim()) return;
       if (event.type === "focusin" && !button.matches(":focus-visible")) return;
       hide();
-      const label = button.getAttribute("aria-label") || button.title;
+      const accessibleLabel = button.getAttribute("aria-label");
+      const label = accessibleLabel || button.title;
       if (!label) return;
       owner = button;
-      title = button.title;
-      button.removeAttribute("title");
+      // A title-only control still needs its accessible name while the hint is open.
+      title = accessibleLabel ? button.title : "";
+      if (title) button.removeAttribute("title");
       timer = window.setTimeout(() => {
         if (!button.isConnected) return hide();
         const box = button.getBoundingClientRect();

@@ -278,6 +278,8 @@ function ViewBar({ hostId, current, onSelect, terminalControls }: {
         {hidden.length > 0 && (
           <button
             aria-label={`More views: ${hidden.map((v) => v.label).join(", ")}`}
+            aria-haspopup="menu"
+            aria-expanded={more.isOpen}
             title={hidden.map((v) => v.label).join(", ")}
             onClick={more.below(() => hidden.map((v) => ({ label: v.label, onClick: () => onSelect(v.id) })))}
             className={clsx(
@@ -317,6 +319,7 @@ function TerminalControls({ hostId, disconnected }: { hostId: string; disconnect
             { label: "Stop broadcasting", disabled: broadcast.mode === "off", onClick: () => setBroadcast("off", null) },
           ])}
           aria-haspopup="menu"
+          aria-expanded={menu.isOpen}
           aria-label="Broadcast"
           title="Choose which terminals receive your typing"
           className={clsx(

@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import type { FileEntry } from "../../ipc/bindings/FileEntry";
 import { useFiles } from "../../stores/files";
+import { useKeys } from "../../stores/keys";
 import { useVault } from "../../stores/vault";
 import { COMPUTER_ID } from "../local/target";
 import { FileBrowser } from "./FileBrowser";
@@ -88,6 +89,51 @@ it("uses the displayed row order for keyboard ranges and clears the selection", 
     expect(element.querySelectorAll('[aria-selected="true"]')).toHaveLength(0);
     expect(document.activeElement).toBe(grid);
   });
+});
+
+it.each(["compact", "standard", "spacious"] as const)("opens the focused row or bulk actions from the keyboard at %s spacing", async (density) => {
+  const app = useKeys.getState().app;
+  useKeys.setState({ app: { ...app, density } });
+  try {
+    await withBrowser(async (element) => {
+      const grid = element.querySelector<HTMLElement>('[role="grid"]')!;
+      const press = async (key: string, shiftKey = false) => {
+        await act(async () => grid.dispatchEvent(new KeyboardEvent("keydown", { key, shiftKey, bubbles: true, cancelable: true })));
+      };
+      await act(async () => grid.focus());
+      await press("Home");
+      await press("ContextMenu");
+      expect(document.querySelector('[role="menu"]')?.textContent).toContain("Copy path");
+      await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+      expect(document.activeElement).toBe(grid);
+      await press("ArrowDown", true);
+      await press("F10", true);
+      expect(document.querySelector('[role="menu"]')?.textContent).toContain("Copy paths");
+      expect(element.querySelectorAll('[aria-selected="true"]')).toHaveLength(2);
+    });
+  } finally {
+    useKeys.setState({ app });
+  }
+});
+
+it.each(["full", "panel"] as const)("keeps the %s row action visible while its menu has focus", async (variant) => {
+  await withBrowser(async (element) => {
+    const grid = element.querySelector<HTMLElement>('[role="grid"]')!;
+    await act(async () => grid.focus());
+    await act(async () => grid.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true })));
+    const trigger = row(element, "logs").querySelector<HTMLButtonElement>('[aria-label="Actions for logs"]')!;
+    await act(async () => { trigger.focus(); trigger.click(); });
+
+    expect(document.activeElement?.closest('[role="menu"]')).toBeTruthy();
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    // A portalled menu cannot keep grid or row focus selectors active.
+    expect(trigger.closest('[role="gridcell"]')?.classList.contains(variant === "panel" ? "hidden" : "invisible")).toBe(false);
+
+    await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(trigger);
+  }, { variant });
 });
 
 it("leaves cached rows visible while disabling actions that use the disconnected server", async () => {

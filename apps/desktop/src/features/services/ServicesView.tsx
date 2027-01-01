@@ -285,6 +285,8 @@ function ServiceJournal({ hostId, name, visible, expanded, onExpand, onClose, on
   const key = `journal:${name}`;
   const stream = useLogs((state) => state.streams[streamKey(hostId, key)]);
   const clear = useLogs((state) => state.clear);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => { closeButton.current?.focus(); }, []);
   return (
     <div role="region" aria-label="Service journal" className="h-full min-h-0 overflow-hidden rounded-lg">
       <HistoryLogViewer
@@ -306,7 +308,7 @@ function ServiceJournal({ hostId, name, visible, expanded, onExpand, onClose, on
           <button type="button" aria-label={expanded ? "Restore log panel" : "Expand logs"} title={expanded ? "Restore log panel" : "Expand logs"} aria-expanded={expanded} onClick={onExpand} className={clsx(iconButton, "service-journal-expand")}>
             {expanded ? <Minimize2 size={12} aria-hidden /> : <Maximize2 size={12} aria-hidden />}
           </button>
-          <button type="button" aria-label="Close logs" title="Close logs" onClick={onClose} className="inline-flex h-7 flex-none items-center gap-1 rounded-md border border-line bg-panel2 px-2 text-xs hover:bg-line">
+          <button ref={closeButton} type="button" aria-label="Close logs" title="Close logs" onClick={onClose} className="inline-flex h-7 flex-none items-center gap-1 rounded-md border border-line bg-panel2 px-2 text-xs hover:bg-line">
             <X size={13} aria-hidden /> Close
           </button>
         </>}

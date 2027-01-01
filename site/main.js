@@ -123,23 +123,51 @@
 
   const track = $(".tour-track");
   const slides = $$(".slide", track);
-  const tabs = $$(".tour-tabs [data-slide]");
+  const tabList = $(".tour-tabs");
+  const tabs = $$("[role='tab']", tabList);
   let current = 0;
 
-  function show(i, smooth = true) {
-    current = (i + slides.length) % slides.length;
-    track.scrollTo({ left: current * track.clientWidth, behavior: smooth ? "smooth" : "auto" });
-    mark(current);
+  function show(i) {
+    const next = (i + slides.length) % slides.length;
+    track.scrollLeft = next * track.clientWidth;
+    mark(next);
   }
+
   function mark(i) {
-    tabs.forEach((t, j) => t.setAttribute("aria-selected", String(j === i)));
+    if (i === current) return;
+    tabs[current].setAttribute("aria-selected", "false");
+    tabs[current].tabIndex = -1;
+    slides[current].setAttribute("aria-hidden", "true");
+
+    current = i;
     const tab = tabs[i];
-    if (tab && tab.parentElement.scrollWidth > tab.parentElement.clientWidth) {
-      tab.scrollIntoView({ block: "nearest", inline: "center", behavior: "smooth" });
+    tab.setAttribute("aria-selected", "true");
+    tab.tabIndex = 0;
+    slides[i].removeAttribute("aria-hidden");
+
+    const bounds = tabList.getBoundingClientRect();
+    const tabBounds = tab.getBoundingClientRect();
+    if (tabBounds.left < bounds.left + 4 || tabBounds.right > bounds.right - 4) {
+      tabList.scrollLeft += tabBounds.left - bounds.left - (bounds.width - tabBounds.width) / 2;
     }
   }
 
-  tabs.forEach((t) => t.addEventListener("click", () => show(Number(t.dataset.slide))));
+  tabs.forEach((tab, i) => {
+    tab.addEventListener("click", () => show(i));
+    tab.addEventListener("keydown", (e) => {
+      let next;
+      switch (e.key) {
+        case "ArrowRight": next = i + 1; break;
+        case "ArrowLeft": next = i - 1; break;
+        case "Home": next = 0; break;
+        case "End": next = tabs.length - 1; break;
+        default: return;
+      }
+      e.preventDefault();
+      show(next);
+      tabs[current].focus({ preventScroll: true });
+    });
+  });
   $(".tour-arrow.prev").addEventListener("click", () => show(current - 1));
   $(".tour-arrow.next").addEventListener("click", () => show(current + 1));
   track.addEventListener("keydown", (e) => {
@@ -158,11 +186,8 @@
     cancelAnimationFrame(raf);
     raf = requestAnimationFrame(() => {
       const i = Math.round(track.scrollLeft / track.clientWidth);
-      if (i !== current) {
-        current = i;
-        mark(i);
-      }
+      if (slides[i]) mark(i);
     });
   });
-  window.addEventListener("resize", () => show(current, false));
+  window.addEventListener("resize", () => show(current));
 })();

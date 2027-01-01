@@ -1,6 +1,6 @@
 # 02 — Roadmap & Priorities
 
-Version 1.4.1 adds verified recovery for regular file and Docker archive uploads, Docker daemon checks and passwordless SSH setup. Recursive folder uploads still use a separate transfer path.
+Version 1.5.0 brings workspace themes, adjustable spacing, per-server logins and keyboard navigation. See the [Phase 5 verification notes](13-SECURITY-AND-STABILITY.md#phase-5--ui-and-ux) and [changelog](CHANGELOG.md).
 
 Start with the [security and stability roadmap](13-SECURITY-AND-STABILITY.md) for current work, regression checks and remaining release gates.
 

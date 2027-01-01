@@ -5,10 +5,30 @@ import { expect, it, vi } from "vitest";
 import { ModalsSuspended } from "./primitives";
 import { useButtonHints } from "./useButtonHints";
 
-function Actions() {
+function Actions({ titleOnly = false }: { titleOnly?: boolean }) {
   useButtonHints();
-  return <button aria-label="Copy path" title="Copy path"><svg /></button>;
+  return <button aria-label={titleOnly ? undefined : "Copy path"} title="Copy path"><svg /></button>;
 }
+
+it("preserves the accessible name of an icon button labeled by its title", () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const el = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(el);
+  try {
+    act(() => root.render(<Actions titleOnly />));
+    const button = el.querySelector("button")!;
+    button.dispatchEvent(new Event("pointerover", { bubbles: true }));
+    vi.advanceTimersByTime(300);
+    expect(document.querySelector('[role="tooltip"]')?.textContent).toBe("Copy path");
+    expect(button.title).toBe("Copy path");
+  } finally {
+    act(() => root.unmount());
+    el.remove();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
 
 it("clears a pending or visible icon hint when the workspace locks", () => {
   vi.useFakeTimers();

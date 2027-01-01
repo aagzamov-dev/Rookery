@@ -4,7 +4,7 @@ import { useButtonHints } from "../ui/useButtonHints";
 import "../ui/spacing.css";
 import { GitHistoryHost } from "../features/git/history";
 import { PermissionsHost } from "../features/files/Permissions";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import clsx from "clsx";
 import {
   AlertTriangle,
@@ -32,7 +32,7 @@ import {
   Monitor,
 } from "lucide-react";
 import { COMPUTER_ID } from "../features/local/target";
-import { useContextMenu, type MenuItem } from "../ui/ContextMenu";
+import { ContextMenu, useContextMenu, type MenuItem } from "../ui/ContextMenu";
 import { useHosts } from "../stores/hosts";
 import { pageTabId, serverTabId, useTabs, type PageKind } from "../stores/tabs";
 import { useSessions } from "../stores/sessions";
@@ -72,7 +72,7 @@ import { useConnDialog } from "../features/sql/connDialog";
 import { FindLocalDialog } from "../features/sql/FindLocal";
 import { ConnDialogHost } from "../features/sql/connDialog";
 import { useSql } from "../stores/sql";
-import { EnvTag, IconButton, StatusDot } from "../ui/primitives";
+import { EnvTag, IconButton, ModalsSuspended, StatusDot } from "../ui/primitives";
 import type { Group } from "../ipc/bindings/Group";
 import type { Host } from "../ipc/bindings/Host";
 
@@ -388,22 +388,24 @@ function HostList({
     const children = groups.filter((c) => c.parent_id === g.id);
     const own = visible.filter((h) => h.group_id === g.id);
     if (f && own.length === 0 && children.length === 0) return null;
-    const isCollapsed = collapsed[g.id] && !f;
+    const isCollapsed = !!collapsed[g.id] && !f;
     return (
       <div key={g.id} className="flex flex-col gap-px">
         <div className="group/g flex h-[26px] min-w-0 items-center gap-1 pr-1 text-[11px] font-semibold text-muted" style={{ paddingLeft: compact ? Math.min(6 + depth * 8, 22) : 6 + depth * 12 }}>
-          <button aria-label={isCollapsed ? "Expand" : "Collapse"} onClick={() => setCollapsed((c) => ({ ...c, [g.id]: !c[g.id] }))} className="grid h-5 w-5 shrink-0 place-items-center">
+          <button aria-label={`${isCollapsed ? "Expand" : "Collapse"} ${g.name}`} aria-expanded={!isCollapsed} onClick={() => setCollapsed((c) => ({ ...c, [g.id]: !c[g.id] }))} className="grid h-5 w-5 shrink-0 place-items-center">
             {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
           </button>
           <span aria-hidden className="h-2 w-2 shrink-0 rounded-[2px]" style={{ background: g.color }} />
           <span className="min-w-0 flex-1 truncate" title={g.name}>{g.name}</span>
-          <button aria-label={`Add host to ${g.name}`} onClick={() => onNewHost(g.id)} className="hidden h-5 w-5 place-items-center rounded hover:text-text group-hover/g:grid">
-            <Plus size={12} />
-          </button>
-          <button aria-label={`Edit ${g.name}`} onClick={() => onEditGroup(g)} className="hidden h-5 w-5 place-items-center rounded hover:text-text group-hover/g:grid">
-            <Pencil size={11} />
-          </button>
-          <span className="font-medium group-hover/g:hidden">{hosts.filter((h) => h.group_id === g.id).length}</span>
+          <div className="relative flex shrink-0">
+            <button aria-label={`Add host to ${g.name}`} onClick={() => onNewHost(g.id)} className="grid h-5 w-5 place-items-center rounded opacity-0 hover:text-text group-hover/g:opacity-100 group-focus-within/g:opacity-100">
+              <Plus size={12} />
+            </button>
+            <button aria-label={`Edit ${g.name}`} onClick={() => onEditGroup(g)} className="grid h-5 w-5 place-items-center rounded opacity-0 hover:text-text group-hover/g:opacity-100 group-focus-within/g:opacity-100">
+              <Pencil size={11} />
+            </button>
+            <span className="pointer-events-none absolute right-0 self-center font-medium group-hover/g:hidden group-focus-within/g:hidden">{hosts.filter((h) => h.group_id === g.id).length}</span>
+          </div>
         </div>
         {!isCollapsed && (
           <>
@@ -429,7 +431,7 @@ function HostList({
         aria-valuemax={HOST_LIST_MAX}
         aria-valuenow={width}
         tabIndex={0}
-        className="absolute inset-y-0 -right-[3px] z-20 w-[6px] cursor-col-resize touch-none select-none hover:bg-accent-line active:bg-accent-line"
+        className="absolute inset-y-0 -right-[3px] z-20 w-[6px] cursor-col-resize touch-none select-none hover:bg-accent-line focus-visible:bg-accent-line active:bg-accent-line"
         onPointerDown={(e) => {
           if (e.button !== 0) return;
           e.preventDefault();
@@ -488,7 +490,7 @@ function HostList({
           <ChevronsLeft size={14} />
         </IconButton>
       </div>
-      <label className="flex h-[30px] min-w-0 items-center gap-1.5 rounded-[7px] border border-line bg-bg px-2 text-muted">
+      <label className="flex h-[30px] min-w-0 items-center gap-1.5 rounded-[7px] border border-line bg-bg px-2 text-muted focus-within:border-accent-line">
         <Search size={13} className="shrink-0" />
         <input
           aria-label={mode === "ssh" ? "Filter hosts" : "Filter databases"}
@@ -609,7 +611,11 @@ function TabBar() {
             tabIndex={0}
             onClick={() => activate(t.id)}
             onAuxClick={(e) => e.button === 1 && void closeTab(t)}
-            onKeyDown={(e) => e.target === e.currentTarget && e.key === "Enter" && activate(t.id)}
+            onKeyDown={(e) => {
+              if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+              e.preventDefault();
+              activate(t.id);
+            }}
             className={clsx(
               "group/t flex cursor-pointer items-center gap-2 border-r border-t-2 border-r-line pr-2 pl-3.5 whitespace-nowrap",
               active ? (prod ? "border-t-bad" : "border-t-accent") : "border-t-transparent",
@@ -645,7 +651,7 @@ function TabBar() {
                 e.stopPropagation();
                 void closeTab(t);
               }}
-              className={clsx("grid h-5 w-5 place-items-center rounded text-muted hover:bg-panel2 hover:text-text", !active && "invisible group-hover/t:visible")}
+              className={clsx("grid h-5 w-5 place-items-center rounded text-muted hover:bg-panel2 hover:text-text", !active && "opacity-0 group-hover/t:opacity-100 group-focus-within/t:opacity-100")}
             >
               <X size={12} />
             </button>
@@ -658,39 +664,43 @@ function TabBar() {
 }
 
 /** "+" at the end of the tab bar: open a local terminal (PowerShell, cmd, WSL, Git Bash, zsh…). */
-function NewTabButton() {
+export function NewTabButton() {
   const shells = useLocalShells((s) => s.shells);
   const openLocal = useTabs((s) => s.openLocal);
-  const [open, setOpen] = useState(false);
-  useEffect(() => { if (open) void useLocalShells.getState().load(); }, [open]);
+  const suspended = useContext(ModalsSuspended);
+  const [anchor, setAnchor] = useState<{ x: number; y: number; trigger: HTMLButtonElement } | null>(null);
+  useEffect(() => { if (suspended) setAnchor(null); }, [suspended]);
   return (
-    <div className="relative flex items-center">
-      <button aria-label="New local terminal" title="New local terminal" onClick={() => setOpen(!open)} className="grid h-full w-10 place-items-center text-muted hover:text-text">
+    <div className="flex shrink-0 items-center">
+      <button
+        aria-label="New local terminal"
+        aria-haspopup="menu"
+        aria-expanded={!!anchor && !suspended}
+        title="New local terminal"
+        onClick={({ currentTarget }) => {
+          if (anchor) {
+            currentTarget.focus();
+            setAnchor(null);
+            return;
+          }
+          const rect = currentTarget.getBoundingClientRect();
+          setAnchor({ x: rect.left, y: rect.bottom + 4, trigger: currentTarget });
+          void useLocalShells.getState().load();
+        }}
+        className="grid h-full w-10 place-items-center text-muted hover:text-text focus-visible:outline-offset-[-2px]"
+      >
         <Plus size={14} />
       </button>
-      {open && (
-        <>
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-          <div role="menu" className="absolute top-full left-0 z-50 mt-1 flex min-w-[220px] flex-col rounded-lg border border-line bg-panel p-1 shadow-xl">
-            <span className="px-2.5 pt-1.5 pb-1 text-[11px] text-muted">Local terminal</span>
-            {(shells ?? []).map((s) => (
-              <button
-                key={s.id}
-                role="menuitem"
-                onClick={() => {
-                  setOpen(false);
-                  openLocal(s.id, s.label);
-                }}
-                className="flex h-8 items-center gap-2 rounded-md px-2.5 text-left hover:bg-accent-bg"
-              >
-                <TerminalSquare size={13} className="text-muted" /> {s.label}
-              </button>
-            ))}
-            {shells && shells.length === 0 && <span className="px-2.5 py-2 text-xs text-muted">No local shells found</span>}
-            {!shells && <span className="px-2.5 py-2 text-xs text-muted">Looking for shells…</span>}
-          </div>
-        </>
-      )}
+      {anchor && <ContextMenu
+        {...anchor}
+        label="Local terminal"
+        onClose={() => setAnchor(null)}
+        items={shells?.length ? shells.map((shell) => ({
+          label: shell.label,
+          icon: <TerminalSquare size={13} />,
+          onClick: () => openLocal(shell.id, shell.label),
+        })) : [{ kind: "label", label: shells ? "No local shells found" : "Looking for shells…" }]}
+      />}
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import { FileText, FolderOpen, Maximize2, Minimize2, Plus, X } from "lucide-react";
 import { api } from "../../ipc/api";
@@ -22,6 +22,14 @@ export function LogsView({ hostId, visible }: { hostId: string; visible: boolean
   const [saved, setSaved] = useSavedFiles(hostId);
   const [browsing, setBrowsing] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const pathInput = useRef<HTMLInputElement>(null);
+  const focusPathAfterClose = useRef(false);
+
+  useLayoutEffect(() => {
+    if (target || !focusPathAfterClose.current) return;
+    focusPathAfterClose.current = false;
+    pathInput.current?.focus();
+  }, [target]);
 
   const presets = useMemo(() => {
     const list: string[] = [];
@@ -32,6 +40,7 @@ export function LogsView({ hostId, visible }: { hostId: string; visible: boolean
 
   const pick = (p: string) => setTarget(hostId, p);
   const stopFollowing = () => {
+    focusPathAfterClose.current = true;
     setTarget(hostId, null);
     setExpanded(false);
   };
@@ -57,6 +66,7 @@ export function LogsView({ hostId, visible }: { hostId: string; visible: boolean
           }}
         >
           <input
+            ref={pathInput}
             aria-label="Log file path"
             placeholder="/path/to/file.log"
             value={custom}
@@ -79,7 +89,7 @@ export function LogsView({ hostId, visible }: { hostId: string; visible: boolean
             source="file"
             target={target}
             visible={visible}
-            title={<span title={target} className="font-mono text-xs font-normal text-accent">{target}</span>}
+            title={<span title={target} className="block truncate font-mono text-xs font-normal text-accent">{target}</span>}
             lines={stream?.lines ?? []}
             ended={stream?.ended ?? null}
             dropped={stream?.dropped ?? 0}

@@ -79,6 +79,21 @@ it("keeps the journal open across service refresh, then restores focus on close"
   expect(document.activeElement).toBe(control("Logs for nginx"));
 });
 
+it("moves keyboard focus into the journal and restores it on Escape", async () => {
+  await render();
+  const opener = control("Logs for nginx");
+  await act(async () => {
+    opener.focus();
+    opener.click();
+  });
+  const close = control("Close logs");
+  expect(document.activeElement).toBe(close);
+
+  await act(async () => close.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+  expect(element.querySelector('[aria-label="Service journal"]')).toBeNull();
+  expect(document.activeElement).toBe(opener);
+});
+
 it("pauses the subscription when hidden and resumes the same unit on return", async () => {
   await render();
   await act(async () => control("Logs for nginx").click());

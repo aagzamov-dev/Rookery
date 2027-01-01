@@ -85,20 +85,23 @@ export function Modal({
 }) {
   const suspended = useContext(ModalsSuspended);
   const dialog = useRef<HTMLDivElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
   const close = useRef(onClose);
   close.current = onClose;
   useEffect(() => {
     if (suspended) return;
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const el = dialog.current;
     if (!el) return;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && !el.contains(active)) opener.current ??= active;
     const topmost = () => Array.from(document.querySelectorAll('[role="dialog"][aria-modal="true"]'))
       .filter((node) => !node.closest("[hidden]")).at(-1) === el;
-    const focusable = () => Array.from(el.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])')).filter((node) => node.getClientRects().length > 0);
+    const focusable = () => Array.from(el.querySelectorAll<HTMLElement>('button, input, select, textarea, a[href], summary:first-of-type, [tabindex]'))
+      .filter((node) => !node.matches(':disabled, [tabindex="-1"]') && node.getClientRects().length > 0 && getComputedStyle(node).visibility === "visible");
     if (topmost() && !el.contains(document.activeElement)) (focusable()[0] ?? el).focus();
     const onKey = (event: KeyboardEvent) => {
-      if (!topmost()) return;
-      if (event.key === "Escape" && !event.defaultPrevented) {
+      if (!topmost() || event.defaultPrevented) return;
+      if (event.key === "Escape") {
         event.preventDefault();
         event.stopImmediatePropagation();
         close.current();
@@ -121,7 +124,7 @@ export function Modal({
     return () => {
       window.removeEventListener("keydown", onKey);
       document.removeEventListener("focusin", onFocus);
-      if (previous?.isConnected && !previous.closest("[hidden]")) previous.focus();
+      if (opener.current?.isConnected && !opener.current.closest("[hidden], [inert]")) opener.current.focus();
     };
   }, [suspended]);
   return createPortal(
@@ -132,18 +135,24 @@ export function Modal({
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className="flex max-h-[90vh] w-full flex-col rounded-xl border border-line bg-panel shadow-2xl"
+        className="flex max-h-[90vh] w-full min-w-0 flex-col rounded-xl border border-line bg-panel shadow-2xl"
         style={{ maxWidth: width }}
+        onFocusCapture={(event) => {
+          // A child with autoFocus receives focus before this modal's effect runs.
+          if (event.currentTarget.contains(event.target) && event.relatedTarget instanceof HTMLElement && !event.currentTarget.contains(event.relatedTarget)) {
+            opener.current ??= event.relatedTarget;
+          }
+        }}
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="flex items-center gap-2 border-b border-line px-5 py-3.5">
-          <h2 className="m-0 text-[15px] font-semibold">{title}</h2>
-          <IconButton label="Close" className="ml-auto" onClick={onClose}>
+          <h2 className="m-0 min-w-0 text-[15px] font-semibold [overflow-wrap:anywhere]">{title}</h2>
+          <IconButton label="Close" className="ml-auto shrink-0" onClick={onClose}>
             <X size={16} />
           </IconButton>
         </div>
         <div className="flex flex-col gap-4 overflow-auto px-5 py-4">{children}</div>
-        {footer && <div className="flex justify-end gap-2 border-t border-line px-5 py-3">{footer}</div>}
+        {footer && <div className="flex flex-wrap justify-end gap-2 border-t border-line px-5 py-3">{footer}</div>}
       </div>
     </div>,
     document.body,

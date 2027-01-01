@@ -28,6 +28,7 @@ export function SessionMenu({ hostId }: { hostId: string }) {
       <IconButton
         label="Terminal options"
         aria-haspopup="menu"
+        aria-expanded={menu.isOpen}
         disabled={!available}
         className="h-7! w-5! shrink-0"
         onClick={menu.below([

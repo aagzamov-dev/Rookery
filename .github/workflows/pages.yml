@@ -35,7 +35,7 @@ jobs:
         run: |
           mkdir -p _site/screenshots
           cp -r site/. _site/
-          for s in terminal dashboard docker editor editor-merge sql-table sql-structure snippets; do
+          for s in terminal dashboard docker editor editor-merge sql-table sql-structure snippets files server-login; do
             cp "docs/screenshots/$s.png" _site/screenshots/
           done
           cp app-icon.svg _site/icon.svg

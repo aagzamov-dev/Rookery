@@ -2,8 +2,35 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
-import { askConfirm, useDialogs } from "../stores/dialogs";
+import { askConfirm, askText, useDialogs } from "../stores/dialogs";
 import { DialogHost } from "./DialogHost";
+import { Modal } from "./primitives";
+
+it("returns focus to the parent dialog's action after closing an autofocus prompt", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<>
+      <Modal title="Sessions" onClose={() => {}}>
+        <button aria-label="Rename build" onClick={() => void askText({ title: "Rename session", label: "Name", value: "build", confirmLabel: "Rename" })}>Rename session</button>
+      </Modal>
+      <DialogHost />
+    </>));
+    const trigger = document.querySelector<HTMLButtonElement>('[aria-label="Rename build"]')!;
+    await act(async () => { trigger.focus(); trigger.click(); });
+    const input = document.querySelector<HTMLInputElement>('[aria-label="Rename session"] input')!;
+    expect(document.activeElement).toBe(input);
+    await act(async () => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+    expect(document.querySelector('[aria-label="Rename session"]')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    useDialogs.setState({ current: null, queue: [] });
+    vi.unstubAllGlobals();
+  }
+});
 
 it("keeps PROD confirmation exact across focus and clicks, with browser correction disabled", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
