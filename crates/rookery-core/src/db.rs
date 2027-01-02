@@ -658,14 +658,23 @@ impl Db {
     }
 
     pub fn trust_host_key(&self, host_id: &str, key_type: &str, fingerprint: &str) -> Result<()> {
+        // Android only offers first trust. Enforce this in the write even if two approvals race.
+        self.write_trusted_key(host_id, key_type, fingerprint, !cfg!(target_os = "android"))
+    }
+
+    fn write_trusted_key(&self, host_id: &str, key_type: &str, fingerprint: &str, allow_replace: bool) -> Result<()> {
         let now = now_ms();
-        self.connection().execute(
+        let written = self.connection().execute(
             "INSERT INTO known_hosts (host_id, key_type, fingerprint, first_seen, last_seen)
              VALUES (?1, ?2, ?3, ?4, ?4)
              ON CONFLICT(host_id) DO UPDATE SET key_type=excluded.key_type,
-                fingerprint=excluded.fingerprint, first_seen=excluded.first_seen, last_seen=excluded.last_seen",
-            params![host_id, key_type, fingerprint, now],
+                fingerprint=excluded.fingerprint, first_seen=excluded.first_seen, last_seen=excluded.last_seen
+             WHERE ?5",
+            params![host_id, key_type, fingerprint, now, allow_replace],
         )?;
+        if written == 0 {
+            return Err(Error::Other("This server already has a trusted key. Replacement blocked.".into()));
+        }
         self.clear_tombstone("known_host", host_id)?;
         Ok(())
     }
@@ -1619,6 +1628,17 @@ pub(crate) mod tests {
         db.delete_db_connection(&d.id).unwrap();
         assert!(db.get_db_connection(&d.id).is_err());
         assert!(db.list_tombstones().unwrap().iter().any(|t| t.kind == "db_connection" && t.id == d.id));
+    }
+
+    #[test]
+    fn first_trust_cannot_replace_a_known_key() {
+        let db = Db::open_in_memory().unwrap();
+        let h = db.save_host(host("prod-api-01", None)).unwrap();
+        db.write_trusted_key(&h.id, "ssh-ed25519", "original", false).unwrap();
+        assert!(db.write_trusted_key(&h.id, "ssh-ed25519", "changed", false).is_err());
+        assert_eq!(db.get_known_host(&h.id).unwrap().unwrap().fingerprint, "original");
+        db.write_trusted_key(&h.id, "ssh-ed25519", "replacement", true).unwrap();
+        assert_eq!(db.get_known_host(&h.id).unwrap().unwrap().fingerprint, "replacement");
     }
 
     #[test]

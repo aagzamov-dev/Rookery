@@ -122,6 +122,10 @@ impl Terminals {
     }
 
     pub async fn open(&self, req: TermOpen) -> Result<String> {
+        self.open_with_locale(req, false).await
+    }
+
+    pub async fn open_with_locale(&self, req: TermOpen, utf8: bool) -> Result<String> {
         let lease = self.conns.acquire(&req.host_id).await?;
         let handle = lease.handle().await?;
         let attach = match &req.tmux_id {
@@ -149,6 +153,10 @@ impl Terminals {
             ch.exec(true, format!("cd {} 2>/dev/null; exec \"${{SHELL:-/bin/sh}}\" -l", shell_quote(cwd)))
                 .await?;
         } else {
+            if utf8 {
+                // Best effort. Servers may ignore SSH environment requests.
+                ch.set_env(false, "LC_ALL", "C.UTF-8").await?;
+            }
             ch.request_shell(true).await?;
         }
 

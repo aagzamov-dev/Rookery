@@ -1,5 +1,7 @@
 # 03 — Desktop Features (Windows, macOS & Ubuntu)
 
+Android uses a separate [mobile frontend](05-MOBILE-TABLET.md). The phone uses remote SSH shells and shares the clipboard plugin. Local shells stay on desktop. Android supports confirmed Docker start, stop and restart, system journal and container logs.
+
 Every section says **when it loads**, **what it keeps**, and **what it costs the server**. If a section does not say "loads on open", it loads only when the user opens it.
 
 Implemented stabilization: SQL Reconnect interrupts stalled work without replaying it; file/log lists are virtualized, SQL sidebars are resizable, Settings offers control density and reviewed diagnostics, and uploads use private staged files. See [validation, budgets, and platform limits](09-PRIORITY-1-STABILIZE-AND-OPTIMIZE.md#implementation-record--2026-10-25).

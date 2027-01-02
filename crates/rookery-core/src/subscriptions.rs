@@ -79,6 +79,10 @@ impl Subscriptions {
                 }
                 c
             }
+            "system.journal" => {
+                journal = Some("exec journalctl --no-pager --utc --output=short-iso-precise --lines=500 --follow 2>&1".to_owned());
+                String::new()
+            }
             "journal.logs" => {
                 // Services supplies the unit stem in the existing path slot.
                 let unit = params.path.as_deref().unwrap_or_default();
@@ -108,7 +112,7 @@ impl Subscriptions {
                 } else {
                     let lease = self.conns.acquire(host_id).await?;
                     if let Some(cmd) = journal {
-                        tokio::spawn(log_loop(lease, self.events.clone(), format!("journal:{param}"), LogCmd::Shell(cmd)))
+                        tokio::spawn(log_loop(lease, self.events.clone(), if source == "system.journal" { "journal".into() } else { format!("journal:{param}") }, LogCmd::Shell(cmd)))
                     } else {
                         self.spawn(lease, source, &param, &params)
                     }

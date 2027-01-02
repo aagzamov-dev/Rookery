@@ -2,6 +2,12 @@
 
 ---
 
+## Android debug profile
+
+The [Android debug build](05-MOBILE-TABLET.md) opens a separate app-private profile. It uses the core vault for saved credentials and SQLite for host metadata and cached snapshots. New master and backup passwords require 8 characters. The phone recommends 16 or more and warns about shorter choices. Release builds block screenshots. Debug builds allow them. Hiding the webview requests an immediate lock and session shutdown by default. A 30 or 60 second delay can be selected. The webview checks the deadline again on resume. The app starts without desktop backup or refresh schedulers. Phase 2 adds optional foreground refresh of trusted hosts and reads Android network and battery status. Shells open without terminal logging. Clipboard and snippet insertion from the toolbar require preview and do not append Enter. Validate locking, keyboard input and shell teardown on a device before relying on them.
+
+The phone stores the core PIN entry encrypted with a device Keystore key. Core enforces the cooldown and attempt limit. Biometric unlock uses a separate per-use authenticated Keystore key on Android 9 and later. When enabled, the prompt opens automatically at launch or after an automatic lock. Manual locking waits for an explicit unlock attempt. Changed enrollment requires master-password recovery and setting up biometrics again. Encrypted backup files exclude the unlock PIN and biometric key. See [phone restore behavior](05-MOBILE-TABLET.md#phone-restore).
+
 ## 1. Local storage
 
 ### 1.1 App data folder (one folder = full backup)
@@ -199,3 +205,7 @@ Credential changes that span SQLite and the encrypted vault take a per-profile w
 If recovery reports a mismatch, keep the database, its logs, the vault and the recovery file together. Reopen a stale instance before making another change. The lock file can remain after a successful exit. Its presence alone does not mean another instance is writing.
 
 Saved SSH, SQL and sudo credentials are checked against the current vault when resolving a login. A stale instance must reopen the profile. When testing an edited SQL endpoint, route, user or TLS configuration, supply the password again. The test connection does not automatically reuse a saved password for changed settings.
+
+### Android release checks
+
+After unlock, Android requests the public GitHub release list without credentials or vault content. GitHub sees normal connection metadata including the IP address. Only an explicit install action downloads an APK. Rookery restricts downloads to its Android release path, caps the download at 128 MiB and verifies the SHA-256 digest, package, signing certificate and version before handing a read-only URI to Android. The OS makes the final installation decision.

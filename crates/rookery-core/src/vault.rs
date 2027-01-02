@@ -172,6 +172,33 @@ impl Vault {
         Ok(Self { path, file, vk: None, pins: Box::new(KeyringPinStore), defer_save: false, recovery_required: false })
     }
 
+    #[cfg(target_os = "android")]
+    pub fn use_android_pins(&mut self, pins: Box<dyn PinStore>) {
+        self.pins = pins;
+    }
+
+    // The authenticator wraps the vault key with a per-use Keystore key.
+    // Only the native adapter sees this material, never the webview.
+    #[cfg(target_os = "android")]
+    pub fn biometric_id(&self) -> Result<String> {
+        Ok(self.vault_id()?.to_owned())
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn enroll_biometric(&self, master: &str) -> Result<String> {
+        self.verify_master(master)?;
+        Ok(B64.encode(self.vk.as_ref().ok_or(Error::VaultLocked)?.as_ref()))
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn unlock_biometric(&mut self, id: &str, value: &str) -> Result<()> {
+        self.check_recovery()?;
+        if self.vault_id()? != id { return Err(Error::Crypto); }
+        let key = Zeroizing::new(B64.decode(value).map_err(|_| Error::Crypto)?);
+        self.vk = Some(to_key(&key)?);
+        Ok(())
+    }
+
     pub fn is_initialised(&self) -> bool {
         self.file.is_some()
     }

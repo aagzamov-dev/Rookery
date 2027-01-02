@@ -177,3 +177,13 @@ With the Node dependencies installed and the locked Cargo dependencies cached, r
 cargo build --offline --locked --release --manifest-path .github/verify-update/Cargo.toml
 node --test .github/scripts/release.test.cjs .github/scripts/verify.test.cjs site/downloads.test.cjs .github/scripts/download-page.test.mjs
 ```
+
+## Android beta releases
+
+Android uses its own tags, APK signing certificate and release notes. The desktop workflows only accept `v*`. Keep Android prereleases out of the desktop latest feed.
+
+1. Update the Android version in `crates/rookery-tauri/tauri.android.conf.json` and `apps/mobile/package.json`, refresh the lockfile and increment the Android version code. Use `X.Y.Z-beta`. Write `docs/android/X.Y.Z-beta.md`.
+2. Follow the [Android setup](05-MOBILE-TABLET.md#building-the-phone-app) and install Android build tools 36.0.0. Use the original private signing files in `~/.android/rookery-release/` with alias `rookery`. Keep a separate secure backup of these files. Never commit them or sign releases with a debug key.
+3. Run `npm run mobile:test`, `npm run android:release` and `npm run android:publish -- --check`. Test the signed APK on Android before publishing.
+4. Tag the tested source commit as `android-vX.Y.Z-beta`, push only that tag and run `npm run android:publish` from the same checkout. This independent local command checks the APK metadata, signing certificate and checksum, then uploads the APK and checksum to a GitHub prerelease. The private key stays on the signing machine.
+5. Check the new release from the previous signed app and confirm that desktop Latest is unchanged.

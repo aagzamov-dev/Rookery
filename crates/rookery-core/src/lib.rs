@@ -52,7 +52,7 @@ pub use error::{Error, Result};
 pub use events::CoreEvent;
 
 /// Grace period before an unleased SSH session is closed.
-pub const SESSION_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+pub const SESSION_GRACE: std::time::Duration = std::time::Duration::from_secs(if cfg!(target_os = "android") { 10 } else { 30 });
 
 /// Root object owned by the app shell. Cheap to clone (all `Arc`s).
 #[derive(Clone)]

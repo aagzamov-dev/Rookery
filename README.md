@@ -54,6 +54,12 @@ Rookery needs no account. It stores saved credentials in an encrypted vault on y
 
 Each platform ships separately. Windows may show SmartScreen and macOS may show a Gatekeeper warning because the installers lack Windows code signing and Apple notarization. In-app updates use separate signature checks. On Ubuntu, device PINs require an unlocked Secret Service keyring.
 
+## Android
+
+[Download Rookery 0.1.0-beta for Android](https://github.com/aagzamov-dev/Rookery/releases/tag/android-v0.1.0-beta) · ARM64, Android 7+. This signed beta has its own update channel. Use Settings → App updates to check manually.
+
+The [Android build guide](docs/05-MOBILE-TABLET.md) covers the experimental ARM64 debug app and its three development phases. It includes SSH terminals, live metrics, snippets, battery controls, Docker, logs, device unlock and encrypted local backups. The [phone prototype](docs/android/index.html) also shows planned features using sample data.
+
 ## Run from source
 
 Install Git, Node.js 20+, Rust 1.94+ and the [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/).

@@ -25,3 +25,8 @@ Thumbs.db
 # Website: the screenshots and icon are copied in when it is built or previewed (pages.yml)
 site/screenshots/
 site/icon.svg
+
+# Android
+apps/mobile/dist
+apps/mobile/.vite
+crates/rookery-tauri/gen/android/

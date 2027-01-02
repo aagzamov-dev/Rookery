@@ -1,0 +1,18 @@
+{
+  "version": "0.1.0-beta",
+  "identifier": "app.rookery.mobile",
+  "build": {
+    "beforeDevCommand": { "script": "npm run dev", "cwd": "../../apps/mobile" },
+    "beforeBuildCommand": { "script": "npm run build", "cwd": "../../apps/mobile" },
+    "devUrl": "http://localhost:1421",
+    "frontendDist": "../../apps/mobile/dist"
+  },
+  "app": {
+    "windows": [{ "title": "Rookery", "backgroundColor": "#1B2230" }],
+    "security": {
+      "capabilities": ["android"],
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src https://api.github.com 'self' ipc: http://ipc.localhost https://ipc.localhost"
+    }
+  },
+  "bundle": { "createUpdaterArtifacts": false, "android": { "minSdkVersion": 24, "versionCode": 1005002 } }
+}

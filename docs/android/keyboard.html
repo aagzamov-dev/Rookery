@@ -1,0 +1,1061 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <title>Terminal keyboard · Rookery</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #141b27;
+        --deck: #1b2434;
+        --key: #303d53;
+        --hint: #a1b1c9;
+        --text: #eef3fc;
+        --blue: #98bfff;
+        --line: #334158;
+        font:
+          15px system-ui,
+          sans-serif;
+        color: var(--text);
+        background: #0c111b;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-height: 100dvh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: clamp(40px, 7vw, 108px);
+        padding: 24px;
+        background: radial-gradient(#1e2b40 1px, transparent 1px) 0 0/22px 22px;
+      }
+      button,
+      input {
+        font: inherit;
+        color: inherit;
+        cursor: pointer;
+        touch-action: manipulation;
+      }
+      button {
+        border: 0;
+        background: none;
+        padding: 0;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        min-width: 0;
+        min-height: 40px;
+        border-radius: 9px;
+        -webkit-tap-highlight-color: transparent;
+        user-select: none;
+        -webkit-user-select: none;
+      }
+      button:hover {
+        background: #354861;
+      }
+      button:focus-visible {
+        outline: 2px solid var(--blue);
+      }
+      button:active,
+      button.held {
+        background: #5472a0;
+      }
+      button[aria-pressed="true"] {
+        background: #385783;
+        color: #f3f8ff;
+      }
+      button.primary {
+        background: var(--blue);
+        color: #102139;
+        font-weight: 600;
+      }
+      main {
+        width: 408px;
+        height: clamp(656px, calc(100dvh - 48px), 860px);
+        border-radius: 38px;
+        overflow: hidden;
+        background: var(--bg);
+        border: 7px solid #070c14;
+        outline: 1px solid #485770;
+        box-shadow: 0 22px 65px #0005;
+        display: flex;
+        flex-direction: column;
+        position: relative;
+        container-type: size;
+      }
+      header,
+      .status,
+      .bar,
+      .tools,
+      .row,
+      .brand,
+      .choice,
+      .field {
+        display: flex;
+        align-items: center;
+      }
+      .status {
+        padding: 9px 23px 5px;
+        gap: 5px;
+        font-size: 12px;
+        font-weight: 600;
+      }
+      .status b {
+        margin-right: auto;
+      }
+      header {
+        padding: 12px 12px 12px 18px;
+        background: #1a2230;
+        border-bottom: 1px solid #28364a;
+        gap: 8px;
+      }
+      header div {
+        flex: 1;
+      }
+      header strong {
+        font-size: 17px;
+        font-weight: 600;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      header strong:before {
+        content: "";
+        width: 8px;
+        height: 8px;
+        background: #6bd9ab;
+        border-radius: 100%;
+      }
+      small {
+        color: var(--hint);
+        font-size: 12px;
+      }
+      header button {
+        width: 42px;
+        color: var(--blue);
+      }
+      #screen {
+        flex: 1;
+        min-height: 0;
+        overflow: auto;
+        scrollbar-width: thin;
+        padding: 12px 14px;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        font:
+          clamp(12px, 3.45cqw, 14px)/1.54 ui-monospace,
+          SFMono-Regular,
+          Consolas,
+          monospace;
+        color: #d4e0f0;
+      }
+      .prompt {
+        color: #73dfbc;
+      }
+      .path {
+        color: var(--blue);
+      }
+      .muted {
+        color: var(--hint);
+      }
+      .gold {
+        color: #f5ce89;
+      }
+      #screen p {
+        margin: 0 0 11px;
+      }
+      mark {
+        color: var(--bg);
+        background: var(--blue);
+      }
+      #deck {
+        background: var(--deck);
+        padding: 0 6px 6px;
+        border-top: 1px solid #334158;
+        user-select: none;
+        -webkit-user-select: none;
+      }
+      .tools {
+        height: 44px;
+        gap: 3px;
+        justify-content: space-between;
+        color: var(--blue);
+      }
+      .tools button {
+        flex: 1;
+      }
+      .tools .divider {
+        height: 18px;
+        width: 1px;
+        background: var(--line);
+      }
+      .row {
+        gap: 4px;
+        margin-bottom: 5px;
+      }
+      .row button {
+        position: relative;
+        flex: 1;
+        background: var(--key);
+        font-size: clamp(16px, 4.6cqw, 20px);
+        height: clamp(36px, 5.8cqh, 50px);
+        min-height: 0;
+        touch-action: none;
+      }
+      .row button:hover {
+        background: #43536b;
+      }
+      #keys button:active,
+      .row button.held,
+      #keys button[aria-pressed="true"] {
+        background: var(--blue);
+        color: #111e31;
+      }
+      .row.special button,
+      .row .mod {
+        background: #26344b;
+        font-size: 14px;
+        color: #bfd6ff;
+      }
+      .row.special button {
+        height: clamp(33px, 5cqh, 42px);
+        font-size: clamp(12px, 3.4cqw, 15px);
+      }
+      .row.nums button {
+        background: transparent;
+        font:
+          16px ui-monospace,
+          monospace;
+        height: clamp(30px, 4.5cqh, 38px);
+      }
+      .row.nums button:active {
+        background: var(--blue);
+      }
+      .row.indent {
+        padding: 0 4.9%;
+      }
+      .row .big {
+        flex: 1.5;
+      }
+      .row .space {
+        flex: 3.8;
+        color: #adbfdb;
+        font-size: 13px;
+      }
+      .row .enter {
+        flex: 1.8;
+        background: var(--blue);
+        color: #102139;
+      }
+      .row .hint {
+        position: absolute;
+        right: 4px;
+        top: 2px;
+        font:
+          10px ui-monospace,
+          monospace;
+        color: var(--hint);
+      }
+      .row button:active .hint {
+        color: #273c5e;
+      }
+      .gesture {
+        height: 14px;
+        display: grid;
+        place-items: center;
+        background: var(--deck);
+      }
+      .gesture i {
+        width: 105px;
+        height: 4px;
+        border-radius: 5px;
+        background: #879ab6;
+      }
+      #deck.compact .row button {
+        height: clamp(32px, 4.9cqh, 42px);
+      }
+      #deck.compact:not(.symbols) .row.nums {
+        display: none;
+      }
+      aside {
+        width: 300px;
+      }
+      .brand {
+        gap: 10px;
+        font-weight: 600;
+        font-size: 18px;
+        letter-spacing: -0.4px;
+      }
+      .brand small {
+        margin-left: auto;
+        font-weight: 400;
+        letter-spacing: 0;
+      }
+      h1 {
+        font-size: 31px;
+        letter-spacing: -1px;
+        line-height: 1.18;
+        margin: 28px 0 12px;
+      }
+      p {
+        line-height: 1.55;
+        color: var(--hint);
+        margin: 0 0 20px;
+      }
+      .field {
+        justify-content: space-between;
+        min-height: 52px;
+        gap: 10px;
+        border-bottom: 1px solid #273348;
+        font-size: 14px;
+      }
+      .choice {
+        background: #182233;
+        padding: 4px;
+        border-radius: 12px;
+        margin: 16px 0 8px;
+        gap: 4px;
+      }
+      .choice button {
+        flex: 1;
+        font-size: 14px;
+      }
+      input {
+        appearance: none;
+        width: 40px;
+        height: 24px;
+        padding: 3px;
+        border-radius: 20px;
+        background: #394860;
+        margin: 0;
+      }
+      input:before {
+        content: "";
+        display: block;
+        width: 18px;
+        height: 18px;
+        border-radius: 50%;
+        background: #e5efff;
+      }
+      input:checked {
+        background: var(--blue);
+      }
+      input:checked:before {
+        margin-left: auto;
+        background: #142135;
+      }
+      footer {
+        margin-top: 22px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      footer button,
+      footer a {
+        color: var(--blue);
+        font-size: 13px;
+        text-decoration: none;
+      }
+      #shade {
+        position: absolute;
+        inset: 0;
+        background: #050912aa;
+        display: flex;
+        align-items: end;
+        z-index: 2;
+      }
+      #panel {
+        border-radius: 24px 24px 0 0;
+        background: #202c40;
+        width: 100%;
+        max-height: 95%;
+        overflow: auto;
+        padding: 18px 18px 24px;
+      }
+      #panel h2 {
+        font-size: 19px;
+        flex: 1;
+        margin: 0;
+      }
+      .bar button {
+        width: 40px;
+      }
+      #panel > button {
+        width: 100%;
+        margin-top: 10px;
+        padding: 0 12px;
+        background: #31415b;
+        min-height: 46px;
+      }
+      #panel > button.primary {
+        background: var(--blue);
+      }
+      #panel code {
+        display: block;
+        background: var(--bg);
+        padding: 14px;
+        border-radius: 10px;
+        margin: 12px 0;
+        overflow-wrap: anywhere;
+      }
+      #tip {
+        position: absolute;
+        top: 92px;
+        align-self: center;
+        background: #dce8ff;
+        color: #1a2941;
+        border-radius: 12px;
+        padding: 10px 16px;
+        font-size: 13px;
+        pointer-events: none;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      @media (max-width: 800px) {
+        aside {
+          display: none;
+        }
+        body {
+          padding: 0;
+        }
+        main {
+          width: min(100vw, 500px);
+          height: 100dvh;
+          max-height: none;
+          border: none;
+          outline: none;
+          border-radius: 0;
+          padding-top: env(safe-area-inset-top);
+          padding-bottom: env(safe-area-inset-bottom);
+        }
+      }
+      @media (max-height: 560px) {
+        body {
+          padding: 0;
+        }
+        main {
+          height: 100dvh;
+          width: 100%;
+          max-width: 900px;
+          border: 0;
+          border-radius: 0;
+        }
+        aside,
+        .status,
+        .gesture {
+          display: none;
+        }
+        header {
+          padding: 0 10px;
+        }
+        header small {
+          display: none;
+        }
+        #screen {
+          padding: 4px 12px;
+        }
+        .tools {
+          height: 34px;
+        }
+        .tools button {
+          min-height: 30px;
+        }
+        .row {
+          margin-bottom: 3px;
+        }
+        .row button,
+        #deck.compact .row button,
+        .row.special button {
+          height: clamp(25px, 8.5cqh, 39px);
+        }
+        #deck:not(.symbols) .row.nums {
+          display: none;
+        }
+        .row .hint {
+          display: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="status"><b>9:41</b></div>
+      <header>
+        <div><strong>edge-01</strong><small id="host"></small></div>
+        <button data-a="sessions" aria-label="Switch shell"></button
+        ><button data-a="settings" aria-label="Keyboard settings"></button>
+      </header>
+      <section
+        id="screen"
+        aria-label="Practice terminal"
+        tabindex="0"
+      ></section>
+      <div id="deck">
+        <div class="tools"></div>
+        <div id="keys"></div>
+      </div>
+      <div class="gesture"><i></i></div>
+      <div id="tip" hidden></div>
+      <div id="shade" hidden>
+        <section id="panel" role="dialog" aria-modal="true"></section>
+      </div>
+    </main>
+    <aside>
+      <div class="brand">
+        <span id="logo"></span>Rookery<small>Android preview</small>
+      </div>
+      <h1>Terminal keyboard</h1>
+      <p>Try a command in the practice shell. Nothing is sent to a server.</p>
+      <div id="controls"></div>
+      <p style="font-size: 14px; margin-top: 22px">
+        Hold a letter for its symbol. Tap Ctrl, then C to cancel a line. Use ↑
+        to recall a command.
+      </p>
+      <footer>
+        <button data-a="reset">Reset demo</button
+        ><a href="index.html">All phone screens ↗</a>
+      </footer>
+    </aside>
+    <script>
+      "use strict";
+      /* Lucide icons
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+*/
+      const icons = {
+        BatteryFull:
+          '<rect width="16" height="10" x="2" y="7" rx="2" ry="2"></rect><line x1="22" x2="22" y1="11" y2="13"></line><line x1="6" x2="6" y1="11" y2="13"></line><line x1="10" x2="10" y1="11" y2="13"></line><line x1="14" x2="14" y1="11" y2="13"></line>',
+        Braces:
+          '<path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1"></path><path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1"></path>',
+        ClipboardPaste:
+          '<path d="M11 14h10"></path><path d="M16 4h2a2 2 0 0 1 2 2v1.344"></path><path d="m17 18 4-4-4-4"></path><path d="M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 1.793-1.113"></path><rect x="8" y="2" width="8" height="4" rx="1"></rect>',
+        Copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path>',
+        Delete:
+          '<path d="M10 5a2 2 0 0 0-1.344.519l-6.328 5.74a1 1 0 0 0 0 1.481l6.328 5.741A2 2 0 0 0 10 19h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2z"></path><path d="m12 9 6 6"></path><path d="m18 9-6 6"></path>',
+        Keyboard:
+          '<path d="M10 8h.01"></path><path d="M12 12h.01"></path><path d="M14 8h.01"></path><path d="M16 12h.01"></path><path d="M18 8h.01"></path><path d="M6 8h.01"></path><path d="M7 16h10"></path><path d="M8 12h.01"></path><rect width="20" height="16" x="2" y="4" rx="2"></rect>',
+        PanelsTopLeft:
+          '<rect width="18" height="18" x="3" y="3" rx="2"></rect><path d="M3 9h18"></path><path d="M9 21V9"></path>',
+        Settings:
+          '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle>',
+        Signal:
+          '<path d="M2 20h.01"></path><path d="M7 20v-4"></path><path d="M12 20v-8"></path><path d="M17 20V8"></path><path d="M22 4v16"></path>',
+        Wifi: '<path d="M12 20h.01"></path><path d="M2 8.82a15 15 0 0 1 20 0"></path><path d="M5 12.859a10 10 0 0 1 14 0"></path><path d="M8.5 16.429a5 5 0 0 1 7 0"></path>',
+        X: '<path d="M18 6 6 18"></path><path d="m6 6 12 12"></path>',
+      };
+      const $ = (selector) => document.querySelector(selector);
+
+      const esc = (value) =>
+        String(value)
+          .replaceAll("&", "&amp;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;")
+          .replaceAll('"', "&quot;");
+      const ic = (name, size = 20) =>
+        `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name] || ""}</svg>`;
+      const logo = (size) =>
+        `<svg width="${size}" height="${size}" viewBox="0 0 1024 1024"><rect width="1024" height="1024" rx="224" fill="#8ab4ff"/><path d="M300 340 L470 512 L300 684 M540 700 H740" fill="none" stroke="#0d0f12" stroke-width="88" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+      const btn = (a, label, cls = "", attr = "") =>
+        `<button type="button" data-a="${esc(a)}" class="${cls}" ${attr}>${label}</button>`;
+      const ib = (a, i, label, cls = "") =>
+        btn(a, ic(i), cls, `aria-label="${label}" title="${label}"`);
+      Object.assign(icons, {
+        Shift: '<path d="M12 3 2 14h6v7h8v-7h6Z"/>',
+        Enter: '<path d="M20 5v10H4m5-5-5 5 5 5"/>',
+        Left: '<path d="M20 12H4m7-7-7 7 7 7"/>',
+        Right: '<path d="M4 12h16m-7-7 7 7-7 7"/>',
+        Up: '<path d="M12 20V4m-7 7 7-7 7 7"/>',
+        Down: '<path d="M12 4v16m-7-7 7 7 7-7"/>',
+        Navigation:
+          '<path d="M12 2v20M2 12h20M8 6l4-4 4 4M8 18l4 4 4-4M6 8l-4 4 4 4M18 8l4 4-4 4"/>',
+      });
+      $(".status").insertAdjacentHTML(
+        "beforeend",
+        ic("Signal", 15) + ic("Wifi", 15) + ic("BatteryFull", 18),
+      );
+      $("#logo").innerHTML = logo(32);
+      $("header button").innerHTML = ic("PanelsTopLeft");
+      $("header button:last-child").innerHTML = ic("Settings");
+      const sample = {
+        ls: "apps/   config/   logs/   shared/",
+        pwd: "/home/ops",
+        uptime: "09:41:03 up 18 days, 3 users\nload average: 0.12, 0.08, 0.04",
+        "git status -sb": "## main...origin/main\n M config/nginx.conf",
+        "docker ps":
+          "NAME          IMAGE           STATUS\nedge-proxy    nginx:alpine    Up 18 days\napi           node:22         Up 4 days",
+        "df -h":
+          "Filesystem   Size   Used   Avail   Use%\n/dev/vda1     80G    21G     59G    26%",
+        whoami: "ops",
+        "ls -la": "drwxr-xr-x  apps/\ndrwxr-xr-x  config/\ndrwxr-xr-x  logs/",
+        help: "Try ls, pwd, uptime, docker ps or df -h.",
+      };
+      function shell(prefill = false) {
+        const history = prefill ? ["uptime", "ls", "git status -sb"] : [];
+        return {
+          history,
+          lines: history.map((cmd) => [cmd, sample[cmd]]),
+          text: prefill ? "docker ps" : "",
+          pos: prefill ? 9 : 0,
+          index: history.length,
+          draft: "",
+        };
+      }
+      let sessions = [shell(true), shell()],
+        current = 0,
+        layer = "abc",
+        ctrl = false,
+        alt = false,
+        shift = false,
+        shown = true,
+        compact = false,
+        hints = true,
+        shortcuts = true,
+        clipboard = "df -h",
+        preview = "",
+        timer;
+      const active = () => sessions[current];
+      function notify(text) {
+        clearTimeout(timer);
+        $("#tip").textContent = text;
+        $("#tip").hidden = false;
+        timer = setTimeout(() => ($("#tip").hidden = true), 1450);
+      }
+      function controls() {
+        return (
+          '<div class="choice">' +
+          ["Standard", "Compact"]
+            .map((name, i) =>
+              btn(name, name, "", 'aria-pressed="' + (compact === !!i) + '"'),
+            )
+            .join("") +
+          "</div>" +
+          [
+            ["hints", "Symbol hints", hints],
+            ["shortcuts", "Shortcut row", shortcuts],
+          ]
+            .map(
+              ([k, label, on]) =>
+                '<label class="field">' +
+                label +
+                '<input type="checkbox" data-option="' +
+                k +
+                '" ' +
+                (on ? "checked" : "") +
+                "></label>",
+            )
+            .join("")
+        );
+      }
+      function draw() {
+        const s = active(),
+          out = $("#screen");
+        $("#host").textContent = "Shell " + (current + 1) + " · 192.0.2.24";
+        const prompt =
+          '<span class="prompt">ops@edge-01</span><span class="path">:~</span>$ ';
+        out.innerHTML =
+          s.lines
+            .map(
+              ([cmd, result]) =>
+                prompt +
+                esc(cmd) +
+                '\n<p class="' +
+                (cmd === "ls" ? "path" : "") +
+                '">' +
+                esc(result) +
+                "</p>",
+            )
+            .join("") +
+          prompt +
+          esc(s.text.slice(0, s.pos)) +
+          "<mark>" +
+          esc(s.text[s.pos] || " ") +
+          "</mark>" +
+          esc(s.text.slice(s.pos + 1));
+        out.scrollTop = out.scrollHeight;
+      }
+      const shape = {
+        Left: "Left",
+        Right: "Right",
+        Up: "Up",
+        Down: "Down",
+        Shift: "Shift",
+        Backspace: "Delete",
+        Enter: "Enter",
+      };
+      function key(k, cls = "", hint = "") {
+        const pressed = { Shift: shift, Ctrl: ctrl, Alt: alt }[k];
+        return btn(
+          "key:" + k,
+          (shape[k] ? ic(shape[k], k === "Enter" ? 23 : 19) : esc(k)) +
+            (hints && hint
+              ? '<span class="hint">' + esc(hint) + "</span>"
+              : ""),
+          cls,
+          'aria-label="' +
+            esc(k) +
+            '" ' +
+            (hint ? 'data-hint="' + esc(hint) + '" ' : "") +
+            (pressed === undefined ? "" : 'aria-pressed="' + pressed + '"'),
+        );
+      }
+      function row(keys, cls = "", labels = "") {
+        return (
+          '<div class="row ' +
+          cls +
+          '">' +
+          [...keys].map((k, i) => key(k, "", labels[i])).join("") +
+          "</div>"
+        );
+      }
+      function keyboard() {
+        $("#controls").innerHTML = controls();
+        $("#deck").className =
+          (compact ? "compact " : "") + (layer === "symbols" ? "symbols" : "");
+        $(".tools").innerHTML =
+          ib("snippets", "Braces", "Snippets") +
+          ib("copy", "Copy", "Copy line") +
+          ib("paste", "ClipboardPaste", "Preview paste") +
+          '<i class="divider"></i>' +
+          btn("key:^C", "^C") +
+          btn("key:^D", "^D") +
+          ib(
+            "nav",
+            "Navigation",
+            "Navigation keys",
+            layer === "nav" ? "held" : "",
+          ) +
+          ib("toggle", "Keyboard", shown ? "Hide keyboard" : "Show keyboard");
+        let html = shortcuts
+          ? row(
+              ["Esc", "Tab", "Ctrl", "Alt", "Left", "Up", "Down", "Right"],
+              "special",
+            )
+          : "";
+        if (layer === "nav") {
+          html +=
+            row(["Home", "End", "PgUp", "PgDn"], "special") +
+            row(["F1", "F2", "F3", "F4", "F5", "F6"], "special") +
+            row(["F7", "F8", "F9", "F10", "F11", "F12"], "special") +
+            row(["^A", "^E", "^K", "^L", "^U", "^W"], "special");
+        } else {
+          const abc = layer === "abc",
+            letters = abc
+              ? ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
+              : ["!@#$%^&*()", "[]{}<>|~=", ";:'\"?+_"];
+          const symbols = abc
+            ? ["!@#$%^&*()", "~|{}[]<>=", "_+;:'\"?"]
+            : ["", "", ""];
+          const upper = (v) => (shift && abc ? v.toUpperCase() : v);
+          html +=
+            row("1234567890", "nums") +
+            row(upper(letters[0]), "", symbols[0]) +
+            row(upper(letters[1]), "indent", symbols[1]) +
+            '<div class="row">' +
+            key(abc ? "Shift" : "\\", "mod big") +
+            [...upper(letters[2])]
+              .map((k, i) => key(k, "", symbols[2][i]))
+              .join("") +
+            key("Backspace", "mod big") +
+            "</div>";
+        }
+        html +=
+          '<div class="row">' +
+          key(layer === "abc" ? "#+=" : "ABC", "mod big") +
+          key("/") +
+          key("-") +
+          (layer === "symbols" ? key(",") : "") +
+          key("Space", "space") +
+          (layer === "symbols" ? key("`") : "") +
+          key(".") +
+          key("Enter", "enter") +
+          "</div>";
+        $("#keys").innerHTML = shown ? html : "";
+      }
+      function insert(t) {
+        const s = active();
+        s.text = s.text.slice(0, s.pos) + t + s.text.slice(s.pos);
+        s.pos += t.length;
+      }
+      function replace(t) {
+        const s = active();
+        s.text = t;
+        s.pos = t.length;
+      }
+      function press(k) {
+        const s = active();
+        if (k === "PgUp" || k === "PgDn") {
+          $("#screen").scrollBy(
+            0,
+            (k === "PgUp" ? -1 : 1) * $("#screen").clientHeight,
+          );
+          return;
+        }
+        if (k === "Ctrl" || k === "Alt" || k === "Shift") {
+          if (k === "Ctrl") ctrl = !ctrl;
+          if (k === "Alt") alt = !alt;
+          if (k === "Shift") shift = !shift;
+          keyboard();
+          return;
+        }
+        if (k === "ABC" || k === "#+=") {
+          layer = k === "ABC" ? "abc" : "symbols";
+          shift = false;
+          keyboard();
+          return;
+        }
+        if (ctrl && k.length === 1) k = "^" + k.toUpperCase();
+        if (alt) {
+          notify("Alt + " + k + " · preview only");
+        } else if (k === "Enter" || k === "^C") {
+          const cmd = s.text.trim();
+          if (k === "^C") s.lines.push([s.text + "^C", ""]);
+          else if (cmd === "clear") s.lines = [];
+          else
+            s.lines.push([
+              s.text,
+              cmd
+                ? Object.hasOwn(sample, cmd)
+                  ? sample[cmd]
+                  : "Demo only · type help for sample commands"
+                : "",
+            ]);
+          if (k === "Enter" && cmd) s.history.push(cmd);
+          s.index = s.history.length;
+          s.draft = "";
+          replace("");
+        } else if (k === "Tab") {
+          const completion = Object.keys(sample).find(
+            (c) => c.startsWith(s.text) && c !== s.text,
+          );
+          if (completion) replace(completion);
+          else notify("No more matches");
+        } else if (k === "Left") s.pos = Math.max(0, s.pos - 1);
+        else if (k === "Right") s.pos = Math.min(s.text.length, s.pos + 1);
+        else if (k === "Home" || k === "^A") s.pos = 0;
+        else if (k === "End" || k === "^E") s.pos = s.text.length;
+        else if (k === "^L") s.lines = [];
+        else if (k === "^U") {
+          s.text = s.text.slice(s.pos);
+          s.pos = 0;
+        } else if (k === "^K") s.text = s.text.slice(0, s.pos);
+        else if (k === "^W") {
+          const before = s.text.slice(0, s.pos).replace(/\S+\s*$/, "");
+          s.text = before + s.text.slice(s.pos);
+          s.pos = before.length;
+        } else if (k === "Backspace") {
+          if (s.pos) {
+            s.text = s.text.slice(0, s.pos - 1) + s.text.slice(s.pos);
+            s.pos--;
+          }
+        } else if (k === "^D") {
+          if (s.pos < s.text.length)
+            s.text = s.text.slice(0, s.pos) + s.text.slice(s.pos + 1);
+          else notify("Ctrl + D · demo shell stays open");
+        } else if (k === "Up" || k === "Down") {
+          if (s.index === s.history.length) s.draft = s.text;
+          s.index = Math.min(
+            s.history.length,
+            Math.max(0, s.index + (k === "Up" ? -1 : 1)),
+          );
+          replace(s.history[s.index] ?? s.draft);
+        } else if (k === "Esc") {
+          layer = "abc";
+          keyboard();
+        } else if (k === "Space") insert(" ");
+        else if (k.length === 1) insert(k);
+        else notify(k + " · preview only");
+        if (shift || ctrl || alt) {
+          shift = ctrl = alt = false;
+          keyboard();
+        }
+        draw();
+      }
+      function panel(title, html) {
+        $("#panel").innerHTML =
+          '<div class="bar"><h2>' +
+          esc(title) +
+          "</h2>" +
+          ib("close", "X", "Close") +
+          "</div>" +
+          html;
+        $("#shade").hidden = false;
+      }
+      function closePanel() {
+        $("#shade").hidden = true;
+        $("#panel").replaceChildren();
+      }
+      function action(a) {
+        if (a.startsWith("key:")) return press(a.slice(4));
+        if (a === "close") return closePanel();
+        if (a === "reset") return location.reload();
+        if (a === "settings")
+          return panel(
+            "Keyboard settings",
+            controls() +
+              "<p>Hold a letter for punctuation. Use ↑ and ↓ for history. Sample shell only.</p>" +
+              btn("reset", "Reset demo"),
+          );
+        if (a === "sessions")
+          return panel(
+            "Shells",
+            sessions
+              .map((s, i) =>
+                btn(
+                  "switch" + i,
+                  "edge-01 · Shell " +
+                    (i + 1) +
+                    (current === i ? " · Active" : ""),
+                ),
+              )
+              .join(""),
+          );
+        if (a.startsWith("switch")) {
+          current = Number(a.slice(6));
+          ctrl = alt = shift = false;
+          closePanel();
+          draw();
+        }
+        if (a === "snippets")
+          return panel(
+            "Insert snippet",
+            ["uptime", "docker ps", "ls -la", "df -h"]
+              .map((t) => btn("snippet:" + t, t))
+              .join(""),
+          );
+        if (a === "paste" || a.startsWith("snippet:")) {
+          preview = a === "paste" ? clipboard : a.slice(8);
+          return panel(
+            "Insert into Shell " + (current + 1) + "?",
+            "<code>" +
+              esc(preview) +
+              "</code><p>Insert text without pressing Enter.</p>" +
+              btn("insert", "Insert", "primary"),
+          );
+        }
+        if (a === "insert") {
+          insert(preview);
+          closePanel();
+          draw();
+        }
+        if (a === "copy") {
+          clipboard = active().text || active().lines.at(-1)?.[0] || "";
+          notify("Copied to demo clipboard");
+        }
+        if (a === "nav") {
+          layer = layer === "nav" ? "abc" : "nav";
+          shown = true;
+        }
+        if (a === "toggle") shown = !shown;
+        if (a === "Compact" || a === "Standard") {
+          compact = a === "Compact";
+          if (!$("#shade").hidden) action("settings");
+        }
+        keyboard();
+      }
+      let hold, repeat, held;
+      function stop() {
+        clearTimeout(hold);
+        clearInterval(repeat);
+      }
+      document.addEventListener("pointerdown", (e) => {
+        const b = e.target.closest("[data-a]");
+        if (!b) return;
+        stop();
+        held = null;
+        const k = b.dataset.a.slice(4);
+        if (!b.dataset.a.startsWith("key:")) return;
+        if (["Left", "Right", "Up", "Down", "Backspace"].includes(k)) {
+          hold = setTimeout(() => {
+            held = b;
+            press(k);
+            repeat = setInterval(() => press(k), 85);
+          }, 365);
+        } else if (b.dataset.hint)
+          hold = setTimeout(() => {
+            held = b;
+            press(b.dataset.hint);
+            notify(b.dataset.hint);
+          }, 380);
+      });
+      for (const type of ["pointerup", "pointercancel", "blur"])
+        window.addEventListener(type, stop);
+      document.addEventListener("click", (e) => {
+        if (e.target === $("#shade")) return closePanel();
+        const b = e.target.closest("[data-a]");
+        if (b && b !== held) action(b.dataset.a);
+        held = null;
+      });
+      document.addEventListener("change", (e) => {
+        if (e.target.dataset.option === "hints") hints = e.target.checked;
+        if (e.target.dataset.option === "shortcuts")
+          shortcuts = e.target.checked;
+        keyboard();
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.isComposing || e.metaKey || e.altKey) return;
+        if (!$("#shade").hidden) {
+          if (e.key === "Escape") closePanel();
+          return;
+        }
+        const k =
+          {
+            ArrowLeft: "Left",
+            ArrowRight: "Right",
+            ArrowUp: "Up",
+            ArrowDown: "Down",
+            Escape: "Esc",
+            " ": "Space",
+          }[e.key] || e.key;
+        if (
+          k.length !== 1 &&
+          ![
+            "Backspace",
+            "Enter",
+            "Tab",
+            "Left",
+            "Right",
+            "Up",
+            "Down",
+            "Home",
+            "End",
+            "Esc",
+            "Space",
+          ].includes(k)
+        )
+          return;
+        if (k === "Tab" && e.target !== $("#screen")) return;
+        if (
+          e.target.closest?.("button,input") &&
+          ["Enter", "Space"].includes(k)
+        )
+          return;
+        e.preventDefault();
+        press(e.ctrlKey ? "^" + k.toUpperCase() : k);
+      });
+      keyboard();
+      draw();
+    </script>
+  </body>
+</html>

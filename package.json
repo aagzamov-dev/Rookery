@@ -2,7 +2,10 @@
   "name": "rookery",
   "private": true,
   "version": "1.5.0",
-  "workspaces": ["apps/desktop"],
+  "workspaces": [
+    "apps/desktop",
+    "apps/mobile"
+  ],
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",
@@ -10,7 +13,13 @@
     "icons": "tauri icon app-icon.svg -o crates/rookery-tauri/icons",
     "bindings": "cargo test -p rookery-core export_bindings",
     "test": "cargo test --workspace && npm --workspace apps/desktop run test",
-    "typecheck": "npm --workspace apps/desktop run typecheck"
+    "typecheck": "npm --workspace apps/desktop run typecheck",
+    "mobile:build": "npm --workspace apps/mobile run build",
+    "mobile:test": "npm --workspace apps/mobile run test",
+    "android:publish": "node apps/mobile/publish-android.mjs",
+    "android:release": "node apps/mobile/prepare-android.mjs && tauri android build --apk --target aarch64 && node apps/mobile/sign-android.mjs",
+    "android:debug": "node apps/mobile/prepare-android.mjs && tauri android build --debug --apk --target aarch64",
+    "android:init": "tauri android init --ci --skip-targets-install && node apps/mobile/prepare-android.mjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.13.1"

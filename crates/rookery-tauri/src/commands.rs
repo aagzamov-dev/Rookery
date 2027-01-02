@@ -279,6 +279,7 @@ pub async fn frontend_ready(s: State<'_, AppState>) -> Result<()> {
     s.attachments.lock().clear();
     s.core.subscriptions.stop_all().await;
     s.core.terminals.close_all().await;
+    #[cfg(desktop)]
     s.core.local.close_all();
     s.core.sql.close_all().await;
     Ok(())
@@ -318,6 +319,7 @@ pub struct TerminalStatus {
     retryable: Vec<String>,
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub fn term_status(s: State<'_, AppState>) -> TerminalStatus {
     let (mut active, retryable) = s.core.terminals.status();
@@ -794,6 +796,7 @@ pub async fn backup_import(s: State<'_, AppState>, path: String, password: Optio
 }
 
 /// Put a file on the clipboard (paste it into Telegram, Explorer, mail…).
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn file_copy_to_clipboard(path: String) -> Result<()> {
     if !std::path::Path::new(&path).is_file() {
@@ -1174,27 +1177,32 @@ pub fn known_host_forget(s: State<'_, AppState>, host_id: String) -> Result<()> 
 
 // --------------------------------------------------------- local terminals
 
+#[cfg(desktop)]
 #[tauri::command]
 pub fn local_shells() -> Vec<LocalShell> {
     rookery_core::local::available_shells()
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub fn local_term_open(s: State<'_, AppState>, shell_id: String, cols: u16, rows: u16, cwd: Option<String>, container: Option<String>) -> Result<String> {
     if !s.core.vault.lock().is_unlocked() { return Err(Error::VaultLocked); }
     s.core.local.open_at(&shell_id, cols, rows, cwd.as_deref(), container.as_deref())
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub fn local_term_write(s: State<'_, AppState>, term_id: String, data: String) -> Result<()> {
     s.core.local.write(&term_id, data.as_bytes())
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub fn local_term_resize(s: State<'_, AppState>, term_id: String, cols: u16, rows: u16) -> Result<()> {
     s.core.local.resize(&term_id, cols, rows)
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub fn local_term_close(s: State<'_, AppState>, term_id: String) {
     s.core.local.close(&term_id);

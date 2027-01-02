@@ -779,6 +779,76 @@ impl Backup {
         })
     }
 
+    /// Phone restore adds records only. A desktop backup cannot grant SSH trust,
+    /// replace a phone login, propagate deletions or change device settings.
+    #[cfg(any(target_os = "android", test))]
+    pub fn restore_phone(&self, path: &Path, password: &str) -> Result<MergeSummary> {
+        let (_, mut payload) = self.decrypt(&read_limited(path)?, Some(password))?;
+        if payload.format != FORMAT || payload.version != 1 {
+            return Err(Error::Other("Unsupported backup format".into()));
+        }
+        payload.known_hosts.clear();
+        payload.db_connections.clear();
+        payload.settings.clear();
+        payload.tombstones.clear();
+        crate::update_credentials(&self.db, &self.vault, |vault| {
+            let hosts = self.db.list_hosts()?;
+            let groups = self.db.list_groups()?;
+            let snippets = self.db.list_snippets()?;
+            let logins: HashMap<_, _> = std::mem::take(&mut payload.identities)
+                .into_iter().map(|r| (r.identity.id.clone(), r)).collect();
+            let mut skipped = 0;
+            {
+                // Resolve inherited credentials against the source profile before
+                // dropping duplicate groups. Each imported server owns its login.
+                let ancestry: HashMap<_, _> = payload.groups.iter().map(|g| (g.id.as_str(), g)).collect();
+                let mut imported = Vec::new();
+                for mut h in std::mem::take(&mut payload.hosts) {
+                    if hosts.iter().any(|l| l.id == h.id || l.name == h.name) { continue; }
+                    let mut login = h.identity_id.as_deref();
+                    let mut parent = h.group_id.as_deref();
+                    let mut unsupported = h.jump_host_id.is_some();
+                    for _ in 0..32 {
+                        let Some(g) = parent.and_then(|id| ancestry.get(id)) else { break };
+                        login = login.or(g.identity_id.as_deref());
+                        unsupported |= g.jump_host_id.is_some();
+                        parent = g.parent_id.as_deref();
+                    }
+                    let Some(record) = login.and_then(|id| logins.get(id)) else {
+                        skipped += 1;
+                        continue;
+                    };
+                    if unsupported || parent.is_some() || !matches!(record.identity.auth, AuthKind::Password | AuthKind::KeyInVault) {
+                        skipped += 1;
+                        continue;
+                    }
+                    let mut private = record.clone();
+                    private.identity.id = Identity::new_private_id();
+                    private.identity.key_path = None;
+                    h.identity_id = Some(private.identity.id.clone());
+                    h.auto_reconnect = false;
+                    h.log_session = false;
+                    h.restore_terminals = false;
+                    payload.identities.push(private);
+                    imported.push(h);
+                }
+                payload.hosts = imported;
+            }
+            payload.groups.retain(|g| !groups.iter().any(|l| l.id == g.id || l.name == g.name));
+            for g in &mut payload.groups {
+                g.identity_id = None;
+                g.jump_host_id = None;
+            }
+            payload.snippets.retain(|s| !snippets.iter().any(|l| l.id == s.id || l.name == s.name));
+            let (mut sum, ops) = merge(&self.db, &payload)?;
+            if skipped > 0 {
+                sum.notes.push(format!("Skipped {skipped} servers with missing logins or unsupported routes or authentication."));
+            }
+            apply_secret_ops(vault, ops)?;
+            Ok(sum)
+        })
+    }
+
     pub fn import_file(&self, path: &Path, password: Option<&str>, mode: ImportMode) -> Result<MergeSummary> {
         let (_, payload) = self.decrypt(&read_limited(path)?, password)?;
         if payload.format != FORMAT {
@@ -1090,6 +1160,54 @@ mod tests {
         let child = laptop.get_group("child").unwrap().unwrap();
         assert_eq!(child.parent_id.as_deref(), Some("parent"));
         assert!(!child.auto_sync_enabled, "dashboard switch is per device");
+    }
+
+    #[tokio::test]
+    async fn phone_restore_requires_password_and_preserves_local_hosts_and_trust() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = crate::Core::init(tmp.path().join("desktop")).unwrap();
+        let phone = crate::Core::init(tmp.path().join("phone")).unwrap();
+        for core in [&source, &phone] {
+            core.vault.lock().create("test master password").unwrap();
+        }
+        source.db.put_host(&host("a", "existing", 20)).unwrap();
+        let login = Identity {
+            id: "shared".into(), name: "ops".into(), username: "ops".into(), auth: AuthKind::Password,
+            key_path: None, has_password: true, has_key: false, has_passphrase: false, has_sudo: false, updated_at: 10,
+        };
+        for (core, secret) in [(&source, "desktop credential"), (&phone, "phone credential")] {
+            core.db.put_identity(&login).unwrap();
+            core.vault.lock().set(&login.secret_id("password"), secret).unwrap();
+        }
+        let group = Group {
+            id: "team".into(), name: "Team".into(), parent_id: None, identity_id: Some(login.id.clone()),
+            jump_host_id: None, color: "#8AB4FF".into(), sort: 0, theme: None, start_folder: None,
+            refresh: RefreshSetting::default(), auto_sync_enabled: false, updated_at: 1,
+        };
+        source.db.put_group(&group).unwrap();
+        phone.db.put_group(&Group {id: "other".into(), identity_id: None, ..group}).unwrap();
+        let mut imported = host("b", "new", 20);
+        imported.group_id = Some("team".into());
+        source.db.put_host(&imported).unwrap();
+        source.db.put_known_host(&KnownHost {
+            host_id: "b".into(), key_type: "ssh-ed25519".into(),
+            fingerprint: "fixture".into(), first_seen: 1, last_seen: 1,
+        }).unwrap();
+        phone.db.put_host(&host("local", "existing", 1)).unwrap();
+        let file = tmp.path().join("phone.rookerybackup");
+        source.backup.export_file(&file, Some("test backup password")).unwrap();
+        assert!(phone.backup.restore_phone(&file, "wrong").is_err());
+        assert_eq!(phone.db.list_hosts().unwrap().len(), 1);
+        let result = phone.backup.restore_phone(&file, "test backup password").unwrap();
+        assert_eq!((result.added, result.updated, result.deleted), (2, 0, 0));
+        let id = phone.db.get_host("b").unwrap().identity_id.unwrap();
+        assert!(Identity::is_private_id(&id));
+        let imported = phone.db.get_identity(&id).unwrap();
+        assert_eq!(phone.vault.lock().get(&imported.secret_id("password")).unwrap().unwrap().as_str(), "desktop credential");
+        assert_eq!(phone.vault.lock().get(&login.secret_id("password")).unwrap().unwrap().as_str(), "phone credential");
+        assert_eq!(phone.backup.restore_phone(&file, "test backup password").unwrap().added, 0);
+        assert!(phone.db.list_hosts().unwrap().iter().any(|h| h.id == "local"));
+        assert!(phone.db.list_known_hosts().unwrap().is_empty());
     }
 
     #[test]

@@ -1,0 +1,2527 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover"
+    />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'"
+    />
+    <title>Rookery · Android v1 preview</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      :root {
+        color-scheme: dark;
+        --bg: #1b2230;
+        --panel: #222a3a;
+        --key: #2a3345;
+        --line: #364056;
+        --text: #e6eaf2;
+        --mut: #a3adc2;
+        --blue: #8ab4ff;
+        --sel: #2b3f66;
+        --ok: #57c994;
+        --warn: #f2ba45;
+        --bad: #ff9696;
+        --term: #171d29;
+        --mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+      }
+      body {
+        margin: 0;
+        background: #101520;
+        color: var(--text);
+        font:
+          14px/1.45 Geist,
+          system-ui,
+          sans-serif;
+        font-variant-numeric: tabular-nums;
+      }
+      button,
+      input,
+      select,
+      textarea {
+        font: inherit;
+        color: inherit;
+      }
+      button {
+        background: none;
+        border: 0;
+        border-radius: 10px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        min-height: 48px;
+        min-width: 48px;
+        padding: 0 12px;
+        cursor: pointer;
+        touch-action: manipulation;
+      }
+      button:hover {
+        background-color: #9ebdff14;
+      }
+      button:active {
+        filter: brightness(1.3);
+      }
+      button:disabled {
+        opacity: 0.48;
+        cursor: default;
+      }
+      :focus-visible {
+        outline: 2px solid var(--blue);
+        outline-offset: -2px;
+      }
+      svg {
+        flex: none;
+        vertical-align: middle;
+      }
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: 23px;
+        line-height: 1.25;
+        letter-spacing: -0.55px;
+      }
+      h2 {
+        font-size: 18px;
+      }
+      h3 {
+        font-size: 15px;
+      }
+      h1,
+      h2,
+      h3,
+      b,
+      strong {
+        font-weight: 600;
+      }
+      small,
+      .muted,
+      p {
+        color: var(--mut);
+      }
+      small {
+        display: block;
+        font-size: 12px;
+      }
+      p {
+        margin: 8px 0 16px;
+      }
+      .blue {
+        color: var(--blue);
+      }
+      .ok {
+        color: var(--ok);
+      }
+      .warn {
+        color: var(--warn);
+      }
+      .bad {
+        color: var(--bad);
+      }
+      .flex {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .grow {
+        flex: 1;
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      .end {
+        margin-left: auto;
+      }
+      .wide {
+        width: 100%;
+      }
+      .center {
+        text-align: center;
+      }
+      .wrap {
+        flex-wrap: wrap;
+      }
+      .primary,
+      .secondary,
+      .danger {
+        background: var(--blue);
+        color: #101a2c;
+        font-weight: 600;
+        padding: 0 16px;
+      }
+      .primary:hover,
+      .secondary:hover,
+      .danger:hover {
+        filter: brightness(1.1);
+        background: var(--blue);
+        color: #101a2c;
+      }
+      .secondary {
+        background: var(--key);
+        color: var(--text);
+      }
+      .danger {
+        background: var(--bad);
+      }
+      #stage {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 100dvh;
+        padding: 20px;
+        gap: clamp(32px, 7vw, 104px);
+        background-image: radial-gradient(#263042 0.8px, transparent 1px);
+        background-size: 20px 20px;
+      }
+      aside {
+        max-height: calc(100dvh - 40px);
+        overflow: auto;
+        scrollbar-width: thin;
+        width: 224px;
+        flex: none;
+        background: #101520;
+        padding: 16px 8px;
+        border-radius: 16px;
+      }
+      aside .brand {
+        display: flex;
+        gap: 12px;
+        align-items: center;
+        padding: 0 10px 16px;
+      }
+      aside button {
+        width: 100%;
+        min-height: 38px;
+        justify-content: start;
+        color: var(--mut);
+        gap: 12px;
+      }
+      aside button.active {
+        background: var(--panel);
+        color: var(--blue);
+      }
+      aside h3 {
+        font-size: 12px;
+        color: var(--mut);
+        margin: 16px 12px 6px;
+        border-top: 1px solid var(--line);
+        padding-top: 14px;
+      }
+      aside p {
+        font-size: 12px;
+        padding: 0 12px;
+      }
+      #phone {
+        position: relative;
+        width: min(398px, 100%);
+        height: clamp(646px, calc(100dvh - 40px), 850px);
+        border-radius: 38px;
+        background: var(--bg);
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+        border: 7px solid #080c13;
+        box-shadow:
+          0 0 0 1px #424d60,
+          0 24px 64px #0005;
+        isolation: isolate;
+      }
+      #phone.land {
+        width: min(810px, 100%);
+        height: 398px;
+      }
+      #phone.light {
+        color-scheme: light;
+        --bg: #eff3fa;
+        --panel: #fff;
+        --key: #dce5f4;
+        --line: #cdd8e8;
+        --text: #1b273c;
+        --mut: #52617a;
+        --blue: #235cb2;
+        --sel: #dbe9ff;
+        --ok: #11764d;
+        --warn: #945800;
+        --bad: #b3323b;
+        --term: #f8faff;
+        color: var(--text);
+      }
+      .light .primary,
+      .light .danger {
+        color: white;
+      }
+      #status {
+        padding: 10px 22px 4px;
+        font-size: 12px;
+        font-weight: 600;
+        gap: 6px;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        padding: 6px 12px 12px 16px;
+        gap: 4px;
+      }
+      header button {
+        padding: 0;
+      }
+      header .grow:first-child {
+        padding-left: 4px;
+      }
+      header h1 {
+        overflow-wrap: anywhere;
+      }
+      header small {
+        margin-top: 3px;
+      }
+      main {
+        overflow: auto;
+        overscroll-behavior: contain;
+        flex: 1;
+        min-height: 0;
+        padding: 0 16px 20px;
+        scrollbar-width: thin;
+        scrollbar-color: var(--line) transparent;
+      }
+      nav {
+        display: flex;
+        background: var(--panel);
+        border-top: 1px solid var(--line);
+        padding: 6px 6px 0;
+      }
+      nav button {
+        flex-direction: column;
+        gap: 4px;
+        flex: 1;
+        color: var(--mut);
+        font-size: 12px;
+        padding: 4px;
+        min-height: 56px;
+      }
+      nav .active {
+        color: var(--blue);
+        font-weight: 600;
+      }
+      nav span {
+        width: 60px;
+        border-radius: 20px;
+        padding: 4px;
+      }
+      nav .active span {
+        background: var(--sel);
+      }
+      .handle {
+        background: var(--panel);
+        padding: 10px 0 max(8px, env(safe-area-inset-bottom));
+      }
+      .handle:after {
+        content: "";
+        display: block;
+        width: 104px;
+        height: 4px;
+        border-radius: 6px;
+        background: var(--mut);
+        margin: auto;
+      }
+      .box {
+        border-radius: 14px;
+        border: 1px solid var(--line);
+        background: var(--panel);
+        padding: 14px;
+        margin: 0 0 12px;
+        display: block;
+        text-align: left;
+        width: 100%;
+        overflow-wrap: anywhere;
+      }
+      button.box:hover {
+        background: var(--key);
+      }
+      .box h3 {
+        font-size: 16px;
+      }
+      .box small {
+        margin-top: 2px;
+      }
+      .dot {
+        display: inline-block;
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: currentColor;
+        flex: none;
+      }
+      .tag {
+        font-size: 11px;
+        border-radius: 6px;
+        padding: 3px 7px;
+        background: var(--key);
+        color: var(--mut);
+        font-weight: 600;
+      }
+      .prod {
+        background: #4a2329;
+        color: #ffa8a8;
+      }
+      .metrics {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 16px;
+        margin-top: 16px;
+        font-size: 12px;
+        color: var(--mut);
+      }
+      .metrics b {
+        color: var(--text);
+        float: right;
+        font-weight: 500;
+      }
+      .metrics i {
+        display: block;
+        height: 4px;
+        background: var(--line);
+        border-radius: 4px;
+        overflow: hidden;
+        margin-top: 6px;
+      }
+      .metrics em {
+        display: block;
+        height: 100%;
+        background: var(--blue);
+      }
+      .tabs {
+        display: flex;
+        gap: 6px;
+        overflow: auto;
+        scrollbar-width: none;
+        padding: 2px 0;
+      }
+      .tabs button {
+        flex: none;
+        color: var(--mut);
+        min-height: 44px;
+        font-size: 13px;
+      }
+      .tabs .active,
+      .keys .active {
+        background: var(--sel);
+        color: var(--blue);
+        font-weight: 600;
+      }
+      .caption {
+        font-size: 13px;
+        color: var(--mut);
+        margin: 14px 0 10px;
+      }
+      .row {
+        width: 100%;
+        text-align: left;
+        min-height: 64px;
+        border-bottom: 1px solid var(--line);
+        border-radius: 0;
+        gap: 12px;
+        padding: 10px 4px;
+        justify-content: start;
+      }
+      .row svg {
+        color: var(--mut);
+      }
+      .row small {
+        margin-top: 3px;
+      }
+      .row:last-child {
+        border: 0;
+      }
+      label {
+        display: block;
+        font-size: 13px;
+        color: var(--mut);
+        margin: 12px 0;
+      }
+      input,
+      textarea,
+      select,
+      .code {
+        display: block;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        background: var(--term);
+        padding: 12px;
+        width: 100%;
+        min-width: 0;
+        color: var(--text);
+        font-size: 16px;
+        margin-top: 5px;
+      }
+      textarea,
+      .code {
+        font: 13px/1.6 var(--mono);
+        overflow-wrap: anywhere;
+        white-space: pre-wrap;
+      }
+      textarea {
+        resize: vertical;
+      }
+      input[type="range"] {
+        accent-color: var(--blue);
+      }
+      .power-slider {
+        margin: 12px 4px 0;
+      }
+      .power-slider input {
+        height: 44px;
+        margin: 0;
+        padding: 0;
+        cursor: pointer;
+      }
+      .power-slider output {
+        font-size: 16px;
+        font-weight: 600;
+        color: var(--blue);
+      }
+      .session-row {
+        border-bottom: 1px solid var(--line);
+      }
+      .session-row .row {
+        border: none;
+        min-width: 0;
+        flex: 1;
+      }
+      .session-row .close-shell {
+        color: var(--mut);
+      }
+      .close-shell:is(:hover, :focus-visible) {
+        color: var(--bad);
+      }
+      .session-list {
+        margin-bottom: 16px;
+      }
+      .switch {
+        padding: 3px;
+        background: var(--line);
+        width: 40px;
+        border-radius: 20px;
+      }
+      .switch:before {
+        content: "";
+        width: 16px;
+        height: 16px;
+        border-radius: 50%;
+        display: block;
+        background: var(--mut);
+      }
+      .switch.yes {
+        background: var(--blue);
+      }
+      .switch.yes:before {
+        margin-left: auto;
+        background: var(--bg);
+      }
+      .cover {
+        position: absolute;
+        inset: 0;
+        background: #0509149c;
+        display: flex;
+        align-items: end;
+        z-index: 3;
+      }
+      .sheet {
+        background: var(--panel);
+        width: 100%;
+        border-radius: 24px 24px 0 0;
+        max-height: 94%;
+        overflow: auto;
+        padding: 8px 20px 24px;
+      }
+      .sheet:before {
+        content: "";
+        display: block;
+        width: 40px;
+        height: 4px;
+        border-radius: 4px;
+        background: var(--line);
+        margin: 0 auto 8px;
+      }
+      #toast {
+        position: absolute;
+        bottom: 84px;
+        left: 16px;
+        right: 16px;
+        padding: 12px 16px;
+        background: var(--text);
+        color: var(--bg);
+        border-radius: 12px;
+        z-index: 5;
+        pointer-events: none;
+      }
+      #toast:empty {
+        display: none;
+      }
+      .hero {
+        padding: 40px 8px 20px;
+        text-align: center;
+      }
+      .hero h1 {
+        margin-top: 16px;
+      }
+      .locked main {
+        container-type: size;
+        padding: 0 16px;
+      }
+      .locked .handle {
+        background: var(--bg);
+      }
+      .unlock {
+        min-height: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        text-align: center;
+        padding: 12px 0 4px;
+      }
+      .unlock-heading {
+        margin: auto 0;
+        padding: 12px 0 24px;
+      }
+      .unlock-heading h1 {
+        margin: 16px 0 6px;
+        font-size: 24px;
+      }
+      #pinDots {
+        display: flex;
+        justify-content: center;
+        gap: 16px;
+        margin-top: 24px;
+      }
+      #pinDots span {
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        border: 2px solid var(--mut);
+      }
+      #pinDots .filled {
+        background: var(--blue);
+        border-color: var(--blue);
+      }
+      .unlock-controls {
+        width: min(100%, 328px);
+      }
+      .pin {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: clamp(8px, 1.6cqh, 12px);
+        margin-bottom: 12px;
+      }
+      .pin button {
+        border-radius: 36px;
+        font-size: 28px;
+        font-weight: 500;
+        min-height: clamp(52px, 10cqh, 72px);
+        user-select: none;
+      }
+      .pin .digit {
+        background: var(--key);
+      }
+      .pin button:is(:hover, :focus-visible) {
+        background: var(--sel);
+      }
+      .pin button:active {
+        background: var(--blue);
+        color: var(--bg);
+        filter: none;
+      }
+      @container (max-height: 510px) {
+        .unlock-heading > svg {
+          display: none;
+        }
+        .unlock-heading h1 {
+          margin-top: 0;
+        }
+        .unlock-heading {
+          padding: 0 0 12px;
+        }
+        #pinDots {
+          margin-top: 12px;
+        }
+      }
+      @container (min-width: 416px) and (max-height: 510px) {
+        .unlock {
+          display: grid;
+          grid-template-columns: 1fr 1.2fr;
+          gap: 12px;
+          padding: 4px 0;
+          justify-items: center;
+        }
+        .unlock-heading > svg {
+          display: inline-block;
+          margin-bottom: 12px;
+        }
+        .pin {
+          gap: 4px 8px;
+          margin-bottom: 0;
+        }
+        .pin button {
+          min-height: clamp(48px, calc(25cqh - 17px), 60px);
+          font-size: 24px;
+        }
+      }
+      .shell,
+      .log {
+        font: var(--fs, 13px)/1.55 var(--mono);
+        background: var(--term);
+        padding: 12px;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        overflow: auto;
+        flex: 1;
+        min-height: 80px;
+        user-select: text;
+      }
+      .shell mark {
+        background: var(--blue);
+        color: var(--term);
+      }
+      .shell:focus {
+        outline: none;
+      }
+      .tools,
+      .keys {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        padding: 3px 6px;
+        background: var(--panel);
+      }
+      .tools button,
+      .keys button {
+        flex: 1;
+        padding: 0;
+        min-width: 0;
+        font-size: 13px;
+        min-height: 44px;
+      }
+      .keys button {
+        background: var(--key);
+        border-radius: 7px;
+        user-select: none;
+      }
+      .keys.ime {
+        padding: 2px 6px;
+      }
+      .keys.ime button {
+        background: var(--line);
+        font-size: 16px;
+        min-height: 39px;
+      }
+      .keys.ime .space {
+        flex: 3;
+      }
+      .keys.ime .enter {
+        background: var(--sel);
+        color: var(--blue);
+      }
+      #phone.terminal {
+        overflow: auto;
+      }
+      .terminal header {
+        padding-bottom: 2px;
+      }
+      #phone.land.terminal #status,
+      #phone.land.terminal header,
+      #phone.land.terminal .handle {
+        display: none;
+      }
+      #phone.land.terminal .ime button {
+        min-height: 30px;
+      }
+      #phone.land.terminal .keys button {
+        min-height: 32px;
+      }
+      #phone.land.terminal .tools button {
+        min-height: 36px;
+      }
+      .terminal .tools,
+      .terminal .keys {
+        flex-shrink: 0;
+      }
+      #mobileMenu,
+      aside .mobileClose {
+        display: none;
+      }
+      header,
+      .handle,
+      nav,
+      #status {
+        flex-shrink: 0;
+      }
+      #phone.land.terminal .tools {
+        order: -1;
+      }
+      #phone.land.terminal .shell {
+        min-height: 78px;
+      }
+      .sheet .row,
+      .box,
+      .tag {
+        overflow-wrap: anywhere;
+      }
+      .tag {
+        max-width: 42%;
+      }
+      @media (min-width: 741px) and (max-width: 1050px) {
+        #stage:has(.land) {
+          gap: 16px;
+        }
+        #stage:has(.land) aside {
+          width: 186px;
+        }
+      }
+
+      @media (max-width: 740px) {
+        #stage {
+          padding: 0;
+          display: block;
+        }
+        #phone,
+        #phone.land {
+          border: 0;
+          width: 100%;
+          height: 100dvh;
+          border-radius: 0;
+          box-shadow: none;
+        }
+        aside {
+          display: none;
+        }
+        aside .mobileClose {
+          display: flex;
+        }
+        aside.open {
+          max-height: 100dvh;
+          display: block;
+          position: fixed;
+          z-index: 10;
+          inset: 0;
+          width: 100%;
+          overflow: auto;
+          padding: 16px;
+        }
+        #mobileMenu {
+          display: flex;
+          min-height: 28px;
+          padding: 0 8px;
+          font-size: 12px;
+          color: var(--blue);
+        }
+        #status {
+          padding: 4px 14px 0;
+        }
+      }
+      @media (max-height: 530px) and (orientation: landscape) {
+        #phone.terminal header,
+        .terminal .handle {
+          display: none;
+        }
+        #phone.terminal .keys button,
+        #phone.terminal .tools button {
+          min-height: 30px;
+        }
+      }
+      @media (max-width: 360px) {
+        main {
+          padding: 0 10px 12px;
+        }
+        .metrics {
+          gap: 8px;
+        }
+        .box {
+          padding: 12px;
+        }
+        header {
+          padding-left: 8px;
+        }
+        header h1 {
+          font-size: 20px;
+        }
+        .tools button {
+          font-size: 12px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="stage">
+      <aside id="menu" aria-label="Prototype controls"></aside>
+      <div id="phone"></div>
+    </div>
+    <script>
+      "use strict";
+      /* Lucide icons
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+*/
+      const icons = {
+        Activity:
+          '<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"></path>',
+        ArchiveRestore:
+          '<rect width="20" height="5" x="2" y="3" rx="1"></rect><path d="M4 8v11a2 2 0 0 0 2 2h2"></path><path d="M20 8v11a2 2 0 0 1-2 2h-2"></path><path d="m9 15 3-3 3 3"></path><path d="M12 12v9"></path>',
+        ArrowDownUp:
+          '<path d="m3 16 4 4 4-4"></path><path d="M7 20V4"></path><path d="m21 8-4-4-4 4"></path><path d="M17 4v16"></path>',
+        ArrowLeft: '<path d="m12 19-7-7 7-7"></path><path d="M19 12H5"></path>',
+        BatteryFull:
+          '<rect width="16" height="10" x="2" y="7" rx="2" ry="2"></rect><line x1="22" x2="22" y1="11" y2="13"></line><line x1="6" x2="6" y1="11" y2="13"></line><line x1="10" x2="10" y1="11" y2="13"></line><line x1="14" x2="14" y1="11" y2="13"></line>',
+        BatteryLow:
+          '<rect width="16" height="10" x="2" y="7" rx="2" ry="2"></rect><line x1="22" x2="22" y1="11" y2="13"></line><line x1="6" x2="6" y1="11" y2="13"></line>',
+        BatteryMedium:
+          '<rect width="16" height="10" x="2" y="7" rx="2" ry="2"></rect><line x1="22" x2="22" y1="11" y2="13"></line><line x1="6" x2="6" y1="11" y2="13"></line><line x1="10" x2="10" y1="11" y2="13"></line>',
+        Boxes:
+          '<path d="M2.97 12.92A2 2 0 0 0 2 14.63v3.24a2 2 0 0 0 .97 1.71l3 1.8a2 2 0 0 0 2.06 0L12 19v-5.5l-5-3-4.03 2.42Z"></path><path d="m7 16.5-4.74-2.85"></path><path d="m7 16.5 5-3"></path><path d="M7 16.5v5.17"></path><path d="M12 13.5V19l3.97 2.38a2 2 0 0 0 2.06 0l3-1.8a2 2 0 0 0 .97-1.71v-3.24a2 2 0 0 0-.97-1.71L17 10.5l-5 3Z"></path><path d="m17 16.5-5-3"></path><path d="m17 16.5 4.74-2.85"></path><path d="M17 16.5v5.17"></path><path d="M7.97 4.42A2 2 0 0 0 7 6.13v4.37l5 3 5-3V6.13a2 2 0 0 0-.97-1.71l-3-1.8a2 2 0 0 0-2.06 0l-3 1.8Z"></path><path d="M12 8 7.26 5.15"></path><path d="m12 8 4.74-2.85"></path><path d="M12 13.5V8"></path>',
+        Braces:
+          '<path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1"></path><path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1"></path>',
+        ChevronRight: '<path d="m9 18 6-6-6-6"></path>',
+        ChevronsUpDown:
+          '<path d="m7 15 5 5 5-5"></path><path d="m7 9 5-5 5 5"></path>',
+        ClipboardPaste:
+          '<path d="M11 14h10"></path><path d="M16 4h2a2 2 0 0 1 2 2v1.344"></path><path d="m17 18 4-4-4-4"></path><path d="M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 1.793-1.113"></path><rect x="8" y="2" width="8" height="4" rx="1"></rect>',
+        Copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path>',
+        Delete:
+          '<path d="M10 5a2 2 0 0 0-1.344.519l-6.328 5.74a1 1 0 0 0 0 1.481l6.328 5.741A2 2 0 0 0 10 19h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2z"></path><path d="m12 9 6 6"></path><path d="m18 9-6 6"></path>',
+        Download:
+          '<path d="M12 15V3"></path><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><path d="m7 10 5 5 5-5"></path>',
+        EyeOff:
+          '<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"></path><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"></path><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"></path><path d="m2 2 20 20"></path>',
+        FileLock2:
+          '<path d="M4 22h14a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v1"></path><path d="M14 2v4a2 2 0 0 0 2 2h4"></path><rect width="8" height="5" x="2" y="13" rx="1"></rect><path d="M8 13v-2a2 2 0 1 0-4 0v2"></path>',
+        Fingerprint:
+          '<path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4"></path><path d="M14 13.12c0 2.38 0 6.38-1 8.88"></path><path d="M17.29 21.02c.12-.6.43-2.3.5-3.02"></path><path d="M2 12a10 10 0 0 1 18-6"></path><path d="M2 16h.01"></path><path d="M21.8 16c.2-2 .131-5.354 0-6"></path><path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2"></path><path d="M8.65 22c.21-.66.45-1.32.57-2"></path><path d="M9 6.8a6 6 0 0 1 9 5.2v2"></path>',
+        KeyRound:
+          '<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"></path><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"></circle>',
+        Keyboard:
+          '<path d="M10 8h.01"></path><path d="M12 12h.01"></path><path d="M14 8h.01"></path><path d="M16 12h.01"></path><path d="M18 8h.01"></path><path d="M6 8h.01"></path><path d="M7 16h10"></path><path d="M8 12h.01"></path><rect width="20" height="16" x="2" y="4" rx="2"></rect>',
+        LockKeyhole:
+          '<circle cx="12" cy="16" r="1"></circle><rect x="3" y="10" width="18" height="12" rx="2"></rect><path d="M7 10V7a5 5 0 0 1 10 0v3"></path>',
+        Palette:
+          '<path d="M12 22a1 1 0 0 1 0-20 10 9 0 0 1 10 9 5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z"></path><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"></circle><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"></circle><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"></circle><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"></circle>',
+        PanelsTopLeft:
+          '<rect width="18" height="18" x="3" y="3" rx="2"></rect><path d="M3 9h18"></path><path d="M9 21V9"></path>',
+        Pencil:
+          '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"></path><path d="m15 5 4 4"></path>',
+        Plus: '<path d="M5 12h14"></path><path d="M12 5v14"></path>',
+        RefreshCw:
+          '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path><path d="M8 16H3v5"></path>',
+        RotateCw:
+          '<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path>',
+        ScrollText:
+          '<path d="M15 12h-5"></path><path d="M15 8h-5"></path><path d="M19 17V5a2 2 0 0 0-2-2H4"></path><path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"></path>',
+        Server:
+          '<rect width="20" height="8" x="2" y="2" rx="2" ry="2"></rect><rect width="20" height="8" x="2" y="14" rx="2" ry="2"></rect><line x1="6" x2="6.01" y1="6" y2="6"></line><line x1="6" x2="6.01" y1="18" y2="18"></line>',
+        Settings:
+          '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle>',
+        ShieldAlert:
+          '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path><path d="M12 8v4"></path><path d="M12 16h.01"></path>',
+        ShieldCheck:
+          '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path><path d="m9 12 2 2 4-4"></path>',
+        Signal:
+          '<path d="M2 20h.01"></path><path d="M7 20v-4"></path><path d="M12 20v-8"></path><path d="M17 20V8"></path><path d="M22 4v16"></path>',
+        Sparkles:
+          '<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"></path><path d="M20 3v4"></path><path d="M22 5h-4"></path><path d="M4 17v2"></path><path d="M5 18H3"></path>',
+        Terminal: '<path d="M12 19h8"></path><path d="m4 17 6-6-6-6"></path>',
+        Unplug:
+          '<path d="m19 5 3-3"></path><path d="m2 22 3-3"></path><path d="M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z"></path><path d="M7.5 13.5 10 11"></path><path d="M10.5 16.5 13 14"></path><path d="m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z"></path>',
+        Wifi: '<path d="M12 20h.01"></path><path d="M2 8.82a15 15 0 0 1 20 0"></path><path d="M5 12.859a10 10 0 0 1 14 0"></path><path d="M8.5 16.429a5 5 0 0 1 7 0"></path>',
+        WifiOff:
+          '<path d="M12 20h.01"></path><path d="M8.5 16.429a5 5 0 0 1 7 0"></path><path d="M5 12.859a10 10 0 0 1 5.17-2.69"></path><path d="M19 12.859a10 10 0 0 0-2.007-1.523"></path><path d="M2 8.82a15 15 0 0 1 4.177-2.643"></path><path d="M22 8.82a15 15 0 0 0-11.288-3.764"></path><path d="m2 2 20 20"></path>',
+        X: '<path d="M18 6 6 18"></path><path d="m6 6 12 12"></path>',
+        CircleAlert:
+          '<circle cx="12" cy="12" r="10"></circle><line x1="12" x2="12" y1="8" y2="12"></line><line x1="12" x2="12.01" y1="16" y2="16"></line>',
+      };
+      const $ = (selector) => document.querySelector(selector);
+      const phone = $("#phone"),
+        menu = $("#menu");
+      const esc = (value) =>
+        String(value)
+          .replaceAll("&", "&amp;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;")
+          .replaceAll('"', "&quot;");
+      const ic = (name, size = 20) =>
+        `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name] || ""}</svg>`;
+      const logo = (size) =>
+        `<svg width="${size}" height="${size}" viewBox="0 0 1024 1024"><rect width="1024" height="1024" rx="224" fill="#8ab4ff"/><path d="M300 340 L470 512 L300 684 M540 700 H740" fill="none" stroke="#0d0f12" stroke-width="88" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+      const btn = (a, label, cls = "", attr = "") =>
+        `<button type="button" data-a="${esc(a)}" class="${cls}" ${attr}>${label}</button>`;
+      const ib = (a, i, label, cls = "") =>
+        btn(a, ic(i), cls, `aria-label="${label}" title="${label}"`);
+      const row = (a, i, label, hint = "", tail = ic("ChevronRight", 17)) =>
+        btn(
+          a,
+          ic(i) +
+            `<span class="grow">${label}<small>${hint}</small></span>` +
+            tail,
+          "row",
+        );
+      const field = (label, name, v = "", placeholder = "") =>
+        `<label>${label}<input name="${name}" autocomplete="off" maxlength="100" value="${esc(v)}" placeholder="${placeholder}"></label>`;
+      const select = (label, name, list, current) =>
+        `<label>${label}<select name="${name}">${list.map((x) => `<option ${x === current ? "selected" : ""}>${esc(x)}</option>`).join("")}</select></label>`;
+      const value = (k) =>
+        phone.querySelector('[name="' + k + '"]').value.trim();
+      const actions = (a, label, back = "back") =>
+        `<div class="flex">${btn(back, "Cancel", "secondary grow")}${btn(a, label, "primary grow")}</div>`;
+      const tabs = (prefix, list, selected) =>
+        `<div class="tabs">${list.map((t, i) => btn(prefix + ":" + i, esc(t), i === selected ? "active" : "", 'aria-pressed="' + (selected === i) + '"')).join("")}</div>`;
+      const defaults = () =>
+        [
+          ["edge-01", "192.0.2.10", "Production", 28, 61, 42],
+          ["api-02", "192.0.2.12", "Production", 46, 72, 89],
+          ["worker-01", "192.0.2.18", "Production", 12, 34, 23],
+          ["sandbox", "198.51.100.7", "Staging", 8, 25, 31],
+        ].map(([name, address, group, cpu, ram, disk]) => ({
+          name,
+          address,
+          group,
+          cpu,
+          ram,
+          disk,
+          port: 22,
+          user: "ops",
+          auth: "Private key",
+          trusted: true,
+          stopped: [],
+          age: "2 min ago",
+        }));
+      const samples = () => [
+        ["List containers", "docker ps"],
+        ["Disk space", "df -h"],
+        ["Uptime", "uptime"],
+        ["Memory usage", "free -h"],
+      ];
+      let hosts = defaults(),
+        snippets = samples(),
+        page = "Servers",
+        previous = "Servers",
+        host = 0,
+        group = 0,
+        edit = -1,
+        sheet = "",
+        noticeTimer;
+      let sessions = [],
+        current = 0,
+        serial = 0,
+        ctrl = false,
+        alt = false,
+        shift = false,
+        numbers = false,
+        keyboard = true,
+        extra = true,
+        clipboard = "uptime",
+        pending = "",
+        operation = "",
+        container = -1;
+      let paused = false,
+        logs = [],
+        pin = "",
+        lockedFrom = "Servers",
+        bio = true,
+        pinOn = true,
+        light = false,
+        land = false,
+        fs = 13,
+        layout = "Standard",
+        timeout = 30,
+        wifi = true,
+        battery = true,
+        interval = 5,
+        phase = 0,
+        connected = false,
+        returnPage = "Overview",
+        hiddenAt = 0;
+      let autoRefresh = false,
+        batteryLevel = 84,
+        threshold = 15,
+        closingIndex = -1,
+        cellular = false,
+        pendingSnippet = "",
+        setup = false;
+      const h = () => hosts[host];
+      const docker = ["proxy", "redis", "worker"];
+      const sessionsForHost = () => sessions.filter((s) => s.host === host);
+      const active = () => sessions[current];
+      function toast(message) {
+        const box = $("#toast");
+        if (!box) return;
+        box.textContent = message;
+        clearTimeout(noticeTimer);
+        noticeTimer = setTimeout(() => (box.textContent = ""), 2400);
+      }
+      function previewMenu() {
+        const shortcuts = [
+          ["go:Servers", "Server list", "Server"],
+          ["preview:Overview", "Health", "Activity"],
+          ["preview:Terminal", "Terminal", "Terminal"],
+          ["preview:Docker", "Docker", "Boxes"],
+          ["preview:Logs", "Logs", "ScrollText"],
+          ["go:Snippets", "Snippets", "Braces"],
+          ["go:Settings", "Settings", "Settings"],
+        ];
+        const scenarios = [
+          ["welcome", "First launch", "Sparkles"],
+          ["lock", "Lock screen", "LockKeyhole"],
+          ["preview:Offline", "Network loss", "WifiOff"],
+          ["preview:Changed", "Host key changed", "ShieldAlert"],
+          ["preview:Denied", "Login failed", "CircleAlert"],
+          ["go:Backup", "Restore backup", "ArchiveRestore"],
+          ["power", "Battery & network", "BatteryMedium"],
+        ];
+        const entries = (items) =>
+          items
+            .map(([a, t, i]) =>
+              btn(a, ic(i, 17) + t, a.endsWith(":" + page) ? "active" : ""),
+            )
+            .join("");
+        menu.innerHTML = `<div class="brand">${logo(36)}<div><h2>Rookery</h2><small>Android v1 · Prototype</small></div></div><p>Sample data only. No real connections or credentials.</p>${entries(shortcuts)}<a href="keyboard.html" style="display:flex;align-items:center;gap:8px;padding:12px;color:var(--blue);text-decoration:none">${ic("Keyboard",17)}Custom keyboard ↗</a><h3>Try a scenario</h3>${entries(scenarios)}<h3>Preview</h3>${btn("rotate", ic("RotateCw", 17) + (land ? "Portrait" : "Landscape"))}${btn("reset", ic("RefreshCw", 17) + "Reset demo")}${btn("menu", ic("X", 17) + "Close menu", "mobileClose")}`;
+      }
+      const navs = ["Servers", "Terminal", "Snippets", "Settings"];
+      function nav() {
+        const selected = [
+          "Security",
+          "Appearance",
+          "Keyboard",
+          "Backup",
+          "Power",
+        ].includes(page)
+          ? "Settings"
+          : navs.includes(page)
+            ? page
+            : "Servers";
+        return (
+          "<nav>" +
+          navs
+            .map((t, i) =>
+              btn(
+                t === "Terminal" ? "sessions" : "go:" + t,
+                `<span>${ic(["Server", "Terminal", "Braces", "Settings"][i])}</span>${t}`,
+                t === selected ? "active" : "",
+              ),
+            )
+            .join("") +
+          "</nav>"
+        );
+      }
+      function header(title, subtitle = "", right = "", back = "back") {
+        return `<header>${back ? ib(back, "ArrowLeft", "Back") : ""}<div class="grow"><h1>${title}</h1><small>${subtitle}</small></div>${right}</header>`;
+      }
+      function metrics(s) {
+        return (
+          '<div class="metrics">' +
+          ["cpu", "ram", "disk"]
+            .map(
+              (k, i) =>
+                `<span><b>${s[k]}%</b>${["CPU", "RAM", "Disk"][i]}<i><em style="width:${s[k]}%;background:var(--${s[k] > 85 ? "warn" : "blue"})"></em></i></span>`,
+            )
+            .join("") +
+          "</div>"
+        );
+      }
+      function batteryIcon() {
+        return ic(
+          batteryLevel <= 15
+            ? "BatteryLow"
+            : batteryLevel < 75
+              ? "BatteryMedium"
+              : "BatteryFull",
+          18,
+        );
+      }
+      function pauseReason() {
+        if (battery && batteryLevel < threshold)
+          return "Paused below " + threshold + "%";
+        if (wifi && cellular) return "Waiting for Wi-Fi";
+        return "";
+      }
+      function refreshStatus() {
+        if (!autoRefresh) return "Automatic refresh is off";
+        return pauseReason() || "Refresh enabled on the server list";
+      }
+      function powerSlider(name, label, amount, min) {
+        return `<label class="power-slider">
+          <span class="flex">${label}<output class="end" id="${name}Value" for="${name}">${amount}%</output></span>
+          <input type="range" id="${name}" name="${name}" min="${min}" max="100" value="${amount}" aria-valuetext="${amount}%">
+        </label>`;
+      }
+      function servers() {
+        const groups = ["All", ...new Set(hosts.map((s) => s.group))];
+        if (group >= groups.length) group = 0;
+        return (
+          tabs("group", groups, group) +
+          `<div class="flex caption"><span class="grow">${(autoRefresh && pauseReason()) || "Saved snapshots"}</span>${btn("refresh", ic("RefreshCw", 16) + " Refresh", "blue")}</div>` +
+          hosts
+            .map((s, i) => {
+              if (group && groups[group] !== s.group) return "";
+              return btn(
+                "host:" + i,
+                `<div class="flex"><span class="dot ${!s.trusted ? "muted" : s.disk > 85 ? "warn" : "ok"}"></span><div class="grow"><h3>${esc(s.name)}</h3><small>${esc(s.address)}</small></div><span class="tag ${s.group === "Production" ? "prod" : ""}">${s.group === "Production" ? "PROD" : esc(s.group)}</span>${ic("ChevronRight", 16)}</div>${s.trusted ? metrics(s) : ""}<small style="margin-top:10px">${s.disk > 85 ? '<span class="warn">Disk high · </span>' : ""}${s.trusted ? "Checked " + s.age : "Awaiting host verification"}</small>`,
+                "box",
+              );
+            })
+            .join("") +
+          (!hosts.length
+            ? `<div class="hero">${ic("Server", 48)}<h2>No servers yet</h2><p>Add a host or restore a desktop backup.</p>${btn("add", "Add server", "primary wide")}${btn("go:Backup", "Restore backup", "blue wide")}</div>`
+            : "")
+        );
+      }
+      function hostForm() {
+        const s = hosts[edit] || {
+          port: 22,
+          user: "ops",
+          group: "Production",
+          auth: "Private key",
+        };
+        return (
+          field("Server name", "name", s.name, "web-01") +
+          field("Hostname or IP", "address", s.address, "192.0.2.25") +
+          `<div class="flex"><div class="grow">${field("Username", "user", s.user)}</div><div style="width:96px">${field("Port", "port", s.port)}</div></div>` +
+          field("Group", "group", s.group) +
+          select(
+            "Authentication",
+            "auth",
+            ["Private key", "Password"],
+            s.auth,
+          ) +
+          `<div id="credential" class="box">${s.auth === "Password" ? "Sample password · ••••••••" : "Sample key · id_ed25519"}</div><small>Demo credentials only. No secrets are collected.</small><p id="error" role="alert" class="bad"></p>` +
+          actions("saveHost", "Save server")
+        );
+      }
+      function graph() {
+        const s = h(),
+          points = Array.from(
+            { length: 37 },
+            (_, i) =>
+              i * 9 +
+              "," +
+              (100 -
+                (i === 36
+                  ? s.cpu
+                  : Math.max(
+                      4,
+                      Math.min(
+                        96,
+                        s.cpu +
+                          Math.round(
+                            10 * Math.sin((i + phase) * 0.6) +
+                              7 * Math.cos(i * 2) +
+                              ((i + phase) % 17 === 0 ? 29 : 0),
+                          ),
+                      ),
+                    ))),
+          ).join(" ");
+        return `<div class="box"><div class="flex"><span class="dot ok"></span><span class="ok">Connected</span><small class="end">Uptime 16 days</small></div><div class="flex caption">CPU · 3 min<b class="end blue">${s.cpu}%</b></div><svg width="100%" viewBox="0 0 324 106" role="img" aria-label="Recent CPU history"><path d="M0 25H324M0 50H324M0 75H324M0 100H324" stroke="var(--line)"/><polygon points="0,100 ${points} 324,100" fill="var(--blue)" opacity=".12"/><polyline points="${points}" fill="none" stroke="var(--blue)" stroke-width="2"/></svg>${metrics(s)}<div class="flex caption" style="margin-bottom:0">${ic("ArrowDownUp", 16)} 2.4 MB/s in · 840 KB/s out</div></div>`;
+      }
+      function overview() {
+        return `<div class="flex caption"><span class="tag ${h().group === "Production" ? "prod" : ""}">${esc(h().group)}</span><span class="grow">${esc(h().user)}@${esc(h().address)}</span></div><div id="graph">${graph()}</div>${btn("terminal", ic("Terminal") + " Open terminal", "primary wide")}${row("go:Docker", "Boxes", "Docker", docker.length - h().stopped.length + " running · " + h().stopped.length + " stopped")}${row("logs:-1", "ScrollText", "System logs", "Follow recent events")}${row("go:Snippets", "Braces", "Snippets", snippets.length + " saved commands")}${row("disconnect", "Unplug", "Disconnect", "Close sessions for this host")}`;
+      }
+      function newSession() {
+        const s = h();
+        sessions.push({
+          host,
+          id: ++serial,
+          cmd: "",
+          cursor: 0,
+          history: [],
+          pos: 0,
+          lines: [
+            "Linux " + s.name + " · Ubuntu 24.04 LTS",
+            "Last login today at 09:32",
+            "",
+            s.user + "@" + s.name + ":~$ uptime",
+            " 09:41  up 16 days,  2 users",
+            " load average: 0.28, 0.31, 0.26",
+            "",
+          ],
+        });
+        current = sessions.length - 1;
+      }
+      function terminal() {
+        if (!active()) newSession();
+        const grid = (list) =>
+          '<div class="keys">' +
+          list
+            .map((k) =>
+              btn(
+                "key:" + k,
+                esc(k),
+                (k === "Ctrl" && ctrl) || (k === "Alt" && alt) ? "active" : "",
+              ),
+            )
+            .join("") +
+          "</div>";
+        const letters = numbers
+          ? ["1234567890", "@#$%&-+()", '*"/:;!?']
+          : ["qwertyuiop", "asdfghjkl", "zxcvbnm"];
+        const ime = letters
+          .map(
+            (line, i) =>
+              '<div class="keys ime">' +
+              (i === 2
+                ? btn("shift", "⇧", shift ? "active" : "", 'aria-label="Shift"')
+                : "") +
+              [...(shift ? line.toUpperCase() : line)]
+                .map((k) => btn("key:" + k, esc(k)))
+                .join("") +
+              (i === 2 ? ib("key:Backspace", "Delete", "Backspace") : "") +
+              "</div>",
+          )
+          .join("");
+        return (
+          `<div id="shell" class="shell" tabindex="0" aria-label="Simulated SSH terminal"></div>
+ <div class="tools">${ib("go:Overview", "ArrowLeft", "Server overview")}${ib("sessions", "PanelsTopLeft", "Sessions")}${ib("insert", "Braces", "Insert snippet")}${ib("copy", "Copy", "Copy selection or output")}${ib("paste", "ClipboardPaste", "Paste from demo clipboard")}${ib("extra", "ChevronsUpDown", "Toggle accessory keys")}${ib("keyboard", "Keyboard", "Show or hide keyboard")}</div>` +
+          (extra
+            ? grid(["Esc", "Tab", "Ctrl", "Alt", "←", "↑", "↓", "→"]) +
+              (layout === "Compact"
+                ? ""
+                : grid(["^C", "^D", "^Z", "/", "-", "|", "~", ":"])) +
+              (layout === "Advanced"
+                ? grid(["Home", "End", "PgUp", "PgDn", "_", ";"])
+                : "")
+            : "") +
+          (keyboard
+            ? ime +
+              `<div class="keys ime">${btn("numbers", numbers ? "ABC" : "?123")}${btn("key:,", ",")}${btn("key:Space", "Space", "space")}${btn("key:.", ".")}${btn("key:Enter", "↵", "enter", 'aria-label="Enter"')}</div>`
+            : "")
+        );
+      }
+      function drawShell() {
+        const s = active(),
+          el = $("#shell");
+        if (!el || !s) return;
+        el.innerHTML =
+          esc(s.lines.join("\n")) +
+          `\n<span class="ok">${esc(h().user)}@${esc(h().name)}</span><span class="blue">:~</span>$ ${esc(s.cmd.slice(0, s.cursor))}<mark>${esc(s.cmd[s.cursor] || " ")}</mark>${esc(s.cmd.slice(s.cursor + 1))}`;
+        el.scrollTop = el.scrollHeight;
+      }
+      function insertText(text) {
+        const s = active();
+        s.cmd = s.cmd.slice(0, s.cursor) + text + s.cmd.slice(s.cursor);
+        s.cursor += text.length;
+      }
+      function run() {
+        const s = active(),
+          cmd = s.cmd.trim();
+        s.lines.push(h().user + "@" + h().name + ":~$ " + s.cmd);
+        if (cmd) s.history.push(s.cmd);
+        s.pos = s.history.length;
+        if (cmd === "clear") s.lines = [];
+        else if (cmd === "docker ps")
+          s.lines.push(
+            "NAME       STATUS     PORT",
+            ...docker
+              .map((name, i) =>
+                h().stopped.includes(i)
+                  ? ""
+                  : name.padEnd(11) + "Up 3 days  " + [443, 6379, 9000][i],
+              )
+              .filter(Boolean),
+          );
+        else if (cmd === "df -h")
+          s.lines.push(
+            "Filesystem  Size  Use%  Mounted",
+            "/dev/vda1   100G  " + h().disk + "%   /",
+          );
+        else if (cmd === "uptime")
+          s.lines.push("up 16 days, 2 users, load 0.28");
+        else if (cmd === "free -h")
+          s.lines.push("RAM  " + h().ram + "% used · 8 GiB total");
+        else if (cmd === "whoami") s.lines.push(h().user);
+        else if (cmd === "pwd") s.lines.push("/home/" + h().user);
+        else if (cmd === "ls") s.lines.push("backups  logs  projects");
+        else if (cmd === "help")
+          s.lines.push(
+            "docker ps · uptime · df -h · free -h",
+            "whoami · ls · pwd · clear · echo",
+          );
+        else if (cmd.startsWith("echo ")) s.lines.push(cmd.slice(5));
+        else if (cmd) s.lines.push("Preview only. Type help for examples.");
+        s.cmd = "";
+        s.cursor = 0;
+        s.lines = s.lines.slice(-300);
+      }
+      function key(k) {
+        const s = active();
+        if (k === "Ctrl" || k === "Alt") {
+          if (k === "Ctrl") ctrl = !ctrl;
+          else alt = !alt;
+          render();
+          return;
+        }
+        if (ctrl || k.startsWith("^")) {
+          const ch = k.slice(-1).toUpperCase();
+          if (ch === "A") s.cursor = 0;
+          else if (ch === "E") s.cursor = s.cmd.length;
+          else if (ch === "L") s.lines = [];
+          else {
+            s.lines.push(s.cmd + "^" + ch);
+            s.cmd = "";
+            s.cursor = 0;
+          }
+        } else if (alt) {
+          if (k === "b") s.cursor = s.cmd.lastIndexOf(" ", s.cursor - 2) + 1;
+          else if (k === "f") {
+            const end = s.cmd.indexOf(" ", s.cursor + 1);
+            s.cursor = end < 0 ? s.cmd.length : end;
+          } else toast("Alt + " + k + " · simulated");
+        } else if (k === "Enter") run();
+        else if (k === "Backspace" && s.cursor) {
+          s.cmd = s.cmd.slice(0, s.cursor - 1) + s.cmd.slice(s.cursor);
+          s.cursor--;
+        } else if (k === "←") s.cursor = Math.max(0, s.cursor - 1);
+        else if (k === "→") s.cursor = Math.min(s.cmd.length, s.cursor + 1);
+        else if (k === "Home") s.cursor = 0;
+        else if (k === "End") s.cursor = s.cmd.length;
+        else if (k === "PgUp" || k === "PgDn") {
+          $("#shell").scrollTop += k === "PgUp" ? -160 : 160;
+          return;
+        } else if (k === "↑" || k === "↓") {
+          s.pos = Math.max(
+            0,
+            Math.min(s.history.length, s.pos + (k === "↑" ? -1 : 1)),
+          );
+          s.cmd = s.history[s.pos] || "";
+          s.cursor = s.cmd.length;
+        } else if (k === "Tab") {
+          const match = [
+            "docker ps",
+            "df -h",
+            "free -h",
+            "uptime",
+            "whoami",
+            "clear",
+            "help",
+          ].find((x) => x.startsWith(s.cmd));
+          if (match) {
+            s.cmd = match;
+            s.cursor = match.length;
+          }
+        } else if (k === "Esc") {
+          s.cmd = "";
+          s.cursor = 0;
+        } else if (k === "Space" || k.length === 1)
+          insertText(k === "Space" ? " " : k);
+        if (ctrl || alt || shift) {
+          ctrl = alt = shift = false;
+          render();
+        } else drawShell();
+      }
+      function dockerList() {
+        return docker
+          .map((name, i) => {
+            const stopped = h().stopped.includes(i);
+            return `<div class="box"><div class="flex"><span class="dot ${stopped ? "muted" : "ok"}"></span><h3 class="grow">${name}</h3><small>${stopped ? "Stopped" : "Running"}</small></div><small>${["nginx:alpine", "redis:7", "app/worker:1.4"][i]} · ${stopped ? "Idle" : "CPU " + [3, 8, 14][i] + "%"}</small><div class="flex wrap">${btn("logs:" + i, ic("ScrollText", 16) + " Logs", "blue")}${stopped ? btn("op:" + i + ":Start", "Start", "blue") : btn("op:" + i + ":Restart", "Restart", "blue") + btn("op:" + i + ":Stop", "Stop", "bad")}</div></div>`;
+          })
+          .join("");
+      }
+      function loadLogs() {
+        paused = false;
+        logs = Array.from(
+          { length: 24 },
+          (_, i) =>
+            "09:40:" +
+            String(i * 2).padStart(2, "0") +
+            "  " +
+            (container < 0
+              ? [
+                  "sshd session opened",
+                  "systemd timer complete",
+                  "kernel eth0 link up",
+                  "warn disk latency 42 ms",
+                  "cron job finished",
+                ][i % 5]
+              : docker[container] +
+                " · " +
+                [
+                  "started",
+                  "health check OK",
+                  "request completed",
+                  "warn retry in 2s",
+                  "ready",
+                ][i % 5]),
+        );
+        if (h().stopped.includes(container))
+          logs.push("09:41:00  container stopped");
+      }
+      function showLogs() {
+        const out = $("#log");
+        if (!out) return;
+        const q = value("query").toLowerCase();
+        const lines = logs.filter((x) => x.toLowerCase().includes(q));
+        out.innerHTML =
+          lines
+            .map((x) =>
+              x.includes("warn")
+                ? '<span class="warn">' + esc(x) + "</span>"
+                : esc(x),
+            )
+            .join("\n") || "No matching events";
+        if (!paused) out.scrollTop = out.scrollHeight;
+      }
+      function snippetList(insert = false) {
+        return (
+          snippets
+            .map(
+              ([name, command], i) =>
+                `<div class="box"><div class="flex"><h3 class="grow">${esc(name)}</h3>${insert ? "" : ib("editSnippet:" + i, "Pencil", "Edit snippet")}</div><div class="code">${esc(command)}</div>${btn("use:" + i, ic("Terminal", 16) + " Insert in terminal", "blue")}</div>`,
+            )
+            .join("") || "<p>No saved commands yet.</p>"
+        );
+      }
+      function toggle(a, i, label, hint, on) {
+        return row(
+          a,
+          i,
+          label,
+          hint,
+          `<span class="switch ${on ? "yes" : ""}" role="switch" aria-label="${label}" aria-checked="${on}"></span>`,
+        );
+      }
+      function pinIndicators() {
+        return Array.from({ length: 4 }, (_, i) =>
+          i < pin.length ? '<span class="filled"></span>' : "<span></span>",
+        ).join("");
+      }
+      function lockView() {
+        const fingerprint = bio
+          ? btn(
+              "bio",
+              ic("Fingerprint", 32),
+              "blue",
+              'aria-label="Simulate fingerprint unlock"',
+            )
+          : "<span></span>";
+        const pad = pinOn
+          ? `<div class="pin" role="group" aria-label="PIN keypad">
+              ${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => btn("keyPin:" + n, n, "digit")).join("")}
+              ${fingerprint}
+              ${btn("keyPin:0", "0", "digit")}
+              ${btn("del", ic("Delete", 26), "muted", 'aria-label="Delete digit"')}
+            </div>`
+          : bio
+            ? btn(
+                "bio",
+                ic("Fingerprint", 24) + " Simulate fingerprint",
+                "primary wide",
+              )
+            : "";
+        return `<section class="unlock">
+          <div class="unlock-heading">
+            ${logo(44)}
+            <h1>Unlock Rookery</h1>
+            <div id="pinHint" class="muted" role="status">${pinOn ? "Enter demo PIN · 1234" : "Vault locked"}</div>
+            ${pinOn ? '<div id="pinDots" aria-hidden="true">' + pinIndicators() + "</div>" : ""}
+          </div>
+          <div class="unlock-controls">
+            ${pad}
+            ${btn("master", ic("KeyRound", 16) + " Use master password", "blue wide")}
+          </div>
+        </section>`;
+      }
+      function content() {
+        const s = h(),
+          name = s ? esc(s.name) : "";
+        switch (page) {
+          case "Servers":
+            return servers();
+          case "Host":
+            return hostForm();
+          case "Overview":
+            return overview();
+          case "Docker":
+            return dockerList();
+          case "Snippets":
+            return snippetList();
+          case "Snippet":
+            return (
+              field("Name", "name", snippets[edit]?.[0]) +
+              `<label>Command<textarea rows="5" name="command" maxlength="500" placeholder="docker ps">${esc(snippets[edit]?.[1] || "")}</textarea></label><small>Use sample commands only. Review before running.</small><p class="bad" id="error" role="alert"></p>` +
+              actions("saveSnippet", "Save snippet")
+            );
+          case "Welcome":
+            return `<div class="hero">${logo(64)}<h1>Rookery</h1><p>Manage Linux servers from your phone.</p></div>${btn("create", "Create local vault", "primary wide")}${btn("go:Backup", ic("ArchiveRestore") + " Restore from backup", "wide blue")}<p class="center">This preview uses sample data. Changes reset when you reload.</p>`;
+          case "Setup":
+            return `<div class="box">${ic("ShieldCheck", 32)}<h2>Master password</h2><p>Use a unique passphrase to recover access. This preview supplies a sample.</p><div class="code">••••••••••••••••••••••••</div></div>${toggle("pinOn", "KeyRound", "Device PIN", "Demo PIN · 1234", pinOn)}${toggle("biometric", "Fingerprint", "Fingerprint unlock", "Simulate device verification", bio)}${btn("finish", "Finish setup", "primary wide")}`;
+          case "Locked":
+            return lockView();
+          case "Trust":
+          case "Changed":
+            return `<div class="hero">${ic("ShieldAlert", 40)}<h2>${page === "Trust" ? "Verify server identity" : "Host key changed"}</h2></div><p>${name} · ${esc(s.address)}</p><div class="code">ED25519\nSHA256:sample/7gkP9zXcuXz+KZb6qMt2v5RbP6PSmYg2N7c</div><p>${page === "Trust" ? "Check this fingerprint with your server administrator before connecting." : "Connection blocked. Verify the new key independently before updating the saved identity."}</p>${page === "Trust" ? actions("trust", "Trust & connect", "go:Servers") : btn("go:Servers", "Return to servers", "primary wide")}`;
+          case "Denied":
+            return (
+              '<div class="hero">' +
+              ic("CircleAlert", 42) +
+              "<h2>Authentication failed</h2><p>The server rejected the sample login for " +
+              esc(s.user) +
+              "@" +
+              name +
+              ". Check the username and login method.</p></div>" +
+              btn("edit", "Edit login", "primary wide") +
+              btn("go:Servers", "Return to servers", "wide")
+            );
+          case "Offline":
+            return `<div class="hero">${ic("WifiOff", 44)}<h2>Connection lost</h2><p>${name} · Last known values</p>${metrics(s)}</div><p>Check your network. Reconnecting starts a fresh connection. Commands won’t be replayed.</p>${btn("reconnect", "Reconnect", "primary wide")}${btn("go:Servers", "Back to servers", "wide")}`;
+          case "Settings":
+            return (
+              row(
+                "go:Security",
+                "ShieldCheck",
+                "Security",
+                "Unlock and automatic locking",
+              ) +
+              row(
+                "go:Appearance",
+                "Palette",
+                "Appearance",
+                light ? "Light" : "Slate Blue",
+              ) +
+              row(
+                "go:Keyboard",
+                "Keyboard",
+                "Terminal & keyboard",
+                layout + " · " + fs + " px",
+              ) +
+              row(
+                "go:Power",
+                "BatteryMedium",
+                "Battery & network",
+                "Foreground monitoring",
+              ) +
+              row(
+                "go:Backup",
+                "ArchiveRestore",
+                "Backup & restore",
+                "Local .rookerybackup file",
+              ) +
+              row("lock", "LockKeyhole", "Lock vault") +
+              "<p>Android v1 preview · Local only</p>"
+            );
+          case "Security":
+            return (
+              toggle(
+                "biometric",
+                "Fingerprint",
+                "Fingerprint unlock",
+                "Simulated Android Keystore",
+                bio,
+              ) +
+              toggle(
+                "pinOn",
+                "KeyRound",
+                "Device PIN",
+                "Demo PIN · 1234",
+                pinOn,
+              ) +
+              select(
+                "Lock after leaving the app",
+                "timeout",
+                ["Immediately", "30 seconds", "60 seconds"],
+                timeout ? timeout + " seconds" : "Immediately",
+              ) +
+              row(
+                "hidden",
+                "EyeOff",
+                "Recent apps preview",
+                "Hide sensitive content",
+              ) +
+              row(
+                "invalid",
+                "ShieldAlert",
+                "Test biometric recovery",
+                "Simulate a change in enrollment",
+              ) +
+              row("lock", "LockKeyhole", "Lock now")
+            );
+          case "Appearance":
+            return (
+              tabs("theme", ["Slate Blue", "Light"], Number(light)) +
+              '<p>Applies to this preview.</p><div class="box"><h3>edge-01</h3>' +
+              metrics(defaults()[0]) +
+              "</div>"
+            );
+          case "Keyboard":
+            return (
+              select(
+                "Accessory layout",
+                "layout",
+                ["Compact", "Standard", "Advanced"],
+                layout,
+              ) +
+              select(
+                "Terminal font size",
+                "size",
+                ["11", "12", "13", "14", "15", "16", "18"],
+                String(fs),
+              ) +
+              toggle(
+                "extra",
+                "Keyboard",
+                "Accessory keys",
+                "Ctrl, Alt, arrows and shortcuts",
+                extra,
+              ) +
+              `<div class="code" style="font-size:${fs}px">ops@edge-01:~$ docker ps\nproxy    Up 3 days</div><p>Use the on-screen keys or a physical keyboard. Paste always opens a preview.</p>${btn("terminal", "Try terminal", "primary wide")}`
+            );
+          case "Power":
+            return (
+              toggle(
+                "auto",
+                "Activity",
+                "Refresh saved metrics",
+                "Visible server list only",
+                autoRefresh,
+              ) +
+              toggle("wifi", "Wifi", "Wi-Fi only", "Automatic refresh", wifi) +
+              toggle(
+                "battery",
+                "BatteryMedium",
+                "Battery saver",
+                "Pause automatic refresh below the limit",
+                battery,
+              ) +
+              (battery
+                ? powerSlider("threshold", "Pause below", threshold, 1)
+                : "") +
+              '<small id="refreshStatus" role="status">' +
+              refreshStatus() +
+              "</small>" +
+              select(
+                "Visible server refresh",
+                "interval",
+                ["5 seconds", "10 seconds", "30 seconds"],
+                interval + " seconds",
+              ) +
+              '<div class="caption">Simulated device conditions</div>' +
+              powerSlider("level", "Battery level", batteryLevel, 0) +
+              toggle(
+                "cell",
+                "Signal",
+                "Mobile data",
+                cellular ? "Mobile network" : "Wi-Fi",
+                cellular,
+              )
+            );
+          case "Backup":
+            return `<div class="box">${ic("FileLock2", 32)}<h2>Encrypted backup</h2><p>Restore a desktop profile on this phone. Only sample files are available here.</p>${btn("pick", "Choose .rookerybackup", "primary wide")}</div>${btn("export", ic("Download") + " Simulate backup export", "secondary wide")}<p>No real files are opened or written. The desktop backup can include passwords and private keys.</p>`;
+        }
+      }
+      function sheetContent() {
+        const items = {
+          sessions: () => [
+            "Terminal sessions",
+            (sessions.length
+              ? '<div class="session-list">' +
+                sessions
+                  .map((s, i) => {
+                    const hostName = esc(hosts[s.host].name);
+                    const selected = page === "Terminal" && i === current;
+                    return `<div class="flex session-row">
+                ${row("session:" + i, "Terminal", hostName, "Shell " + s.id + (selected ? ' · <span class="blue">Active</span>' : ""), "")}
+                ${ib("closeSession:" + i, "X", "Close shell " + s.id + " on " + hostName, "close-shell")}
+              </div>`;
+                  })
+                  .join("") +
+                "</div>"
+              : "<p>No open sessions</p>") +
+              (h()
+                ? btn(
+                    "newSession",
+                    ic("Plus", 18) +
+                      '<span class="grow">New session on ' +
+                      esc(h().name) +
+                      "</span>",
+                    "primary wide",
+                  )
+                : "") +
+              btn(
+                "go:Servers",
+                h() ? "Choose another host" : "Choose a host",
+                "blue wide",
+              ),
+          ],
+          closeShell: () => {
+            const s = sessions[closingIndex];
+            return [
+              "Close shell " + s.id + " on " + hosts[s.host].name + "?",
+              '<p>Unsaved input in this shell will be lost. Other sessions stay open.</p><div class="flex">' +
+                btn("sessions", "Cancel", "secondary grow") +
+                btn("endShell:" + closingIndex, "Close shell", "danger grow") +
+                "</div>",
+            ];
+          },
+          insert: () => ["Insert snippet", snippetList(true)],
+          paste: () => [
+            "Review paste",
+            '<p>Demo clipboard · Insert without executing.</p><div class="code">' +
+              esc(clipboard) +
+              "</div><br>" +
+              actions("insertPaste", "Insert", "dismiss"),
+          ],
+          docker: () => [
+            operation + " " + docker[container] + "?",
+            `<p>${esc(h().name)} · ${esc(h().group)}</p><p>${operation === "Start" ? "The container will start accepting work." : "Active requests may be interrupted."}</p><div class="flex">${btn("dismiss", "Cancel", "secondary grow")}${btn("confirm", operation, "grow " + (operation === "Start" ? "primary" : "danger"))}</div>`,
+          ],
+          disconnect: () => [
+            "Disconnect?",
+            `<p>Close all ${sessionsForHost().length} terminal sessions on ${esc(h().name)}.</p>` +
+              actions("disconnectNow", "Disconnect", "dismiss"),
+          ],
+          master: () => [
+            "Master password",
+            '<p>Use a sample password to simulate vault recovery.</p><div class="code">••••••••••••••••••••</div><br>' +
+              btn("unlock", "Unlock with sample", "primary wide") +
+              (bio && page === "Locked"
+                ? btn("invalid", "Biometrics changed?", "wide muted")
+                : ""),
+          ],
+          invalid: () => [
+            "Fingerprint unavailable",
+            "<p>Biometric enrollment changed. Unlock with the master password and enable fingerprints again in Security.</p>" +
+              btn("master", "Use master password", "primary wide"),
+          ],
+          pick: () => [
+            "Choose a sample file",
+            row(
+              "import",
+              "FileLock2",
+              "desktop.rookerybackup",
+              "4 servers · 4 snippets",
+            ) +
+              row(
+                "corrupt",
+                "FileLock2",
+                "incomplete.rookerybackup",
+                "Interrupted transfer",
+              ),
+          ],
+          corrupt: () => [
+            "Cannot restore",
+            "<p>This sample backup is incomplete. Your existing profile is unchanged.</p>" +
+              btn("pick", "Choose another file", "primary wide"),
+          ],
+          import: () => [
+            "Unlock backup",
+            '<p>Use the sync password from the desktop that created this file.</p><div class="code">••••••••••••••••</div><br>' +
+              btn("review", "Use sample password", "primary wide") +
+              btn("wrong", "Try incorrect password", "wide"),
+          ],
+          wrong: () => [
+            "Backup stayed locked",
+            "<p>Check the sync password and try again.</p>" +
+              btn("import", "Retry", "primary wide"),
+          ],
+          review: () => [
+            "Restore sample profile?",
+            "<p>Merge 4 servers, saved logins and 4 snippets. Existing entries with matching names stay unchanged in this demo.</p>" +
+              actions("restore", "Restore", "dismiss"),
+          ],
+          export: () => [
+            "Export preview",
+            "<p>rookery-phone.rookerybackup</p><p>" +
+              hosts.length +
+              " servers · " +
+              snippets.length +
+              " snippets · Sample credentials</p>" +
+              btn("exported", "Simulate encrypted export", "primary wide"),
+          ],
+          loading: () => [
+            "Connecting",
+            "<p>Opening a simulated SSH session…</p>",
+          ],
+          hidden: () => [
+            "Rookery locked",
+            '<div class="hero">' +
+              ic("EyeOff", 48) +
+              "<p>Recent apps preview hidden</p></div>" +
+              btn("lock", "Return to app", "primary wide"),
+          ],
+        };
+        const [title, body] = items[sheet]();
+        return `<div class="cover"><section class="sheet" role="dialog" aria-modal="true" aria-label="${esc(title)}"><div class="flex"><h2 class="grow">${esc(title)}</h2>${ib("dismiss", "X", "Close")}</div>${body}</section></div>`;
+      }
+      function render() {
+        const s = h(),
+          name = esc(s?.name || ""),
+          root = navs.includes(page),
+          term = page === "Terminal";
+        const simple = ["Welcome", "Locked"].includes(page);
+        const titles = {
+          Host: edit < 0 ? "Add server" : "Edit server",
+          Overview: name,
+          Snippet: edit < 0 ? "New snippet" : "Edit snippet",
+          Terminal: name,
+          Logs: container < 0 ? "System logs" : docker[container] + " logs",
+          Trust: "First connection",
+          Changed: "Connection blocked",
+          Denied: "SSH login",
+          Offline: "Disconnected",
+          Power: "Battery & network",
+          Setup: "Set up vault",
+          Backup: "Backup & restore",
+          Keyboard: "Terminal & keyboard",
+        };
+        let right = "",
+          sub = "";
+        if (page === "Servers") {
+          right =
+            ib("lock", "LockKeyhole", "Lock vault") +
+            ib("add", "Plus", "Add server", "blue");
+          sub = hosts.length + " saved hosts";
+        }
+        if (page === "Overview") right = ib("edit", "Pencil", "Edit server");
+        if (page === "Snippets") {
+          right = ib("addSnippet", "Plus", "New snippet", "blue");
+          sub = "Review commands before running";
+        }
+        if (["Docker", "Logs"].includes(page))
+          sub = name + " · " + esc(s.group);
+        if (term) {
+          sub = "Shell " + active().id + " · " + esc(s.group);
+          right =
+            ib("sessions", "PanelsTopLeft", "Sessions") +
+            ib("go:Keyboard", "Settings", "Terminal settings");
+        }
+        const top = simple
+          ? ""
+          : header(
+              titles[page] || page,
+              sub,
+              right,
+              root && !term ? "" : term ? "go:Overview" : "back",
+            );
+        const body = term
+          ? terminal()
+          : page === "Logs"
+            ? `<div style="padding:0 12px 10px" class="flex"><input name="query" aria-label="Search logs" placeholder="Search logs" style="margin:0">${btn("pause", paused ? "Resume" : "Pause", "secondary")}</div><div class="log" id="log"></div>`
+            : "<main>" + content() + "</main>";
+        const hideNav =
+          simple ||
+          term ||
+          [
+            "Host",
+            "Snippet",
+            "Trust",
+            "Changed",
+            "Denied",
+            "Setup",
+            "Offline",
+          ].includes(page);
+        phone.className = [
+          light ? "light" : "",
+          land ? "land" : "",
+          term ? "terminal" : "",
+          page === "Locked" ? "locked" : "",
+        ].join(" ");
+        phone.style.setProperty("--fs", fs + "px");
+        phone.innerHTML = `<div id="status" class="flex">9:41${btn("menu", "Preview", "", 'id="mobileMenu"')}<span class="grow"></span>${ic("Signal", 15)}${cellular ? "5G" : ic("Wifi", 16)}<span id="batteryIcon">${batteryIcon()}</span></div>${top}${body}${hideNav ? "" : nav()}<div class="handle"></div>${sheet ? sheetContent() : ""}<div id="toast" role="status"></div>`;
+        if (term) drawShell();
+        if (page === "Logs") showLogs();
+        if (sheet) {
+          for (const el of phone.children)
+            if (!el.classList.contains("cover") && el.id !== "toast")
+              el.inert = true;
+          phone.querySelector(".sheet button")?.focus({ preventScroll: true });
+        }
+        previewMenu();
+      }
+      function go(next) {
+        if (["Terminal", "Docker", "Overview", "Logs"].includes(next) && !h())
+          next = "Servers";
+        if (next !== page) previous = page;
+        page = next;
+        sheet = "";
+        ctrl = alt = shift = false;
+        if (next !== "Terminal" && next !== "Trust") pendingSnippet = "";
+        if (next === "Terminal") {
+          if (!active() || active().host !== host) {
+            const index = sessions.findIndex((x) => x.host === host);
+            if (index < 0) newSession();
+            else current = index;
+          }
+          if (pendingSnippet) {
+            insertText(pendingSnippet);
+            pendingSnippet = "";
+          }
+        }
+        if (next === "Logs") loadLogs();
+        if (next === "Locked") pin = "";
+        render();
+      }
+      function openSheet(which) {
+        sheet = which;
+        render();
+      }
+      function connect(target = "Overview") {
+        returnPage = target;
+        if (!h()) return go("Servers");
+        if (!h().trusted) return go("Trust");
+        openSheet("loading");
+        setTimeout(() => {
+          if (sheet === "loading") {
+            connected = true;
+            go(target);
+          }
+        }, 450);
+      }
+      function back() {
+        if (sheet) return openSheet(sheet === "closeShell" ? "sessions" : "");
+        if (page === "Host")
+          return go(edit < 0 || !connected ? "Servers" : "Overview");
+        if (page === "Logs") return go(container < 0 ? "Overview" : "Docker");
+        if (page === "Snippet") return go("Snippets");
+        if (page === "Setup" || (page === "Backup" && setup))
+          return go("Welcome");
+        if (page === "Keyboard" && previous === "Terminal")
+          return go("Terminal");
+        if (
+          ["Security", "Appearance", "Keyboard", "Backup", "Power"].includes(
+            page,
+          )
+        )
+          return go("Settings");
+        go(["Docker", "Terminal"].includes(page) ? "Overview" : "Servers");
+      }
+      function saveHost() {
+        const data = Object.fromEntries(
+          ["name", "address", "user", "port", "group", "auth"].map((k) => [
+            k,
+            value(k),
+          ]),
+        );
+        if (Object.values(data).some((v) => !v))
+          return ($("#error").textContent = "All fields are required.");
+        if (!/^\d+$/.test(data.port) || +data.port < 1 || +data.port > 65535)
+          return ($("#error").textContent = "Use a port from 1 to 65535.");
+        if (/\s/.test(data.address))
+          return ($("#error").textContent =
+            "Enter a hostname or IP without spaces.");
+        if (data.group.length > 18)
+          return ($("#error").textContent =
+            "Use a group name up to 18 characters.");
+        if (edit < 0)
+          hosts.push({
+            ...defaults()[0],
+            ...data,
+            trusted: false,
+            age: "never",
+          });
+        else {
+          const old = hosts[edit];
+          if (
+            old.address !== data.address ||
+            Number(old.port) !== Number(data.port) ||
+            old.user !== data.user
+          ) {
+            old.trusted = false;
+            sessions = sessions.filter((x) => x.host !== edit);
+            current = 0;
+          }
+          Object.assign(old, data);
+        }
+        group = 0;
+        go("Servers");
+        toast("Server saved");
+      }
+      function unlock() {
+        pin = "";
+        go(lockedFrom === "Locked" ? "Servers" : lockedFrom);
+      }
+      function refresh() {
+        const groups = ["All", ...new Set(hosts.map((s) => s.group))];
+        hosts.forEach((s) => {
+          if (s.trusted && (!group || s.group === groups[group])) {
+            s.age = "just now";
+            s.cpu = (s.cpu % 65) + 2;
+          }
+        });
+        render();
+      }
+      function handle(id) {
+        const [a, b, c] = id.split(":"),
+          n = Number(b);
+        if (a === "menu") {
+          menu.classList.toggle("open");
+          return;
+        }
+        menu.classList.remove("open");
+        if (a === "reset") return window.location.reload();
+        if (a === "rotate") {
+          if (window.innerWidth <= 740)
+            return toast("Rotate your device to change orientation");
+          land = !land;
+          return render();
+        }
+        if (a === "go") {
+          if (page === "Locked" && b === "Backup") setup = false;
+          if (b === "Overview" && !connected) return connect();
+          if (b === "Servers") connected = false;
+          if (b === "Logs") container = -1;
+          if (["Settings", "Servers", "Snippets"].includes(b)) setup = false;
+          return go(b);
+        }
+        if (a === "preview") {
+          setup = false;
+          if (!hosts.length) return toast("Add a demo host first");
+          if (!h()?.trusted) host = hosts.findIndex((x) => x.trusted);
+          if (host < 0) {
+            host = 0;
+            return go("Trust");
+          }
+          connected = !["Offline", "Changed", "Denied"].includes(b);
+          if (b === "Logs") container = -1;
+          if (b === "Offline")
+            returnPage = page === "Terminal" ? "Terminal" : "Overview";
+          return go(b);
+        }
+        if (a === "back") return back();
+        if (a === "dismiss")
+          return openSheet(sheet === "closeShell" ? "sessions" : "");
+        if (a === "welcome") {
+          setup = true;
+          connected = false;
+          return go("Welcome");
+        }
+        if (a === "create") {
+          pending = "new";
+          return go("Setup");
+        }
+        if (a === "finish") {
+          connected = false;
+          if (pending === "new") {
+            hosts = [];
+            snippets = [];
+            sessions = [];
+            current = host = group = 0;
+          }
+          setup = false;
+          pending = "";
+          go("Servers");
+          return toast("Demo vault ready");
+        }
+        if (a === "group") {
+          group = n;
+          return render();
+        }
+        if (a === "refresh") {
+          refresh();
+          return toast("Saved snapshots refreshed");
+        }
+        if (a === "host") {
+          host = n;
+          return connect();
+        }
+        if (a === "trust") {
+          h().trusted = true;
+          return connect(returnPage);
+        }
+        if (a === "reconnect") {
+          sessions = sessions.filter((s) => s.host !== host);
+          current = 0;
+          return connect(returnPage);
+        }
+        if (a === "add" || a === "edit") {
+          edit = a === "add" ? -1 : host;
+          return go("Host");
+        }
+        if (a === "saveHost") return saveHost();
+        if (a === "terminal" || a === "newSession") {
+          if (!h()) return go("Servers");
+          if (a === "newSession" && h().trusted) newSession();
+          return connected && h().trusted
+            ? go("Terminal")
+            : connect("Terminal");
+        }
+        if (a === "session") {
+          current = n;
+          host = active().host;
+          connected = true;
+          return go("Terminal");
+        }
+        if (a === "closeSession") {
+          closingIndex = n;
+          return openSheet("closeShell");
+        }
+        if (a === "endShell") {
+          const previousShell = active();
+          sessions.splice(n, 1);
+          current = sessions.indexOf(previousShell);
+          if (current < 0) {
+            current = sessions.findIndex((s) => s.host === host);
+            if (current < 0) {
+              current = 0;
+              if (page === "Terminal") return go("Overview");
+            }
+          }
+          return openSheet("sessions");
+        }
+        if (a === "key") return key(id.slice(4));
+        if (a === "shift") {
+          shift = !shift;
+          return render();
+        }
+        if (a === "numbers") {
+          numbers = !numbers;
+          return render();
+        }
+        if (a === "keyboard") {
+          keyboard = !keyboard;
+          return render();
+        }
+        if (a === "extra") {
+          extra = !extra;
+          return render();
+        }
+        if (a === "copy") {
+          clipboard =
+            window.getSelection()?.toString() ||
+            active().lines.slice(-4).join("\n").trim();
+          return toast("Copied to demo clipboard");
+        }
+        if (a === "insertPaste") {
+          insertText(clipboard);
+          return openSheet("");
+        }
+        if (a === "addSnippet" || a === "editSnippet") {
+          edit = a === "addSnippet" ? -1 : n;
+          return go("Snippet");
+        }
+        if (a === "saveSnippet") {
+          const name = value("name"),
+            cmd = value("command");
+          if (!name || !cmd)
+            return ($("#error").textContent = "Name and command are required.");
+          snippets[edit < 0 ? snippets.length : edit] = [name, cmd];
+          return go("Snippets");
+        }
+        if (a === "use") {
+          if (!h()) {
+            go("Servers");
+            return toast("Add a server first");
+          }
+          if (!h().trusted) {
+            pendingSnippet = snippets[n][1];
+            returnPage = "Terminal";
+            return go("Trust");
+          }
+          connected = true;
+          go("Terminal");
+          insertText(snippets[n][1]);
+          return drawShell();
+        }
+        if (a === "op") {
+          container = n;
+          operation = c;
+          return openSheet("docker");
+        }
+        if (a === "confirm") {
+          const s = h();
+          s.stopped = s.stopped.filter((i) => i !== container);
+          if (operation === "Stop") s.stopped.push(container);
+          openSheet("");
+          return toast(operation + " simulated · " + docker[container]);
+        }
+        if (a === "logs") {
+          container = n;
+          return go("Logs");
+        }
+        if (a === "pause") {
+          paused = !paused;
+          phone.querySelector('[data-a="pause"]').textContent = paused
+            ? "Resume"
+            : "Pause";
+          return showLogs();
+        }
+        if (a === "disconnectNow") {
+          sessions = sessions.filter((s) => s.host !== host);
+          current = 0;
+          connected = false;
+          return go("Servers");
+        }
+        if (a === "lock" || a === "invalid") {
+          clipboard = "";
+          pendingSnippet = "";
+          if (page !== "Locked")
+            lockedFrom = ["Host", "Snippet", "Setup", "Welcome"].includes(page)
+              ? "Servers"
+              : page;
+          go("Locked");
+          if (a === "invalid") {
+            bio = false;
+            return openSheet("invalid");
+          }
+          return;
+        }
+        if (a === "keyPin" || a === "del") {
+          pin = a === "del" ? pin.slice(0, -1) : pin + b;
+          if (pin === "1234") return unlock();
+          const incorrect = pin.length === 4;
+          if (incorrect) pin = "";
+          const hint = $("#pinHint");
+          hint.textContent = incorrect
+            ? "Incorrect PIN · Try 1234"
+            : "Enter demo PIN · 1234";
+          hint.className = incorrect ? "bad" : "muted";
+          $("#pinDots").innerHTML = pinIndicators();
+          return;
+        }
+        if (a === "bio" || a === "unlock") return unlock();
+        if (a === "theme") {
+          light = !!n;
+          return render();
+        }
+        if (a === "power") return go("Power");
+        if (a === "restore") {
+          for (const s of defaults())
+            if (!hosts.some((x) => x.name === s.name)) hosts.push(s);
+          for (const sn of samples())
+            if (!snippets.some((x) => x[0] === sn[0])) snippets.push(sn);
+          group = 0;
+          pending = "restore";
+          go(setup ? "Setup" : "Servers");
+          return toast("Sample profile restored");
+        }
+        if (a === "exported") {
+          openSheet("");
+          return toast("Export simulated · No file written");
+        }
+        const toggles = {
+          auto: () => (autoRefresh = !autoRefresh),
+          wifi: () => (wifi = !wifi),
+          battery: () => (battery = !battery),
+          cell: () => (cellular = !cellular),
+          biometric: () => (bio = !bio),
+          pinOn: () => (pinOn = !pinOn),
+        };
+        if (toggles[a]) {
+          toggles[a]();
+          return render();
+        }
+        if (
+          [
+            "sessions",
+            "insert",
+            "paste",
+            "disconnect",
+            "master",
+            "pick",
+            "import",
+            "corrupt",
+            "wrong",
+            "review",
+            "export",
+            "hidden",
+          ].includes(a)
+        )
+          openSheet(a);
+      }
+      let repeatTimer,
+        repeatInterval,
+        repeated = false;
+      function stopRepeat() {
+        clearTimeout(repeatTimer);
+        clearInterval(repeatInterval);
+      }
+      document.addEventListener("pointerdown", (event) => {
+        repeated = false;
+        const id = event.target.closest("button")?.dataset.a;
+        if (
+          ["key:←", "key:→", "key:↑", "key:↓", "key:Backspace"].includes(id)
+        ) {
+          repeatTimer = setTimeout(() => {
+            repeated = true;
+            repeatInterval = setInterval(() => handle(id), 85);
+          }, 350);
+        }
+      });
+      for (const type of ["pointerup", "pointercancel"])
+        document.addEventListener(type, stopRepeat);
+      window.addEventListener("blur", stopRepeat);
+      document.addEventListener("click", (event) => {
+        const button = event.target.closest("button");
+        if (button && !repeated) handle(button.dataset.a);
+        repeated = false;
+      });
+      phone.addEventListener("input", (event) => {
+        if (event.target.name === "query") showLogs();
+        const slider = event.target;
+        if (slider.name !== "threshold" && slider.name !== "level") return;
+        if (slider.name === "threshold") threshold = Number(slider.value);
+        else batteryLevel = Number(slider.value);
+        const percent = slider.value + "%";
+        $("#" + slider.name + "Value").textContent = percent;
+        slider.setAttribute("aria-valuetext", percent);
+        $("#refreshStatus").textContent = refreshStatus();
+        $("#batteryIcon").innerHTML = batteryIcon();
+      });
+      phone.addEventListener("change", (event) => {
+        const { name, value: v } = event.target;
+        if (name === "auth") {
+          $("#credential").textContent =
+            v === "Password"
+              ? "Sample password · ••••••••"
+              : "Sample key · id_ed25519";
+          return;
+        }
+        if (name === "layout") layout = v;
+        else if (name === "size") fs = Number(v);
+        else if (name === "timeout") timeout = parseInt(v) || 0;
+        else if (name === "interval") interval = parseInt(v);
+        else return;
+        render();
+      });
+      let swipeStart = null;
+      phone.addEventListener(
+        "touchstart",
+        (event) => {
+          swipeStart = event.target.closest("#shell") ? event.touches[0] : null;
+        },
+        { passive: true },
+      );
+      phone.addEventListener(
+        "touchend",
+        (event) => {
+          if (
+            !swipeStart ||
+            page !== "Terminal" ||
+            sheet ||
+            sessions.length < 2
+          )
+            return;
+          const end = event.changedTouches[0],
+            dx = end.clientX - swipeStart.clientX,
+            dy = end.clientY - swipeStart.clientY;
+          swipeStart = null;
+          if (Math.abs(dx) > 70 && Math.abs(dy) < 40)
+            handle(
+              "session:" +
+                ((current + (dx < 0 ? 1 : -1) + sessions.length) %
+                  sessions.length),
+            );
+        },
+        { passive: true },
+      );
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && sheet) return back();
+        if (page === "Locked" && !sheet && pinOn) {
+          if (/^[0-9]$/.test(event.key)) return handle("keyPin:" + event.key);
+          if (event.key === "Backspace") {
+            event.preventDefault();
+            return handle("del");
+          }
+        }
+        if (
+          page !== "Terminal" ||
+          sheet ||
+          event.metaKey ||
+          event.target.matches("input,textarea,select") ||
+          event.target.closest("aside")
+        )
+          return;
+        if (event.key === "Tab" && event.target.id !== "shell") return;
+        if (event.key === "Enter" && event.target.closest("button")) return;
+        const k =
+          {
+            ArrowUp: "↑",
+            ArrowDown: "↓",
+            ArrowLeft: "←",
+            ArrowRight: "→",
+            Escape: "Esc",
+            PageUp: "PgUp",
+            PageDown: "PgDn",
+          }[event.key] || event.key;
+        if (
+          k.length === 1 ||
+          [
+            "Enter",
+            "Backspace",
+            "Esc",
+            "Tab",
+            "Home",
+            "End",
+            "PgUp",
+            "PgDn",
+          ].includes(k)
+        ) {
+          event.preventDefault();
+          if (event.ctrlKey && k === "v") return openSheet("paste");
+          if (event.ctrlKey) ctrl = true;
+          if (event.altKey) alt = true;
+          key(k);
+        }
+      });
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          hiddenAt = Date.now();
+          stopRepeat();
+          return;
+        }
+        if (
+          hiddenAt &&
+          Date.now() - hiddenAt >= timeout * 1000 &&
+          !["Locked", "Welcome", "Setup"].includes(page)
+        )
+          handle("lock");
+        hiddenAt = 0;
+      });
+      setInterval(() => {
+        if (sheet || document.hidden) return;
+        phase++;
+        if (page === "Logs" && !paused && !h().stopped.includes(container)) {
+          logs.push(
+            new Date().toTimeString().slice(0, 8) +
+              "  " +
+              (container < 0
+                ? "systemd timer complete"
+                : docker[container] + " · health check OK"),
+          );
+          logs = logs.slice(-2000);
+          showLogs();
+        }
+        if (phase % interval) return;
+        if (
+          page === "Servers" &&
+          autoRefresh &&
+          !menu.classList.contains("open") &&
+          !pauseReason()
+        )
+          refresh();
+        if (page === "Overview" && connected) {
+          h().cpu = Math.max(
+            2,
+            Math.min(98, h().cpu + Math.round(Math.sin(phase) * 4)),
+          );
+          $("#graph").innerHTML = graph();
+        }
+      }, 1000);
+      if (location.hash === "#lock") go("Locked");
+      else render();
+    </script>
+  </body>
+</html>

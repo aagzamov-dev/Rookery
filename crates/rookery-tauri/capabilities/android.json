@@ -1,0 +1,7 @@
+{
+  "identifier": "android",
+  "description": "Android main window",
+  "platforms": ["android"],
+  "windows": ["main"],
+  "permissions": ["core:event:default", "core:app:allow-register-listener", "core:app:allow-remove-listener", "core:app:allow-exit"]
+}

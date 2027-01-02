@@ -182,7 +182,7 @@ Git layout refinement: persistent panel/diff resizing, compact collapsible folde
 
 | P | Feature | Spec |
 |---|---|---|
-| P0 | Tauri mobile build of the same React app + `rookery-core`; UniFFI fallback plan | [M] §1 |
+| P0 | Android 0.1.0-beta adds an independent signed ARM64 release and GitHub updates. Physical device validation remains open. | [Three phases](05-MOBILE-TABLET.md#android-integration--three-phases) |
 | P0 | Lock (PIN, fingerprint, Android Keystore) | [M] §3 |
 | P0 | Dashboard home with group chips, Sync, Auto-sync, Wi-Fi-only, low-battery pause | [M] §4 |
 | P0 | Server screen: health, Containers, Logs, Terminal with key bar | [M] §5 |

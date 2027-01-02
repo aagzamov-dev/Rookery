@@ -1,16 +1,21 @@
 //! Tauri glue: commands forward to `rookery-core`, core events are forwarded to the
 //! webview on the single `core` channel (docs/01-ARCHITECTURE.md §6).
 
+#[cfg_attr(mobile, allow(dead_code))]
 mod commands;
+#[cfg(desktop)]
 mod notifications;
 
 use std::collections::HashMap;
+#[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(desktop)]
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 use rookery_core::ssh::Lease;
 use rookery_core::Core;
+#[cfg(desktop)]
 use tauri::{Emitter, Manager};
 
 pub struct AppState {
@@ -20,6 +25,7 @@ pub struct AppState {
     pub attachments: Mutex<HashMap<String, Lease>>,
 }
 
+#[cfg(desktop)]
 /// Check work directly after the webview stops admitting new commands, since its event state can lag.
 #[tauri::command]
 fn shutdown_has_work(s: tauri::State<'_, AppState>, update: bool) -> bool {
@@ -32,17 +38,20 @@ fn shutdown_has_work(s: tauri::State<'_, AppState>, update: bool) -> bool {
         || (update && core.has_active_transfers())
 }
 
+#[cfg(desktop)]
 #[derive(Default)]
 struct NativeExit {
     pending: Option<(i32, Arc<AtomicBool>)>,
 }
 
+#[cfg(desktop)]
 enum ExitAction {
     Allow,
     Prevent,
     Drain { code: i32, ready: Arc<AtomicBool> },
 }
 
+#[cfg(desktop)]
 impl NativeExit {
     fn request(&mut self, code: Option<i32>, stop_and_check_work: impl FnOnce() -> bool) -> ExitAction {
         // Tauri cannot defer restart. The updater checks for active work before installing.
@@ -84,6 +93,7 @@ impl NativeExit {
     }
 }
 
+#[cfg(desktop)]
 pub fn run() {
     let context = tauri::generate_context!();
     // GTK uses the program name as the Wayland app ID. Tauri names the Linux
@@ -318,6 +328,15 @@ pub fn run() {
                 native_exit.handle(app, code, api);
             }
         });
+}
+
+#[cfg(target_os = "android")]
+mod android;
+
+#[cfg(target_os = "android")]
+#[tauri::mobile_entry_point]
+pub fn run() {
+    android::run();
 }
 
 #[cfg(test)]

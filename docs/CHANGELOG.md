@@ -2,6 +2,20 @@
 
 The release workflow copies the section for the version (e.g. `## 0.7.0`), plus any versions since the last published release, into the GitHub Release notes, which the in-app updater shows under "What's new".
 
+## Android 0.1.0-beta
+
+- First signed ARM64 beta. Android checks GitHub after unlock and on demand in Settings. [Install and migration notes](android/0.1.0-beta.md).
+
+- Android keeps the phone keyboard open when collapsing or expanding terminal shortcuts. The keyboard button also works on the first tap after Android Back.
+
+- Android adds padding to the adaptive launcher icon and offers an optional UTF-8 locale request per server when Bash reports startup locale errors.
+
+- Android keeps terminal controls above the keyboard, opens biometric unlock automatically, follows navigation history on Back and confirms before exiting. New passwords can use 8 characters with a warning below 16. Screenshots are enabled in debug builds.
+
+- Android adds SSH sessions, groups, live metrics, snippets, Wi-Fi and battery limits, confirmed Docker actions, searchable logs, PIN and biometric unlock, and encrypted backup export and restore.
+
+- Android now has an experimental ARM64 debug build with a local master-password vault, saved SSH logins and manual server health checks.
+
 ## 1.5.0
 
 - **Workspace** — Choose one of eight themes, customize colors and adjust spacing. The Dashboard shows which servers need attention.
