@@ -61,6 +61,32 @@
     if (android) downloads.android = android;
     return { latest, downloads };
   }
-  if (typeof module !== "undefined" && module.exports) module.exports = { selectDownloads, receiptName };
-  else root.RookeryDownloads = { selectDownloads };
+  // Recheck on every download. GitHub can replace an asset at the same URL.
+  async function fetchDownloads(fetchPage = fetch) {
+    const releases = [];
+    let selection = selectDownloads(releases);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+      for (let page = 1; ; page++) {
+        const response = await fetchPage(`https://api.github.com/repos/aagzamov-dev/Rookery/releases?per_page=100&page=${page}`, {
+          headers: { Accept: "application/vnd.github+json" }, cache: "no-store", signal: controller.signal,
+        });
+        if (!response.ok) break;
+        const batch = await response.json();
+        if (!Array.isArray(batch)) break;
+        releases.push(...batch);
+        selection = selectDownloads(releases);
+        const { downloads } = selection;
+        if (batch.length < 100 || (downloads.android && Object.keys(platforms).every(key => downloads[key]))) break;
+      }
+    } catch {
+      // Use only completed pages. Missing platforms link to GitHub Releases.
+    } finally {
+      clearTimeout(timeout);
+    }
+    return selection;
+  }
+  if (typeof module !== "undefined" && module.exports) module.exports = { selectDownloads, receiptName, fetchDownloads };
+  else root.RookeryDownloads = { selectDownloads, fetchDownloads };
 })(globalThis);

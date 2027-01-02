@@ -87,3 +87,24 @@ test('Android rejects incomplete, unverified, ambiguous or unrelated APK assets'
   }
   assert.equal(selectDownloads([android('2.0.0', { tag_name: 'v2.0.0' })]).downloads.android, undefined);
 });
+
+test('refresh finds installers on older pages and rechecks GitHub for new APKs', async () => {
+  const { fetchDownloads } = require('./downloads.js');
+  const first = [android('0.1.0-beta'), ...Array(99).fill({ tag_name: 'v1.6.0', assets: [] })];
+  const second = [{ tag_name: 'v1.4.1', assets: [asset('Rookery.dmg')] }];
+  const fetchPage = async (url, options) => {
+    assert.equal(options.cache, 'no-store');
+    const page = new URL(url).searchParams.get('page');
+    return { ok: true, json: async () => page === '1' ? first : second };
+  };
+  const result = await fetchDownloads(fetchPage);
+  assert.equal(result.downloads.mac.version, '1.4.1');
+  first[0] = android('0.2.0-beta');
+  assert.equal((await fetchDownloads(fetchPage)).downloads.android.version, '0.2.0');
+});
+
+test('unavailable GitHub leaves downloads empty for release-page fallback', async () => {
+  const { fetchDownloads } = require('./downloads.js');
+  assert.deepEqual((await fetchDownloads(async () => ({ ok: false }))).downloads, {});
+  assert.deepEqual((await fetchDownloads(async () => { throw Error('offline'); })).downloads, {});
+});
