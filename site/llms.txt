@@ -32,9 +32,10 @@
 - Download Rookery from the [official releases](https://github.com/aagzamov-dev/Rookery/releases). Check the platform, version and filename. Compare the SHA-256 digest with the release asset digest when available.
 - **Windows** uses a per-user installer. If SmartScreen warns you, pause installation until you can verify the unsigned file.
 - **macOS** uses a disk image. Drag Rookery to Applications. If macOS reports damage, stop and review [Apple’s guidance](https://support.apple.com/en-us/102445). Keep system protections enabled and report persistent warnings to the maintainers.
+- **Android** is available as a separate beta for ARM64 phones running Android 7+. Get the signed APK from [Android releases](https://github.com/aagzamov-dev/Rookery/releases?q=android-v). It supports SSH, server health, Docker, logs, snippets and encrypted backups.
 - **Ubuntu** offers a .deb package and AppImage for 64-bit Intel and AMD desktop systems.
 - Rookery offers updates in the app. You choose when to install them.
 
 ## Not available yet
 
-- Android and iOS versions.
+- iOS.

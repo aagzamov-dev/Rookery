@@ -58,3 +58,32 @@ test('new downloads require an uploaded marker, a single installer and its uploa
   assert.equal(select([ready, installer, receipt, { ...signature, state: 'starter' }]), '1.4.1');
   assert.equal(select([ready, installer, signature, receipt, asset('other.DMG')]), '1.4.1');
 });
+
+function android(version, changes = {}) {
+  return {
+    tag_name: 'android-v' + version, draft: false, prerelease: version.endsWith('-beta'),
+    assets: [{ name: 'Rookery-arm64.apk', state: 'uploaded', digest: 'sha256:' + 'a'.repeat(64) }],
+    ...changes,
+  };
+}
+
+test('Android has its own version order, beta status and official asset path', () => {
+  const result = selectDownloads([
+    android('0.2.0-beta'), android('0.10.0-beta'), android('0.11.0-beta', { draft: true }),
+    { tag_name: 'v1.3.0', assets: [asset('desktop.deb')] },
+  ]);
+  assert.equal(result.latest, '1.3.0');
+  assert.equal(result.downloads.ubuntu.version, '1.3.0');
+  assert.equal(result.downloads.android.version, '0.10.0');
+  assert.equal(result.downloads.android.beta, true);
+  assert.equal(result.downloads.android.url, 'https://github.com/aagzamov-dev/Rookery/releases/download/android-v0.10.0-beta/Rookery-arm64.apk');
+  assert.equal(selectDownloads([android('1.0.0-beta'), android('1.0.0')]).downloads.android.beta, false);
+});
+
+test('Android rejects incomplete, unverified, ambiguous or unrelated APK assets', () => {
+  const apk = android('1.0.0').assets[0];
+  for (const assets of [[], [apk, apk], [{ ...apk, state: 'starter' }], [{ ...apk, name: 'debug.apk' }], [{ ...apk, digest: '' }]]) {
+    assert.equal(selectDownloads([android('1.0.0', { assets })]).downloads.android, undefined);
+  }
+  assert.equal(selectDownloads([android('2.0.0', { tag_name: 'v2.0.0' })]).downloads.android, undefined);
+});

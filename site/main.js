@@ -5,6 +5,7 @@
 
   const REPO = "aagzamov-dev/Rookery";
   const RELEASES = `https://github.com/${REPO}/releases/latest`;
+  const ANDROID = `https://github.com/${REPO}/releases?q=android-v`;
   const $ = (s, root = document) => root.querySelector(s);
   const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 
@@ -48,9 +49,18 @@
     for (const [label, original] of fileLabels) {
       label.textContent = downloads[label.dataset.file]?.name || original;
     }
-    $$("[data-version]").forEach(s => (s.textContent = latest ? `Latest version ${latest}` : "Latest version"));
+    $$("[data-version]").forEach(s => (s.textContent = latest ? `Desktop v${latest}` : "Desktop releases"));
+    const apk = downloads.android;
+    const androidVersion = apk && apk.version + (apk.beta ? "-beta" : "");
+    $$("[data-android-version]").forEach(s => (s.textContent = apk ? `Android v${androidVersion}` : "Android releases"));
+    $$("[data-android-notes]").forEach(a => (a.href = apk?.notes || ANDROID));
+    $$("[data-beta]").forEach(b => (b.hidden = apk?.beta === false));
     $$("[data-download-status]").forEach(s => {
       const download = downloads[s.dataset.downloadStatus];
+      if (s.dataset.downloadStatus === "android") {
+        s.textContent = apk ? `Version ${androidVersion} · ARM64 APK` : "See available APKs on GitHub";
+        return;
+      }
       s.textContent = download
         ? `Version ${download.version}${download.version !== latest ? ` · ${latest} is building` : ""}`
         : "Download will appear when the build is ready";
@@ -61,19 +71,25 @@
   // links pointing to Releases and resolve direct downloads only on click.
   async function refreshDownloads(platform) {
     const id = ++requestId;
-    let releases = [];
+    const releases = [];
+    let selection = { latest: "", downloads: {} };
     try {
-      const response = await fetch(`https://api.github.com/repos/${REPO}/releases?per_page=100`, {
-        headers: { Accept: "application/vnd.github+json" },
-        cache: "no-store",
-        signal: AbortSignal.timeout(10000),
-      });
-      if (response.ok) releases = await response.json();
-    } catch { /* Offline and rate-limited visitors can still open Releases. */ }
+      const signal = AbortSignal.timeout(10000);
+      for (let page = 1; ; page++) {
+        const response = await fetch(`https://api.github.com/repos/${REPO}/releases?per_page=100&page=${page}`, {
+          headers: { Accept: "application/vnd.github+json" }, cache: "no-store", signal,
+        });
+        if (!response.ok || id !== requestId) break;
+        const batch = await response.json();
+        if (!Array.isArray(batch) || id !== requestId) break;
+        releases.push(...batch);
+        selection = globalThis.RookeryDownloads.selectDownloads(releases);
+        if (batch.length < 100 || (selection.latest && selection.downloads.android)) break;
+      }
+    } catch { /* Keep results from completed pages if GitHub becomes unavailable. */ }
     if (id !== requestId) return;
-    const selection = globalThis.RookeryDownloads.selectDownloads(Array.isArray(releases) ? releases : []);
     showVersions(selection);
-    if (platform) location.assign(selection.downloads[platform]?.url || RELEASES);
+    if (platform) location.assign(selection.downloads[platform]?.url || (platform === "android" ? ANDROID : RELEASES));
   }
 
   refreshDownloads();
@@ -103,8 +119,18 @@
 
   const ua = navigator.userAgent;
   // iPads report themselves as a Mac with a touch screen.
-  const phone = /Android|iPhone|iPod|iPad/i.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+  const phone = /iPhone|iPod|iPad/i.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
   if (phone) $$(".phone-note").forEach((n) => (n.hidden = false));
+
+  const preferred = /Android/i.test(ua) ? "android" : phone ? "" :
+    /Macintosh/i.test(ua) ? "mac" : /Linux/i.test(ua) ? "ubuntu" : "windows";
+  $$(".dl-buttons").forEach(group => {
+    const button = $(`[data-dl="${preferred}"]`, group);
+    if (!button) return;
+    button.classList.replace("btn-outline", "btn-primary");
+    $$(".sr-only", button).forEach(span => span.classList.remove("sr-only"));
+    group.prepend(button);
+  });
 
   const menu = $(".nav-menu");
   const navLinks = $("#nav-links");
@@ -144,6 +170,7 @@
     tab.setAttribute("aria-selected", "true");
     tab.tabIndex = 0;
     slides[i].removeAttribute("aria-hidden");
+    if (viewer.open) renderPreview();
 
     const bounds = tabList.getBoundingClientRect();
     const tabBounds = tab.getBoundingClientRect();
@@ -179,6 +206,74 @@
       show(current - 1);
     }
   });
+
+  // Keep one full-size image in the dialog, even when opening it from a feature.
+  const viewer = $(".viewer");
+  const imageBox = $(".viewer-image", viewer);
+  const expand = $(".expand");
+  function renderPreview() {
+    const image = $("img", slides[current]).cloneNode();
+    image.loading = "eager";
+    imageBox.replaceChildren(image);
+    imageBox.classList.remove("zoomed");
+    $("#viewer-title").textContent = `${tabs[current].textContent} · ${current + 1} / ${slides.length}`;
+  }
+  function openPreview() {
+    renderPreview();
+    viewer.showModal();
+  }
+  if (typeof viewer.showModal === "function" && $("img", track)) {
+    expand.hidden = false;
+    expand.addEventListener("click", openPreview);
+    track.addEventListener("click", e => {
+      if (e.target.matches("img")) openPreview();
+    });
+    const play = $("[data-play]", viewer);
+    let timer;
+    function stopTour() {
+      window.clearInterval(timer);
+      timer = undefined;
+      play.textContent = "▶";
+      play.setAttribute("aria-label", "Play tour");
+    }
+    play.addEventListener("click", () => {
+      if (timer) return stopTour();
+      imageBox.classList.remove("zoomed");
+      play.textContent = "Ⅱ";
+      play.setAttribute("aria-label", "Pause tour");
+      timer = window.setInterval(() => show(current + 1), 4000);
+    });
+    viewer.addEventListener("close", stopTour);
+    viewer.addEventListener("click", e => { if (e.target !== play) stopTour(); });
+    document.addEventListener("visibilitychange", () => { if (document.hidden) stopTour(); });
+    $("[data-prev]", viewer).addEventListener("click", () => show(current - 1));
+    $("[data-next]", viewer).addEventListener("click", () => show(current + 1));
+    $("[data-close]", viewer).addEventListener("click", () => viewer.close());
+    viewer.addEventListener("click", e => {
+      if (e.target === viewer) viewer.close();
+    });
+    viewer.addEventListener("keydown", e => {
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      e.preventDefault();
+      stopTour();
+      show(current + (e.key === "ArrowRight" ? 1 : -1));
+    });
+    imageBox.addEventListener("click", () => imageBox.classList.toggle("zoomed"));
+    $$(".card h3").forEach(heading => {
+      const name = heading.textContent;
+      const index = tabs.findIndex(tab => tab.textContent === (name === "Server logins" ? "Server login" : name));
+      if (index < 0) return;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = name;
+      button.setAttribute("aria-label", `Preview ${name}`);
+      button.addEventListener("click", () => {
+        show(index);
+        openPreview();
+      });
+      heading.replaceChildren(button);
+    });
+  }
 
   // Swiping (touch or trackpad) moves the selected tab along.
   let raf = 0;

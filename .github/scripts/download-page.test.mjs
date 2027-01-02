@@ -73,3 +73,33 @@ test('history restore invalidates an unfinished click and failed checks fall bac
   await tick();
   assert.deepEqual(visits, [fallback]);
 });
+
+test('Android rechecks its own APK and never falls back to desktop Latest', async t => {
+  const { requests, visits, click, document } = page(t);
+  const apk = { name: 'Rookery-arm64.apk', state: 'uploaded', digest: 'sha256:' + 'b'.repeat(64) };
+  const beta = { tag_name: 'android-v0.1.0-beta', draft: false, prerelease: true, assets: [apk] };
+  requests.shift()([release, beta]);
+  await tick();
+  assert.match(document.querySelector('[data-download-status="android"]').textContent, /0\.1\.0/);
+  assert.match(document.querySelector('[data-version]').textContent, /1\.4\.2/);
+  click('[data-dl="android"]');
+  requests.shift()([{ ...beta, tag_name: 'android-v0.2.0-beta' }]);
+  await tick();
+  assert.equal(visits[0], 'https://github.com/aagzamov-dev/Rookery/releases/download/android-v0.2.0-beta/Rookery-arm64.apk');
+  click('[data-dl="android"]');
+  requests.shift()(null);
+  await tick();
+  assert.equal(visits[1], 'https://github.com/aagzamov-dev/Rookery/releases?q=android-v');
+});
+
+test('older Android pages resolve without displacing desktop downloads', async t => {
+  const { requests, document } = page(t);
+  requests.shift()(Array(100).fill(release));
+  await tick();
+  requests.shift()([{ tag_name: 'android-v1.0.0', draft: false, prerelease: false,
+    assets: [{ name: 'Rookery-arm64.apk', state: 'uploaded', digest: 'sha256:' + 'c'.repeat(64) }] }]);
+  await tick();
+  assert.equal(document.querySelector('[data-android-version]').textContent, 'Android v1.0.0');
+  assert.ok([...document.querySelectorAll('[data-beta]')].every(b => b.hidden));
+  assert.equal(document.querySelector('[data-file="mac"]').textContent, file.name);
+});

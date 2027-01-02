@@ -13,6 +13,26 @@
     if (!Number.isSafeInteger(file.id) || !Number.isSafeInteger(signature?.id)) return null;
     return `verified-${version}-${file.id}-${signature.id}-${file.name}.json`;
   }
+  // Android publishes separately, including beta tags that GitHub excludes from Latest.
+  function selectAndroid(releases) {
+    let best;
+    for (const release of releases) {
+      const match = /^android-v(\d{1,3}\.\d{1,3}\.\d{1,3})(-beta)?$/.exec(release?.tag_name);
+      if (!match || release.draft !== false || !Array.isArray(release.assets)) continue;
+      const version = match[1];
+      const beta = !!match[2];
+      if (beta !== release.prerelease) continue;
+      const order = best ? compareVersions(version, best.version) : 1;
+      if (order < 0 || (order === 0 && beta)) continue;
+      const files = release.assets.filter(a => a?.name === "Rookery-arm64.apk");
+      const file = files[0];
+      if (files.length !== 1 || file.state !== "uploaded" || !/^sha256:[a-f0-9]{64}$/.test(file.digest)) continue;
+      const base = "https://github.com/aagzamov-dev/Rookery/releases/";
+      best = { version, beta, name: file.name, notes: base + "tag/" + release.tag_name,
+        url: base + "download/" + release.tag_name + "/" + file.name };
+    }
+    return best;
+  }
   function selectDownloads(releases) {
     const stable = releases.filter((r) => !r.draft && !r.prerelease && /^v?\d+\.\d+\.\d+$/.test(r.tag_name || ""))
       .sort((a, b) => compareVersions(b.tag_name, a.tag_name));
@@ -37,6 +57,8 @@
         break;
       }
     }
+    const android = selectAndroid(releases);
+    if (android) downloads.android = android;
     return { latest, downloads };
   }
   if (typeof module !== "undefined" && module.exports) module.exports = { selectDownloads, receiptName };
