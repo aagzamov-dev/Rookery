@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import clsx from "clsx";
-import { Check, Copy, Download, FolderOpen, FolderSync, KeyRound, Laptop, RefreshCw, Upload, X } from "lucide-react";
+import { Check, Cloud, Copy, Download, FolderOpen, FolderSync, KeyRound, Laptop, RefreshCw, Upload, X } from "lucide-react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { api, asCoreError } from "../../ipc/api";
@@ -14,7 +14,7 @@ import { Button, TextInput } from "../../ui/primitives";
 /**
  * Backup & sync. One encrypted file format for both:
  * - sync folder: each device writes its own file into a folder that Google Drive / OneDrive /
- *   Dropbox syncs, and merges the others' (newest edit wins, deletions travel);
+ *   Dropbox syncs, and checks other devices for changes;
  * - backup file: save it, send it anywhere (Telegram, USB…), import it on the other device.
  */
 export function BackupPage() {
@@ -37,7 +37,7 @@ export function BackupPage() {
       </div>
       <p className="-mt-3 m-0 max-w-2xl text-[13px] leading-relaxed text-muted">
         Servers, groups, logins with their passwords and keys, snippets, shortcuts and settings — encrypted with your sync password before they leave
-        this computer. Dashboard data and open tabs stay on each device.
+        this computer. Dashboard data and open tabs stay on each device. SSH fingerprints from backups are for comparison only. Verify keys when connecting on each device.
       </p>
       {msg && (
         <div className={clsx("flex items-center gap-2 rounded-lg border px-3 py-2 text-[13px]", msg.bad ? "border-[#5A2D33] bg-[#33232A] text-prod-fg" : "border-accent-line bg-accent-bg")}>
@@ -49,6 +49,7 @@ export function BackupPage() {
       )}
 
       <PasswordCard hasPassword={status.has_password} onDone={say} onError={fail} />
+      <DriveCard onDone={say} onError={fail} />
       <SyncCard onDone={say} onError={fail} />
       <FileCard onDone={say} onError={fail} />
     </div>
@@ -108,6 +109,12 @@ function PasswordCard({ hasPassword, onDone, onError }: { hasPassword: boolean }
             }
           }}
         >
+          {hasPassword && (
+            <p className="m-0 w-full text-xs text-[#F7CB6A]">
+              Google Drive cannot change the password on existing copies. Changing it can stop Drive sync on every device.
+              Keep the original password and restore it here to resume syncing.
+            </p>
+          )}
           <TextInput type="password" autoComplete="new-password" aria-label="Sync password" placeholder="Sync password (8+ characters)" className="w-60" value={a} onChange={(e) => setA(e.target.value)} />
           <TextInput type="password" autoComplete="new-password" aria-label="Repeat sync password" placeholder="Repeat" className="w-44" value={b} onChange={(e) => setB(e.target.value)} />
           <Button variant="primary" type="submit" disabled={!ok || busy}>
@@ -122,9 +129,74 @@ function PasswordCard({ hasPassword, onDone, onError }: { hasPassword: boolean }
         </form>
       ) : (
         <div className="flex items-center gap-3 text-[13px] text-muted">
-          <span className="flex-1">Changing it means setting the same new password on your other devices too.</span>
+          <span className="flex-1">Keep the same password on every device. Existing Drive copies require the original password.</span>
           <Button onClick={() => setEditing(true)}>Change…</Button>
         </div>
+      )}
+    </Card>
+  );
+}
+
+function DriveCard({ onDone, onError }: Notify) {
+  const { drive, has_password: hasPassword } = useBackup((s) => s.status)!;
+  const [busy, setBusy] = useState(false);
+  const disabled = busy || drive.syncing;
+  const run = async (action: typeof api.driveSync, message: string) => {
+    setBusy(true);
+    try {
+      const next = await action();
+      useBackup.getState().setStatus(next);
+      onDone(next.conflicts.length ? message + " Review conflicts below." : message);
+    } catch (error) {
+      onError(error);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Card
+      icon={<Cloud size={16} />}
+      title="Google Drive"
+      hint="Each device saves an encrypted copy in Rookery’s private app folder. Use the same Google account and sync password on each computer. Connecting alone transfers no backups."
+      right={drive.connected && <span className="flex items-center gap-1 text-xs text-ok"><Check size={13} /> Connected</span>}
+    >
+      {!drive.configured && <span className="text-xs text-muted">Google sign-in needs a desktop OAuth client. Configure ROOKERY_GOOGLE_CLIENT_ID and restart Rookery.</span>}
+      {!drive.connected ? (
+        <div className="flex flex-wrap items-center gap-3">
+          <Button disabled={disabled || !drive.configured || !hasPassword} onClick={() => void run(api.driveConnect, "Google Drive connected. Choose Sync now to merge your devices.")}>
+            {busy ? "Waiting for browser…" : "Connect Google Drive"}
+          </Button>
+          {!hasPassword && <span className="text-xs text-muted">Save a sync password first.</span>}
+        </div>
+      ) : (
+        <>
+          <div className="flex flex-wrap items-center gap-3">
+            <Button variant="primary" disabled={disabled || !drive.configured || !hasPassword} onClick={() => void run(api.driveSync, "Google Drive synced.")}>
+              <RefreshCw size={13} className={clsx(drive.syncing && "animate-spin")} /> Sync now
+            </Button>
+            <label className="flex items-center gap-2 text-[13px]">
+              <input type="checkbox" className="accent-accent" checked={drive.auto} disabled={disabled}
+                onChange={(e) => {
+                  const enabled = e.target.checked;
+                  void run(() => api.driveAuto(enabled), enabled ? "Automatic Drive sync enabled." : "Automatic Drive sync paused.");
+                }} />
+              Sync every 5 minutes while unlocked
+            </label>
+            <Button className="ml-auto" variant="ghost" disabled={disabled} onClick={async () => {
+              if (await askConfirm({
+                title: "Disconnect Google Drive?",
+                body: "This removes access from this device. Your local data, encrypted Drive files and folder sync stay in place.",
+                confirmLabel: "Disconnect",
+              })) void run(api.driveDisconnect, "Google Drive disconnected on this device.");
+            }}>Disconnect</Button>
+          </div>
+          <span role="status" className={clsx("text-xs", drive.last_error ? "text-prod-fg" : "text-muted")}>
+            {drive.syncing ? "Syncing Google Drive…" : drive.last_error ?? (drive.last_sync_at
+              ? `Last Drive sync ${new Date(drive.last_sync_at).toLocaleString()}${drive.last_summary ? ` · ${summaryText(drive.last_summary)}` : ""}`
+              : "No Drive sync yet this session.")}
+          </span>
+          {drive.last_summary?.notes.map((note, i) => <span key={i} className="break-words text-xs text-[#F7CB6A]">{note}</span>)}
+        </>
       )}
     </Card>
   );
@@ -133,6 +205,20 @@ function PasswordCard({ hasPassword, onDone, onError }: { hasPassword: boolean }
 function SyncCard({ onDone, onError }: Notify) {
   const status = useBackup((s) => s.status)!;
   const cfg = status.config;
+  const [resolving, setResolving] = useState(false);
+  const resolve = async (token: string, useIncoming: boolean) => {
+    setResolving(true);
+    try {
+      const next = await api.backupResolveConflict(token, useIncoming);
+      useBackup.getState().setStatus(next);
+      onDone("Choice saved.");
+    } catch (error) {
+      onError(error);
+      void useBackup.getState().load();
+    } finally {
+      setResolving(false);
+    }
+  };
   const [name, setName] = useState(cfg.device_name);
   useEffect(() => setName(cfg.device_name), [cfg.device_name]);
   const save = (folder: string | null, auto: boolean, deviceName = name) =>
@@ -142,8 +228,8 @@ function SyncCard({ onDone, onError }: Notify) {
   return (
     <Card
       icon={<FolderSync size={16} />}
-      title="Sync between your devices"
-      hint="Pick a folder that Google Drive, OneDrive or Dropbox syncs — the same one on each computer. Every device writes its own encrypted file there and merges the others: newest edit wins, deletions sync too."
+      title="Sync folder"
+      hint="Pick a folder that Google Drive, OneDrive or Dropbox syncs — the same one on each computer. Each device writes its own encrypted file. Independent edits merge automatically. Review conflicting versions here."
       right={
         cfg.folder ? (
           <Button
@@ -155,7 +241,7 @@ function SyncCard({ onDone, onError }: Notify) {
                 .backupSyncNow()
                 .then((s) => {
                   useBackup.getState().setStatus(s);
-                  onDone(s.last_summary ? `Synced · ${summaryText(s.last_summary)}` : "Synced.");
+                  onDone(s.conflicts.length ? "Review the sync conflicts below." : s.last_summary ? `Synced · ${summaryText(s.last_summary)}` : "Synced.");
                 })
                 .catch(onError)
             }
@@ -198,6 +284,27 @@ function SyncCard({ onDone, onError }: Notify) {
           Sync automatically
         </label>
       </div>
+      {status.conflicts.map((conflict) => (
+        <section key={conflict.token} className="flex flex-col gap-2 rounded-lg border border-line bg-bg p-3 text-[13px]">
+          <h3 className="m-0 break-words text-[13px] font-semibold">Choose a version of {conflict.name}</h3>
+          <p className="m-0 text-muted">Both versions are saved. Your choice applies to the whole item.</p>
+          {([false, true] as const).map((incoming) => {
+            const value = incoming ? conflict.incoming : conflict.local;
+            const label = incoming ? conflict.source : "This device";
+            return (
+              <div key={String(incoming)} className="flex flex-wrap items-center gap-2">
+                <div className="min-w-0 flex-1 break-words">
+                  <span className="font-medium">{label}</span>
+                  <div className="text-muted">{value}</div>
+                </div>
+                <Button disabled={resolving || status.syncing} onClick={() => void resolve(conflict.token, incoming)}>
+                  {value === "Deleted" ? "Confirm deletion" : incoming ? "Use incoming" : "Keep local"}
+                </Button>
+              </div>
+            );
+          })}
+        </section>
+      ))}
       {cfg.folder && !status.has_password && <p className="m-0 text-xs text-[#F7CB6A]">Set the sync password above to start syncing.</p>}
       {cfg.folder && (
         <div className="flex flex-col gap-1.5 rounded-lg bg-bg px-3 py-2.5 text-xs">
@@ -213,7 +320,7 @@ function SyncCard({ onDone, onError }: Notify) {
                     : "Not synced yet"}
           </span>
           {status.last_summary?.notes.map((n) => (
-            <span key={n} className="text-[#F7CB6A]">
+            <span key={n} className="break-words text-[#F7CB6A]">
               {n}
             </span>
           ))}
@@ -261,11 +368,16 @@ function FileCard({ onDone, onError }: Notify) {
     }
   };
 
-  const pickImport = async () => {
-    const picked = await openDialog({ multiple: false, title: "Import backup", filters: [{ name: "Rookery backup", extensions: ["rookerybackup"] }] });
-    if (typeof picked !== "string") return;
+  const pickImport = async (recovery = false) => {
     setBusy(true);
     try {
+      const picked = await openDialog({
+        multiple: false,
+        title: recovery ? "Choose a local recovery copy" : "Import backup",
+        defaultPath: recovery ? await api.backupRecoveryDir() : undefined,
+        filters: [{ name: "Rookery backup", extensions: ["rookerybackup"] }],
+      });
+      if (typeof picked !== "string") return;
       let password: string | null = null;
       for (;;) {
         try {
@@ -297,7 +409,7 @@ function FileCard({ onDone, onError }: Notify) {
     if (mode === "replace") {
       const ok = await askConfirm({
         title: "Replace everything on this device?",
-        body: "Servers, logins, snippets and settings here are replaced by the backup. Anything that is only on this device is lost.",
+        body: "Servers, logins, snippets and settings here are replaced by the backup. Rookery saves a local recovery copy first.",
         confirmLabel: "Replace everything",
         danger: true,
       });
@@ -319,7 +431,7 @@ function FileCard({ onDone, onError }: Notify) {
     <Card
       icon={<Download size={16} />}
       title="Backup file"
-      hint="One encrypted file with everything. Keep it as a backup, or send it to your other computer by Telegram, mail or USB and import it there."
+      hint="Save an encrypted copy of your current data. Resolve conflicts before moving to another device."
     >
       <div className="flex flex-wrap items-center gap-2">
         <Button variant="primary" disabled={busy || !status.has_password} onClick={() => void exportFile()} title={status.has_password ? "" : "Set the sync password first"}>
@@ -327,6 +439,9 @@ function FileCard({ onDone, onError }: Notify) {
         </Button>
         <Button disabled={busy} onClick={() => void pickImport()}>
           <Upload size={13} /> Import backup…
+        </Button>
+        <Button disabled={busy} onClick={() => void pickImport(true)} title="Encrypted copies saved before merges. Only this vault can open them.">
+          <FolderOpen size={13} /> Local recovery…
         </Button>
         {!status.has_password && <span className="text-xs text-muted">Set the sync password to save backups.</span>}
       </div>
@@ -352,7 +467,7 @@ function FileCard({ onDone, onError }: Notify) {
             {pending.info.identities} logins · {pending.info.snippets} snippets · {pending.info.db_connections} databases
           </span>
           <div className="flex flex-wrap gap-2">
-            <Button variant="primary" disabled={busy} onClick={() => void runImport("merge")} title="Adds what is new, keeps the newest version of each item">
+            <Button variant="primary" disabled={busy} onClick={() => void runImport("merge")} title="Merge new items and review conflicting items">
               Merge into this device
             </Button>
             <Button variant="danger" disabled={busy} onClick={() => void runImport("replace")}>

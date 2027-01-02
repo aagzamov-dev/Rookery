@@ -39,7 +39,7 @@ Design reference: https://claude.ai/artifact/B6ZbSxMVvfykQtpF5ojndo
 | Crypto | **argon2**, **chacha20poly1305** (XChaCha20-Poly1305), **zeroize** | Vault + export |
 | OS keychain | **keyring** crate | Stores vault key wrapped by PIN/biometrics |
 | Biometrics | **robius-authentication** | Windows Hello / Touch ID / Android fingerprint |
-| Google Drive | **oauth2** (PKCE, loopback redirect) + **reqwest** → Drive API v3, scope `drive.appdata` | Manual backup/restore |
+| Google Drive | OAuth 2.0 (PKCE, loopback redirect) + **reqwest** → Drive API v3, scope `drive.appdata` | Encrypted manual and opt-in automatic sync |
 | Config parsing (imports) | **ssh2-config**, **rust-ini** (MobaXterm), **winreg** (PuTTY) | |
 | Updates / signing | **tauri-plugin-updater**; Windows code-signing cert; Apple notarization | v0.6 |
 

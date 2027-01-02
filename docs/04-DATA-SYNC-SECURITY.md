@@ -66,7 +66,7 @@ Migrations with `rusqlite_migration`; schema version stored in `settings`.
 - Logs never contain secrets; session logging warns that passwords typed echo-off are not logged but commands are.
 
 ### 2.5 Known hosts
-- First connect: show fingerprint (SHA256), ask to trust. Changed fingerprint: block connect, big warning, "I replaced the server" path to accept.
+- First connect: show fingerprint (SHA256), ask to trust. A changed fingerprint blocks the connection. Verify it independently before choosing **Trust verified new key**. The approval must match the observed fingerprint, saved destination and previous pin.
 - Passwordless setup requires an already trusted host. It verifies key login on a fresh connection before switching the host to the new identity. The original password identity remains available. Generated keys and installed public keys remain available if verification fails.
 
 ---
@@ -125,28 +125,33 @@ One encrypted file format serves both a **backup file** (save it, send it by Tel
 "RKRYBK1\n" | header JSON | "\n" | XChaCha20-Poly1305 ciphertext
 header    = { v:1, kdf:{m_kib:65536,t:3,p:1}, salt, nonce, device_id, device_name, created_at }   (readable, authenticated as AAD)
 plaintext = { format:"rookery-data", version:1, groups, hosts, identities (+ their secrets), snippets,
-              known_hosts, settings, tombstones, db_connections (+ their passwords, v0.7) }
+              host_key_references, settings, tombstones, server_versions, item_versions, db_connections (+ their passwords, v0.7) }
 ```
 - Key = Argon2id(**sync password**, salt). The derived key is cached in memory per salt (cleared on lock), so only the first sync after unlocking pays the ~0.3 s key derivation; later syncs are milliseconds. Crypto crates are built at `opt-level=3` in every profile.
 - **Sync password:** separate from the master password and the same on every device. Saved in each device's vault (`backup:password`) and never sent back to the webview. PCs can keep different master passwords and PINs.
-- Included: groups, hosts, identities with passwords / keys / passphrases / sudo, snippets, trusted host keys, settings (shortcuts, themes, terminal prefs, dashboard defaults), SQL connections with their passwords (`dbconn:<id>:password`).
+- Included: groups, hosts, identities with passwords / keys / passphrases / sudo, snippets, SSH fingerprint references, settings (shortcuts, themes, terminal prefs, dashboard defaults), SQL connections with their passwords (`dbconn:<id>:password`).
 - Not included: dashboard snapshots, SQL query history (`sql_history`, v0.7.1), cache, and per-device settings (`ui.session`, `ui.dashboard.tab`, `sync.settings`, `ui.sql.drafts`, `backup.*`). Each group's Dashboard Auto-sync switch also stays per device.
 - SQL connections to localhost sync too and mean "this computer's database" on each device. A connection through a server whose server is not on the other device arrives without a server (the sync summary says so). Older files without connections, and older apps reading newer files, both work (the field is optional).
 - Tamper / wrong password → refused ("uses a different sync password"). Files over 64 MB are refused.
 
-### 5.2 Merge (newest wins, deletes travel)
+### 5.2 Merge and local recovery
 - Every synced record has a version time: `updated_at` (groups, hosts, identities, snippets, settings, SQL connections); `first_seen` for trusted keys.
 - Deleting leaves a **tombstone** `(kind, id, deleted_at)`, so the deletion reaches the other device and an old file cannot bring the item back.
-- Per item: the newest of {local edit, remote edit, local delete, remote delete} wins. An edit made after a delete brings the item back.
-- Groups are written parents first. A missing parent / group becomes "no parent / ungrouped".
-- A snippet alias already used here is saved without the alias, and the summary says so.
+- Servers, logins, groups, snippets and SQL connections use per-record and per-field version vectors in the encrypted payload. The address, port, group, login reference and jump host are one unit. Two devices can independently rename a server and change its port. Overlapping edits or concurrent deletion and editing require a choice in Backup. Both versions remain available locally until resolved. The choice applies to the entire item and travels on the next sync.
+- SSH trust belongs to each device. Folder sync, Merge, Replace and local recovery never install incoming keys or apply incoming key removals. Replace keeps the local pin only for the same server ID, address, port and jump host. Changing the destination clears the local pin. The connection must verify the live key again. Older `known_hosts` entries are read as references only. New files use `host_key_references` so older clients cannot silently install them.
+- Older files may lack history for some record types. Distinct versions of the same ID require review when ancestry is unknown. Upgrade all devices for conflict protection. Older clients ignore the extra field and can still overwrite data using timestamps.
+- Login credentials move together with the username, authentication method and key path. SQL passwords move with their destination, routing, TLS and access settings. Snippet execution settings move with the command, variables and steps. Group inheritance changes move together. A rename can merge with a credential change. Two different credentials for the same login need review.
+- The vault stores field fingerprints and pending alternatives. The conflict screen hides credential values and snippet bodies. If one device sends several edits while a choice is pending, newer revisions appear first and earlier versions remain selectable. Normal exports include the active versions. Resolve conflicts before moving devices. Shared settings use version vectors per key. Terminal, app, editor and dashboard attention preferences also track each top-level field, including resets. Nested values, shortcut collections, arrays and unknown settings are compared as a unit. Per-device settings never participate in conflicts.
+- Before committing a merge that changes data, a conflict resolution or a Replace import, Rookery writes an encrypted copy of the previous state under `merge-recovery` in the profile. Write failure rolls the transaction back. Open **Backup → Local recovery** in the same unlocked profile, inspect a copy and choose Merge or Replace. Only Replace restores the saved pending conflicts. These copies require the original vault and stay on disk until manually removed. They do not replace portable backups.
+- Groups are written parents first. A missing parent or group becomes ungrouped. When a group or server deletion conflicts with an edit, automatic removal of its child links waits for the decision. Keeping the parent preserves unchanged child links. Independently edited children can require separate review.
+- A new snippet with a duplicate alias is saved without the alias and the original is kept for review. Free the alias before selecting the incoming version. A group move that would form a cycle also waits for review.
 - An identity's secrets travel with it: the winning version replaces that identity's vault secrets.
 - Import modes: **Merge into this device** (default) or **Replace everything** (wipe synced data first; asks to confirm).
 
 ### 5.3 Sync folder
 - The user picks a folder that Google Drive for desktop / OneDrive / Dropbox syncs: the same folder on each computer.
 - Each device writes its own `rookery-<device-name>-<id8>.rookerybackup`. A new file is written to an exclusively created sibling and renamed after a successful write. Backup publication and reading share a 64 MiB limit.
-- Sync scans candidate files, checks their headers and merges changed peer backups. The device publishes when its revision changes or its own file is missing. Login and database connection edits advance the individual record version even if it came from a peer with a faster clock. The sync revision includes every credential record ID and version. A newer unrelated record cannot hide password changes.
+- Sync scans candidate files, checks their headers and merges changed peer backups. The device publishes when its revision changes or its own file is missing. Login and database connection edits advance the individual record version even if it came from a peer with a faster clock. The sync revision includes IDs and versions for profile records, shared settings, SSH fingerprint references and deletions. A newer unrelated record cannot hide password changes.
 - **Auto sync** checks every 10 seconds when enabled and configured. It compares a digest of the peer file bytes it already reads. This detects a replacement even if its size and timestamp stay the same, at the cost of hashing each candidate. The cloud app handles network transport.
 - Renaming a device leaves its old file intact. Sync ignores other copies bearing its own device ID and preserves manual archives and cloud conflict copies.
 - After a merge the UI reloads hosts, snippets, shortcuts and dashboard settings. The title bar briefly shows "Synced · 3 added".
@@ -157,14 +162,28 @@ plaintext = { format:"rookery-data", version:1, groups, hosts, identities (+ the
 
 ### 5.5 Later
 - P2: scheduled local backups to a folder, keep last N.
-- P2: built-in Google Drive (OAuth) — section 6. The sync folder already covers Drive through Google Drive for desktop.
 
 ---
 
-## 6. Built-in Google Drive (P2 — not needed for sync; see 5.3)
-- Only if users want Drive without the desktop app: OAuth 2.0 **PKCE**, loopback redirect, scope `drive.appdata` (hidden app folder). Needs a Google Cloud OAuth client.
-- It would upload / download the same per-device files as the sync folder; the merge is identical.
-- The refresh token goes in the vault; the access token stays in memory. Nothing runs in the background unless the user turns it on.
+## 6. Built-in Google Drive
+
+### Desktop setup
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), enable the Drive API, configure the consent screen and create a **Desktop app** OAuth client. Add the accounts you use for testing if the app is in testing mode. Use the same project on all computers.
+2. Set `ROOKERY_GOOGLE_CLIENT_ID` and the desktop client’s `ROOKERY_GOOGLE_CLIENT_SECRET` if supplied, in the environment of the Rust build or the running app. Runtime values take precedence. Do not commit the downloaded JSON. Desktop client credentials are distributed with the program and cannot be treated as confidential. Never embed a web application secret or user tokens.
+3. In **Backup & sync**, save the same sync password on each device. Select **Connect Google Drive** and choose the same Google account in the browser. This step does not upload a backup.
+4. Choose **Sync now** on the first device, then on the other. Review conflicts in Backup & sync. Optional automatic sync checks every five minutes while the app is open and unlocked. It starts off on each new connection and is independent of folder sync. If both are enabled, changes merged through one can be published to the other.
+5. **Disconnect** removes this installation’s saved token and disables automatic Drive sync. It preserves local records, folder sync and all Drive files. To revoke the app’s grant in Google, use [Google Account connections](https://myaccount.google.com/connections). Other devices may then need to reconnect.
+
+### Storage and recovery
+
+Rookery uses [desktop OAuth with PKCE](https://developers.google.com/identity/protocols/oauth2/native-app), a random state and a short-lived listener on IPv4 loopback. Only the [Drive app data scope](https://developers.google.com/workspace/drive/api/guides/appdata) is requested. The refresh token stays in the local encrypted vault. Access tokens stay in memory. Neither is included in exports or sent to the desktop UI.
+
+Each installation publishes `rookery-<device UUID>.rookerybackup` in the hidden app data folder. The same Argon2id and XChaCha20-Poly1305 format protects records, secrets and merge history as in section 5. The device name is inside the encrypted payload for Drive. The UUID, size, timestamp and encryption parameters remain visible. Keep a separate encrypted file backup and save the password in a password manager. Google sign-in cannot recover it.
+
+Sync lists all pages, checks changed downloads against Drive’s SHA-256 checksum, authenticates and decrypts locally and runs the same **Merge** path as folder sync. It never uses Replace or imports SSH trust. A failure stops publication. Earlier successful peer merges remain in the profile with their local recovery copies. Correct the password or connection and retry. Use the same password across all devices. Coordinated cloud password rotation is not provided. If you change it, restore the original password to read existing Drive copies and resume sync.
+
+Rookery can update only a file created by the running process and still matching its confirmed file ID, device filename and checksum. After a restart, the first changed sync creates a new copy. This protects installations cloned from the same profile. Older copies consume Drive space and are checked on the next launch. Unexpected copies are treated as incoming data. An interrupted upload may leave another encrypted copy. Rookery does not delete duplicate files. Each upload must return the expected checksum before the app records it as successful.
 
 ---
 
@@ -186,7 +205,7 @@ Database discovery probes IPv4 loopback and the published ports reported by Rook
 This computer is not saved/synced as an SSH host. `ui.computer.enabled`, `ui.computer.editor` and `ui.git.folders.__computer__` stay on this device alongside the existing local session/draft keys. Local file contents remain only in editor memory and existing private editor backups. Local saves are bounded and version checked; destructive file/Git/Docker actions require review. SQL retains the current environment/read-only/restore guards. Docker’s native adapter pins local endpoints instead of inheriting a remote Docker context. Disabling hides the sidebar entry and stops passive workspace requests; it does not discard drafts or terminate user-started work.
 
 ## 8. Privacy / telemetry
-- No telemetry. No network except SSH to the user's servers, Google Drive when the user clicks, and the updater check (opt-out).
+- No telemetry. No network except SSH to the user's servers, Google Drive during sign-in, manual sync or explicitly enabled automatic sync, and the updater check (opt-out).
 
 ## Legacy database recovery
 

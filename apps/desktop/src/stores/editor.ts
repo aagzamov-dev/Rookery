@@ -61,7 +61,7 @@ interface EditorState {
   /** The folder the tree shows per server (remembered). */
   roots: Record<string, string>;
   loaded: boolean;
-  load: () => Promise<void>;
+  load: (refresh?: boolean) => Promise<void>;
   setPrefs: (p: Partial<EditorPrefs>) => void;
   togglePin: (hostId: string, path: string) => void;
   /** Replace a server's pins (after a rename or delete in the file tree). */
@@ -81,21 +81,35 @@ export const langOfFile = (f: EditorFile): LangId => (langOf(f.path) !== "text" 
 export const docKey = (hostId: string, realPath: string) => `${hostId}|${realPath}`;
 export const hostOfKey = (key: string) => key.slice(0, key.indexOf("|"));
 
+let latestRead = 0;
+
 export const useEditor = create<EditorState>((set, get) => ({
   byHost: {},
   prefs: DEFAULT_PREFS,
   pins: {},
   roots: {},
   loaded: false,
-  async load() {
-    if (get().loaded) return;
+  async load(refresh = false) {
+    const initial = get();
+    if (initial.loaded && !refresh) return;
+    const request = ++latestRead;
     const [prefs, pins, roots, computer] = await Promise.all([
-      api.settingGet<EditorPrefs>(PREFS_KEY).catch(() => null),
-      api.settingGet<Record<string, string[]>>(PINS_KEY).catch(() => null),
-      api.settingGet<Record<string, string>>(ROOTS_KEY).catch(() => null),
-      api.settingGet<{ pins: string[]; root?: string }>("ui.computer.editor").catch(() => null),
+      api.settingGet<EditorPrefs>(PREFS_KEY).catch(() => undefined),
+      api.settingGet<Record<string, string[]>>(PINS_KEY).catch(() => undefined),
+      api.settingGet<Record<string, string>>(ROOTS_KEY).catch(() => undefined),
+      api.settingGet<{ pins: string[]; root?: string }>("ui.computer.editor").catch(() => undefined),
     ]);
-    set({ loaded: true, prefs: { ...DEFAULT_PREFS, ...(prefs ?? {}) }, pins: { ...pins, [COMPUTER_ID]: computer?.pins ?? [] }, roots: { ...roots, ...(computer?.root ? { [COMPUTER_ID]: computer.root } : {}) } });
+    if (request !== latestRead) return;
+    // Preserve open documents, edits made during the read and cached settings on IPC errors.
+    set((current) => ({
+      loaded: true,
+      prefs: prefs === undefined || current.prefs !== initial.prefs
+        ? current.prefs : { ...DEFAULT_PREFS, ...prefs },
+      pins: pins === undefined || computer === undefined || current.pins !== initial.pins
+        ? current.pins : { ...pins, [COMPUTER_ID]: computer?.pins ?? [] },
+      roots: roots === undefined || computer === undefined || current.roots !== initial.roots
+        ? current.roots : { ...roots, ...(computer?.root ? { [COMPUTER_ID]: computer.root } : {}) },
+    }));
   },
   setPrefs(p) {
     const prefs = { ...get().prefs, ...p };

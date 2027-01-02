@@ -204,6 +204,6 @@ export const DEMO = {
     last_sync_at: now - 2 * 60_000,
     last_error: null,
     last_summary: { added: 3, updated: 1, deleted: 0, notes: [] },
-    peers: [{ device_id: "d-mac", device_name: "MacBook Air", written_at: now - 14 * 60_000, error: null }],
+    drive: { configured: false, connected: false, auto: false, syncing: false, last_sync_at: null, last_error: null, last_summary: null }, conflicts: [], peers: [{ device_id: "d-mac", device_name: "MacBook Air", written_at: now - 14 * 60_000, error: null }],
   },
 };

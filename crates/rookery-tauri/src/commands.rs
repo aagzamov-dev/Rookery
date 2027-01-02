@@ -753,6 +753,15 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 }
 
 #[tauri::command]
+pub fn backup_recovery_dir(s: State<'_, AppState>) -> Result<String> {
+    let path = s.core.data_dir.join("merge-recovery");
+    if !path.is_dir() {
+        return Err(Error::Other("There are no local recovery copies yet.".into()));
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
 pub fn backup_status(s: State<'_, AppState>) -> Result<BackupStatus> {
     s.core.backup.status()
 }
@@ -767,6 +776,36 @@ pub fn backup_set_config(s: State<'_, AppState>, folder: Option<String>, auto: b
 pub async fn backup_set_password(s: State<'_, AppState>, password: String) -> Result<()> {
     let b = s.core.backup.clone();
     blocking(move || b.set_password(&password)).await
+}
+
+#[tauri::command]
+pub async fn backup_resolve_conflict(s: State<'_, AppState>, token: String, use_incoming: bool) -> Result<BackupStatus> {
+    let b = s.core.backup.clone();
+    blocking(move || b.resolve_conflict(&token, use_incoming)).await
+}
+
+#[tauri::command]
+pub async fn drive_connect(app: tauri::AppHandle, s: State<'_, AppState>) -> Result<BackupStatus> {
+    use tauri_plugin_opener::OpenerExt;
+    s.core.backup.drive_connect(move |url| {
+        app.opener().open_url(url, None::<&str>).map_err(|_| Error::Other("Could not open your browser.".into()))
+    }).await
+}
+
+#[tauri::command]
+pub async fn drive_disconnect(s: State<'_, AppState>) -> Result<BackupStatus> {
+    let b = s.core.backup.clone();
+    blocking(move || b.drive_disconnect()).await
+}
+
+#[tauri::command]
+pub fn drive_auto(s: State<'_, AppState>, enabled: bool) -> Result<BackupStatus> {
+    s.core.backup.drive_auto(enabled)
+}
+
+#[tauri::command]
+pub async fn drive_sync(s: State<'_, AppState>) -> Result<BackupStatus> {
+    s.core.backup.drive_sync(false).await
 }
 
 #[tauri::command]

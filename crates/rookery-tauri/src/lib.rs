@@ -137,6 +137,7 @@ pub fn run() {
             tauri::async_runtime::spawn(core.sync.clone().run_scheduler());
             // Device sync: idle until a sync folder and password are set.
             tauri::async_runtime::spawn(core.backup.clone().run_scheduler());
+            tauri::async_runtime::spawn(core.backup.clone().run_drive_scheduler());
 
             app.manage(AppState { core, attachments: Mutex::new(HashMap::new()) });
             Ok(())
@@ -222,9 +223,15 @@ pub fn run() {
             commands::sync_set_auto,
             commands::sync_window_visible,
             commands::backup_status,
+            commands::backup_recovery_dir,
             commands::backup_set_config,
             commands::backup_set_password,
+            commands::drive_connect,
+            commands::drive_disconnect,
+            commands::drive_auto,
+            commands::drive_sync,
             commands::backup_sync_now,
+            commands::backup_resolve_conflict,
             commands::backup_export,
             commands::backup_inspect,
             commands::backup_import,

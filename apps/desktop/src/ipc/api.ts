@@ -133,7 +133,7 @@ const workCommands = new Set([
   "sftp_download", "edit_open", "docker_images_import", "docker_images_export", "docker_logs_export",
   "session_attach", "local_term_open", "local_term_write", "term_open", "term_write", "tmux_sessions",
   "git_action", "term_sudo_fill", "term_sudo_auto", "docker_images_remove", "docker_images_prune",
-  "backup_export", "backup_import", "backup_sync_now", "sync_run", "search_run",
+  "backup_export", "backup_import", "backup_sync_now", "backup_resolve_conflict", "sync_run", "search_run",
 ]);
 
 let nativeWorkPending = 0;
@@ -236,10 +236,17 @@ export const api = {
   syncWindowVisible: (visible: boolean, hostId: string | null = null) => invoke<void>("sync_window_visible", { visible, hostId }),
 
   // backup & device sync (passwords go to the vault in Rust and never come back)
+  backupRecoveryDir: () => invoke<string>("backup_recovery_dir"),
+  driveConnect: () => invoke<BackupStatus>("drive_connect"),
+  driveDisconnect: () => invoke<BackupStatus>("drive_disconnect"),
+  driveAuto: (enabled: boolean) => invoke<BackupStatus>("drive_auto", { enabled }),
+  driveSync: () => invoke<BackupStatus>("drive_sync"),
   backupStatus: () => invoke<BackupStatus>("backup_status"),
   backupSetConfig: (folder: string | null, auto: boolean, deviceName: string) =>
     invoke<BackupStatus>("backup_set_config", { folder, auto, deviceName }),
   backupSetPassword: (password: string) => invoke<void>("backup_set_password", { password }),
+  backupResolveConflict: (token: string, useIncoming: boolean) =>
+    invoke<BackupStatus>("backup_resolve_conflict", { token, useIncoming }),
   backupSyncNow: () => invoke<BackupStatus>("backup_sync_now"),
   backupExport: (path: string, password: string | null) => invoke<void>("backup_export", { path, password }),
   backupInspect: (path: string, password: string | null) => invoke<BackupInfo>("backup_inspect", { path, password }),

@@ -16,7 +16,7 @@ vi.mock("../features/server-tab/terminal/registry", () => ({ terminalRegistry: {
 
 const syncDefaults = useSync.getInitialState();
 const syncStatus: SyncStatus = { settings: syncDefaults.settings, global: syncDefaults.global, running: ["host"] };
-const backupStatus: BackupStatus = { config: { folder: null, auto: false, device_id: "device", device_name: "test" }, has_password: false, syncing: false, last_sync_at: null, last_error: null, last_summary: null, peers: [] };
+const backupStatus: BackupStatus = { config: { folder: null, auto: false, device_id: "device", device_name: "test" }, has_password: false, syncing: false, last_sync_at: null, last_error: null, last_summary: null, drive: { configured: false, connected: false, auto: false, syncing: false, last_sync_at: null, last_error: null, last_summary: null }, conflicts: [], peers: [] };
 const job: DatabaseJob = { id: "job", session_id: "sql", state: "running", stage: "copying", started_at: 0, bytes: 1, total: 4, elapsed_ms: 10, error: null, log: [] };
 const snapshot: Snapshot = { host_id: "host", taken_at: 1, state: "ok", error: null, last_ok_at: 1, metrics: null, prev_cpu_pct: null, os: null, docker: null, failed_services: null, duration_ms: null };
 const session: Extract<CoreEvent, { type: "sql_session" }> = { type: "sql_session", session_id: "sql", revision: 1, state: "connected", read_only: false, protected: false, tx_open: false, tx_rows: 0, writes_until: null, database: null, message: null };

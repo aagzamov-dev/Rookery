@@ -893,6 +893,16 @@ impl MergeSummary {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/desktop/src/ipc/bindings/")]
+pub struct BackupConflict {
+    pub token: String,
+    pub name: String,
+    pub source: String,
+    pub local: String,
+    pub incoming: String,
+}
+
 /// Another device seen in the sync folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../../apps/desktop/src/ipc/bindings/")]
@@ -906,9 +916,23 @@ pub struct SyncPeer {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../apps/desktop/src/ipc/bindings/")]
+pub struct DriveStatus {
+    pub configured: bool,
+    pub connected: bool,
+    pub auto: bool,
+    pub syncing: bool,
+    #[ts(type = "number | null")]
+    pub last_sync_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub last_summary: Option<MergeSummary>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../../apps/desktop/src/ipc/bindings/")]
 pub struct BackupStatus {
+    pub drive: DriveStatus,
     pub config: BackupConfig,
     /// A sync password is saved in this device's vault.
     pub has_password: bool,
@@ -918,6 +942,7 @@ pub struct BackupStatus {
     pub last_error: Option<String>,
     pub last_summary: Option<MergeSummary>,
     pub peers: Vec<SyncPeer>,
+    pub conflicts: Vec<BackupConflict>,
 }
 
 /// Shown before importing a backup file.

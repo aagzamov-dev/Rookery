@@ -413,7 +413,7 @@ function ConnectionBanner({ hostId, host, cached, onEditHost }: { hostId: string
           <strong>{changed ? "The server's host key CHANGED" : `First connection to ${host?.name ?? "this host"}`}</strong>
           <span className="text-muted">
             {changed
-              ? "This can mean the server was reinstalled — or that someone is intercepting the connection. Only continue if you know why."
+              ? "Someone may be intercepting this connection. Verify the new fingerprint with the server administrator or console before trusting it."
               : "Check this fingerprint matches the server before trusting it:"}
           </span>
           <code className="font-mono text-xs text-text">{err.fingerprint}</code>
@@ -435,7 +435,7 @@ function ConnectionBanner({ hostId, host, cached, onEditHost }: { hostId: string
             }
           }}
         >
-          {changed ? "I replaced the server — trust new key" : "Trust and connect"}
+          {changed ? "Trust verified new key" : "Trust and connect"}
         </Button>
       </Banner>
     );

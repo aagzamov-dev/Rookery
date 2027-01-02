@@ -21,7 +21,7 @@ vi.mock("./useAppPrefsEffects", () => ({ useAppPrefsEffects: () => {} }));
 const START_TIME = 1_800_000_000_000;
 const backupStatus: BackupStatus = {
   config: { device_id: "fixture", device_name: "Fixture", folder: "/fixture", auto: false },
-  has_password: true, syncing: false, last_sync_at: START_TIME, last_error: null, last_summary: null, peers: [],
+  has_password: true, syncing: false, last_sync_at: START_TIME, last_error: null, last_summary: null, drive: { configured: false, connected: false, auto: false, syncing: false, last_sync_at: null, last_error: null, last_summary: null }, conflicts: [], peers: [],
 };
 let container: HTMLDivElement;
 let root: Root;
@@ -99,4 +99,26 @@ it("pauses the Dashboard age clock when its tab or window is inactive and catche
   expect({ foreground, hiddenTab, hiddenWindow, heldTabLabel, heldWindowLabel }).toEqual({
     foreground: [2, 4], hiddenTab: [0, 4], hiddenWindow: [0, 4], heldTabLabel: true, heldWindowLabel: true,
   });
+});
+
+it("keeps unresolved sync conflicts visible after the sync notice fades", async () => {
+  useBackup.setState({
+    status: {
+      ...backupStatus,
+      conflicts: [{ token: "one", name: "Web", source: "Office", local: "port = 22", incoming: "port = 2222" }],
+    },
+  });
+  await act(async () => root.render(<Shell />));
+  await tickMinute();
+  expect(container.querySelector('[title="Backup & sync"]')?.textContent).toBe("1 sync conflict");
+});
+
+it("shows Drive sync without a folder and keeps Drive errors visible alongside folder sync", async () => {
+  const drive = { ...backupStatus.drive, configured: true, connected: true, last_sync_at: START_TIME };
+  useBackup.setState({ status: { ...backupStatus, config: { ...backupStatus.config, folder: null }, drive } });
+  await act(async () => root.render(<Shell />));
+  await tickMinute();
+  expect(container.textContent).toContain("Drive synced 1 min ago");
+  await act(async () => useBackup.setState({ status: { ...backupStatus, drive: { ...drive, last_error: "Offline" } } }));
+  expect(container.textContent).toContain("Drive sync problem");
 });

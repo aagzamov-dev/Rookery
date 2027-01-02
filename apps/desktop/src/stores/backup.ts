@@ -5,6 +5,7 @@ import { refreshAppearance } from "../features/appearance/palette";
 import { api } from "../ipc/api";
 import type { BackupStatus } from "../ipc/bindings/BackupStatus";
 import type { MergeSummary } from "../ipc/bindings/MergeSummary";
+import { useEditor } from "./editor";
 import { useHosts } from "./hosts";
 import { useKeys } from "./keys";
 import { useSnippets } from "./snippets";
@@ -42,6 +43,7 @@ export async function onDataChanged(summary: MergeSummary) {
   useBackup.setState({ notice: { summary, at: Date.now() } });
   await Promise.all([
     useHosts.getState().load(),
+    useEditor.getState().load(true),
     useSnippets.getState().load(),
     useKeys.getState().load(),
     refreshAppearance(),

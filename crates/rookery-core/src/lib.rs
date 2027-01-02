@@ -133,7 +133,7 @@ impl Core {
         ));
         let sftp = Arc::new(sftp::Sftp::new(connections.clone(), db.clone(), vault.clone(), events.clone(), data_dir.join("cache")));
         let sync = Arc::new(sync::SyncEngine::new(db.clone(), vault.clone(), connections.clone(), sudo.clone(), events.clone()));
-        let backup = Arc::new(backup::Backup::new(db.clone(), vault.clone(), events.clone()));
+        let backup = Arc::new(backup::Backup::new(db.clone(), vault.clone(), events.clone(), data_dir.join("merge-recovery")));
         let sql = Arc::new(sql::SqlManager::new(db.clone(), vault.clone(), connections.clone(), events.clone()));
         let database_files = Arc::new(sql::backup::DatabaseFiles::new(sql.clone(), db.clone(), sftp.clone(), connections.clone(), events.clone(), data_dir.join("database-jobs")));
         // Local copies of edited files: never synced, never in backups (they may hold secrets).
@@ -368,6 +368,7 @@ impl Core {
         self.image_imports.begin_shutdown();
         self.sftp.stop_uploads();
         self.vault.lock().lock();
+        self.connections.clear_pending_keys();
         self.sudo.clear();
         // A cancelled import deletes the file it uploaded (SFTP / `rm`, no vault or sudo needed) over
         // its session, which is still open: wait for that before the connections close.
@@ -591,7 +592,7 @@ pub fn now_ms() -> i64 {
 mod tests {
     use super::*;
 
-    fn identity(name: &str) -> model::Identity {
+    pub(crate) fn identity(name: &str) -> model::Identity {
         model::Identity {
             id: String::new(),
             name: name.into(),

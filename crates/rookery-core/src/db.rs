@@ -267,7 +267,8 @@ impl Db {
         if g.id.is_empty() {
             g.id = new_id();
         }
-        g.updated_at = now_ms();
+        let _gate = self.gate.lock();
+        g.updated_at = self.next_record_version("groups", &g.id, now_ms())?;
         self.put_group(&g)?;
         Ok(g)
     }
@@ -386,8 +387,16 @@ impl Db {
 
     /// Write a host as is, keeping its timestamps (device sync / backup import).
     pub fn put_host(&self, h: &Host) -> Result<()> {
-        let c = self.connection();
-        c.execute(
+        let mut connection = self.connection();
+        let tx = connection.savepoint()?;
+        // An ID survives edits and sync, but a pin belongs to one destination.
+        tx.execute(
+            "DELETE FROM known_hosts WHERE host_id = ?1 AND EXISTS (
+                SELECT 1 FROM hosts WHERE id = ?1 AND (address <> ?2 OR port <> ?3 OR jump_host_id IS NOT ?4)
+            )",
+            params![h.id, h.address, h.port, h.jump_host_id],
+        )?;
+        tx.execute(
             "INSERT INTO hosts (id, group_id, name, address, port, env_label, tags_json, identity_id,
                                 jump_host_id, theme, start_view, start_folder, auto_reconnect, keepalive_s,
                                 log_session, refresh_json, sort, created_at, updated_at, terminal_mode, restore_terminals)
@@ -424,6 +433,7 @@ impl Db {
                 h.restore_terminals,
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -670,7 +680,7 @@ impl Db {
         Ok(())
     }
 
-    /// Write a trusted key as is (device sync). Its version is `first_seen` (when it was trusted).
+    /// Restore a previously verified local pin for the same destination.
     pub fn put_known_host(&self, k: &KnownHost) -> Result<()> {
         self.connection().execute(
             "INSERT INTO known_hosts (host_id, key_type, fingerprint, first_seen, last_seen)
@@ -803,7 +813,8 @@ impl Db {
         if s.created_at == 0 {
             s.created_at = now;
         }
-        s.updated_at = now;
+        let _gate = self.gate.lock();
+        s.updated_at = self.next_record_version("snippets", &s.id, now)?;
         self.put_snippet(&s)?;
         Ok(s)
     }
@@ -874,7 +885,8 @@ impl Db {
         self.connection().execute(
             "INSERT INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json,
-                updated_at = CASE WHEN value_json = excluded.value_json THEN updated_at ELSE excluded.updated_at END",
+                updated_at = CASE WHEN value_json = excluded.value_json THEN updated_at
+                    ELSE MAX(updated_at + 1, excluded.updated_at) END",
             params![key, json, now_ms()],
         )?;
         Ok(())
@@ -1001,21 +1013,28 @@ impl Db {
             local.join(",")
         );
         let v: Vec<i64> = c.query_row(&sql, [], |r| (0..7).map(|i| r.get::<_, i64>(i)).collect())?;
-        // An unrelated record with a newer version must not hide a credential change.
-        let mut credentials = DefaultHasher::new();
-        let mut query = c.prepare(
+        // An unrelated record with a newer version must not hide an edit or deletion.
+        let mut versions = DefaultHasher::new();
+        let mut query = c.prepare(&format!(
             "SELECT 0 AS kind, id, updated_at FROM identities
              UNION ALL SELECT 1, id, updated_at FROM db_connections
+             UNION ALL SELECT 2, id, updated_at FROM hosts
+             UNION ALL SELECT 3, id, updated_at FROM groups
+             UNION ALL SELECT 4, id, updated_at FROM snippets
+             UNION ALL SELECT 5, kind || ':' || id, deleted_at FROM tombstones
+             UNION ALL SELECT 6, key, updated_at FROM settings WHERE key NOT IN ({}) AND key NOT LIKE 'backup.%'
+             UNION ALL SELECT 7, host_id || ':' || fingerprint, first_seen FROM known_hosts
              ORDER BY kind, id",
-        )?;
+            local.join(",")
+        ))?;
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
-            row.get::<_, i64>(0)?.hash(&mut credentials);
-            row.get::<_, String>(1)?.hash(&mut credentials);
-            row.get::<_, i64>(2)?.hash(&mut credentials);
+            row.get::<_, i64>(0)?.hash(&mut versions);
+            row.get::<_, String>(1)?.hash(&mut versions);
+            row.get::<_, i64>(2)?.hash(&mut versions);
         }
         let mut revision: Vec<String> = v.iter().map(|x| x.to_string()).collect();
-        revision.push(credentials.finish().to_string());
+        revision.push(versions.finish().to_string());
         Ok(revision.join(":"))
     }
 
@@ -1482,7 +1501,7 @@ pub(crate) mod tests {
         assert_eq!(db.resolve_identity_id(&h).unwrap(), Some(ident.id));
     }
 
-    fn snippet(name: &str, alias: Option<&str>) -> Snippet {
+    pub(crate) fn snippet(name: &str, alias: Option<&str>) -> Snippet {
         Snippet {
             id: String::new(),
             name: name.into(),

@@ -133,12 +133,20 @@ async fn auth_succeeded(handle: &mut SshHandle, result: client::AuthResult) -> R
 // Connector: everything needed to open a fresh session for a host
 // ---------------------------------------------------------------------------
 
+struct PendingHostKey {
+    address: String,
+    port: u16,
+    previous: Option<String>,
+    key_type: String,
+    fingerprint: String,
+}
+
 #[derive(Clone)]
 struct Connector {
     db: Arc<Db>,
     vault: Arc<Mutex<Vault>>,
     /// Host keys seen on a failed connect, waiting for the user to trust them.
-    pending_keys: Arc<Mutex<HashMap<String, (String, String)>>>,
+    pending_keys: Arc<Mutex<HashMap<String, PendingHostKey>>>,
 }
 
 impl Connector {
@@ -163,6 +171,12 @@ impl Connector {
         }
         if group_id.is_some() { return Err(Error::Other("Group ancestry is cyclic or too deep; check the configured route".into())); }
         Ok(())
+    }
+
+    fn remember_key(&self, host: &Host, previous: Option<String>, key_type: String, fingerprint: String) {
+        self.pending_keys.lock().insert(host.id.clone(), PendingHostKey {
+            address: host.address.clone(), port: host.port, previous, key_type, fingerprint,
+        });
     }
 
     async fn open(&self, host: &Host, known: Option<crate::model::KnownHost>) -> Result<(SshHandle, u32)> {
@@ -194,11 +208,11 @@ impl Connector {
                 if let Some((kt, fp)) = observed.lock().clone() {
                     match &known {
                         None => {
-                            self.pending_keys.lock().insert(host.id.clone(), (kt, fp.clone()));
+                            self.remember_key(host, None, kt, fp.clone());
                             return Err(Error::UnknownHostKey { host: host.name.clone(), fingerprint: fp });
                         }
                         Some(k) if k.fingerprint != fp => {
-                            self.pending_keys.lock().insert(host.id.clone(), (kt, fp.clone()));
+                            self.remember_key(host, Some(k.fingerprint.clone()), kt, fp.clone());
                             return Err(Error::HostKeyChanged {
                                 host: host.name.clone(),
                                 expected: k.fingerprint.clone(),
@@ -696,15 +710,29 @@ impl ConnectionManager {
 
     /// Store the host key seen on the last failed connect, if it matches what the user approved.
     pub fn trust_pending_key(&self, host_id: &str, fingerprint: &str) -> Result<()> {
-        let pending = self.connector.pending_keys.lock().get(host_id).cloned();
-        match pending {
-            Some((kt, fp)) if fp == fingerprint => {
-                self.connector.db.trust_host_key(host_id, &kt, &fp)?;
-                self.connector.pending_keys.lock().remove(host_id);
-                Ok(())
-            }
-            _ => Err(Error::Other("no matching host key waiting for approval; connect again".into())),
+        let vault = self.connector.vault.lock();
+        if !vault.is_unlocked() {
+            return Err(Error::VaultLocked);
         }
+        let stale = || Error::Other("No matching host key waiting for approval. Connect again.".into());
+        let mut pending = self.connector.pending_keys.lock();
+        let key = pending.get(host_id).filter(|key| key.fingerprint == fingerprint).ok_or_else(stale)?;
+        let db = &self.connector.db;
+        db.atomic(|| {
+            let host = db.get_host(host_id)?;
+            Connector::check_route(db, &host)?;
+            if host.address != key.address || host.port != key.port
+                || db.get_known_host(host_id)?.map(|pin| pin.fingerprint) != key.previous {
+                return Err(stale());
+            }
+            db.trust_host_key(host_id, &key.key_type, &key.fingerprint)
+        })?;
+        pending.remove(host_id);
+        Ok(())
+    }
+
+    pub(crate) fn clear_pending_keys(&self) {
+        self.connector.pending_keys.lock().clear();
     }
 
     /// A session is open right now (a server tab or another user of it holds a lease).
@@ -1146,6 +1174,19 @@ async fn exec_bounded(handle: &SshHandle, cmd: &str, input: Option<Vec<u8>>, tim
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_approval_cannot_follow_a_changed_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(tmp.path()).unwrap();
+        core.vault.lock().create("master password").unwrap();
+        let mut host = core.db.save_host(crate::db::tests::host("test", None)).unwrap();
+        core.connections.connector.remember_key(&host, None, "ssh-ed25519".into(), "observed".into());
+        host.port = 2222;
+        core.db.save_host(host.clone()).unwrap();
+        assert!(core.connections.trust_pending_key(&host.id, "observed").is_err());
+        assert!(core.db.get_known_host(&host.id).unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn explicit_reauthentication_disconnect_reasons_are_denials() {

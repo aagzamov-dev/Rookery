@@ -1459,8 +1459,12 @@ async fn shared_upload_lease_retries_refusal_but_stops_on_a_changed_host_key() {
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let mut host = core.db.get_host(&id).unwrap();
+    let pin = core.db.get_known_host(&id).unwrap().unwrap();
     host.port = socket.local_addr().unwrap().port();
     core.db.save_host(host).unwrap();
+    // Changing the endpoint clears trust. Seed the expected key for this test listener.
+    assert!(core.db.get_known_host(&id).unwrap().is_none());
+    core.db.trust_host_key(&id, &pin.key_type, &pin.fingerprint).unwrap();
     let destination = crate::sftp::UploadDestination::capture(&core.db, &id).unwrap();
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let mut socket = Some(socket);

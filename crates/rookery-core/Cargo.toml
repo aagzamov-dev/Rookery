@@ -43,6 +43,7 @@ tokio-postgres-rustls = { version = "0.14", default-features = false, features =
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8"
 url = "2"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
 percent-encoding = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 mysql_async = { version = "0.37", default-features = false, features = ["default-rustls-ring"] }

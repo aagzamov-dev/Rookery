@@ -11,7 +11,7 @@
 //! authenticated as AAD. Key = Argon2id(sync password, salt), cached in memory per salt, so
 //! only the first sync after unlocking pays for the key derivation.
 //!
-//! Merge: per item, newest version wins; deletions travel as tombstones.
+//! Profile records and settings use version history. SSH trust stays local. Deletions travel as tombstones.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -37,6 +37,12 @@ use crate::db::Db;
 use crate::model::*;
 use crate::vault::Vault;
 use crate::{new_id, now_ms, CoreEvent, Error, Result};
+
+mod drive;
+mod history;
+use history::History;
+const RECOVERY_KEY: &str = "backup:local-recovery";
+const RECOVERY_DEVICE: &str = "local-recovery";
 
 const MAGIC: &[u8] = b"RKRYBK1\n";
 pub const EXTENSION: &str = "rookerybackup";
@@ -90,15 +96,25 @@ pub struct DbConnRecord {
 pub struct Payload {
     pub format: String,
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drive_device_name: Option<String>,
     #[serde(default)]
     pub groups: Vec<Group>,
     #[serde(default)]
     pub hosts: Vec<Host>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub server_versions: BTreeMap<String, history::Version>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub item_versions: BTreeMap<String, history::Version>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery_conflicts: Option<serde_json::Value>,
     #[serde(default)]
     pub identities: Vec<IdentityRecord>,
     #[serde(default)]
     pub snippets: Vec<Snippet>,
-    #[serde(default)]
+    // Older clients install known_hosts without confirmation. Only read that
+    // legacy name, never publish new fingerprints under it.
+    #[serde(default, rename = "host_key_references", alias = "known_hosts")]
     pub known_hosts: Vec<KnownHost>,
     #[serde(default)]
     pub settings: Vec<SettingRecord>,
@@ -113,6 +129,11 @@ pub struct Payload {
 pub fn collect(db: &Db, vault: &Vault) -> Result<Payload> {
     // Another instance must not change credential metadata while we read the vault.
     let _vault_file = vault.lock_current_file()?;
+    collect_locked(db, vault)
+}
+
+// The credential transaction already holds the exclusive vault file lock.
+fn collect_locked(db: &Db, vault: &Vault) -> Result<Payload> {
     let mut secrets: HashMap<String, BTreeMap<String, String>> = HashMap::new();
     for (id, value) in vault.secrets_with_prefix("identity:")? {
         // identity:<uuid>:<kind>
@@ -131,6 +152,10 @@ pub fn collect(db: &Db, vault: &Vault) -> Result<Payload> {
     Ok(Payload {
         format: FORMAT.into(),
         version: 1,
+        item_versions: Default::default(),
+        server_versions: Default::default(),
+        drive_device_name: None,
+        recovery_conflicts: None,
         db_connections: db
             .list_db_connections()?
             .into_iter()
@@ -153,7 +178,7 @@ pub fn collect(db: &Db, vault: &Vault) -> Result<Payload> {
         snippets: db.list_snippets()?,
         known_hosts: db.list_known_hosts()?,
         settings: db.list_synced_settings()?,
-        tombstones: db.list_tombstones()?,
+        tombstones: db.list_tombstones()?.into_iter().filter(|t| t.kind != "known_host").collect(),
     })
 }
 
@@ -304,19 +329,10 @@ pub fn merge(db: &Db, remote: &Payload) -> Result<(MergeSummary, Vec<SecretOp>)>
         }
     }
 
-    // Trusted host keys (version = when it was trusted).
-    let local_known: HashMap<String, i64> = db.list_known_hosts()?.into_iter().map(|k| (k.host_id, k.first_seen)).collect();
-    for k in &remote.known_hosts {
-        if decide("known_host", &k.host_id, k.first_seen, local_known.get(&k.host_id).copied()).is_some() {
-            db.put_known_host(k)?;
-            db.clear_tombstone("known_host", &k.host_id)?;
-        }
-    }
-
     // Settings (shortcuts, themes, terminal prefs, dashboard defaults…).
     let local_settings: HashMap<String, i64> = db.list_synced_settings()?.into_iter().map(|s| (s.key, s.updated_at)).collect();
     for s in &remote.settings {
-        if local_settings.get(&s.key).map(|l| s.updated_at > *l).unwrap_or(true) {
+        if !crate::db::is_local_setting(&s.key) && local_settings.get(&s.key).map(|l| s.updated_at > *l).unwrap_or(true) {
             db.put_setting(s)?;
             sum.updated += 1;
         }
@@ -330,7 +346,6 @@ pub fn merge(db: &Db, remote: &Payload) -> Result<(MergeSummary, Vec<SecretOp>)>
         .chain(db.list_hosts()?.into_iter().map(|h| (("host", h.id), h.updated_at)))
         .chain(db.list_identities()?.into_iter().map(|i| (("identity", i.id), i.updated_at)))
         .chain(db.list_snippets()?.into_iter().map(|s| (("snippet", s.id), s.updated_at)))
-        .chain(db.list_known_hosts()?.into_iter().map(|k| (("known_host", k.host_id), k.first_seen)))
         .chain(db.list_db_connections()?.into_iter().map(|c| (("db_connection", c.id), c.updated_at)))
         .collect();
     for t in &remote.tombstones {
@@ -339,7 +354,6 @@ pub fn merge(db: &Db, remote: &Payload) -> Result<(MergeSummary, Vec<SecretOp>)>
             "host" => "host",
             "identity" => "identity",
             "snippet" => "snippet",
-            "known_host" => "known_host",
             "db_connection" => "db_connection",
             _ => continue,
         };
@@ -353,15 +367,53 @@ pub fn merge(db: &Db, remote: &Payload) -> Result<(MergeSummary, Vec<SecretOp>)>
                 if kind == "db_connection" {
                     ops.push(SecretOp::DbDelete { conn_id: t.id.clone() });
                 }
-                if kind != "known_host" {
-                    sum.deleted += 1;
-                }
+                sum.deleted += 1;
             }
             None => db.apply_delete(t)?, // just remember it
         }
     }
 
     Ok((sum, ops))
+}
+
+// Backup files can describe what another device saw. Only an explicit SSH
+// approval on this device may establish trust, even during a full restore.
+fn reconcile_host_keys(
+    db: &Db,
+    before: &Payload,
+    incoming: &[KnownHost],
+    destinations: &HashMap<String, (String, u16, Option<String>)>,
+    replace: bool,
+    sum: &mut MergeSummary,
+) -> Result<()> {
+    if incoming.is_empty() && !replace {
+        return Ok(());
+    }
+    let hosts: HashMap<_, _> = db.list_hosts()?.into_iter().map(|h| (h.id.clone(), h)).collect();
+    if replace {
+        let original: HashMap<_, _> = before.hosts.iter().map(|h| (&h.id, h)).collect();
+        for key in &before.known_hosts {
+            let (Some(old), Some(new)) = (original.get(&key.host_id), hosts.get(&key.host_id)) else { continue };
+            if old.address == new.address && old.port == new.port && old.jump_host_id == new.jump_host_id {
+                db.put_known_host(key)?;
+            }
+        }
+    }
+    let pins: HashMap<_, _> = db.list_known_hosts()?.into_iter().map(|k| (k.host_id.clone(), k)).collect();
+    for key in incoming {
+        let Some(host) = hosts.get(&key.host_id) else { continue };
+        let Some((address, port, jump)) = destinations.get(&key.host_id) else { continue };
+        if host.address != *address || host.port != *port || host.jump_host_id != *jump {
+            continue;
+        }
+        let message = match pins.get(&key.host_id) {
+            Some(pin) if pin.fingerprint == key.fingerprint && pin.key_type == key.key_type => continue,
+            Some(_) => "Kept the trusted key on this device.",
+            None => "Verify the live fingerprint before trusting this server.",
+        };
+        sum.notes.push(format!("{} — backup reports SSH fingerprint {}. {message}", host.name, key.fingerprint));
+    }
+    Ok(())
 }
 
 pub fn apply_secret_ops(vault: &mut Vault, ops: Vec<SecretOp>) -> Result<()> {
@@ -382,6 +434,14 @@ pub fn apply_secret_ops(vault: &mut Vault, ops: Vec<SecretOp>) -> Result<()> {
 }
 
 // --------------------------------------------------------------- file crypto
+
+fn recovery_key(secret: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let mut key = Zeroizing::new([0; 32]);
+    if B64.decode_slice(secret, key.as_mut()).map_err(|_| Error::Crypto)? != 32 {
+        return Err(Error::Crypto);
+    }
+    Ok(key)
+}
 
 fn derive(password: &str, salt: &[u8], k: Kdf) -> Result<Zeroizing<[u8; 32]>> {
     let params = Params::new(k.m_kib, k.t, k.p, Some(32)).map_err(|_| Error::Crypto)?;
@@ -585,6 +645,8 @@ struct SeenPeer {
 }
 
 pub struct Backup {
+    drive: drive::Drive,
+    recovery_dir: PathBuf,
     db: Arc<Db>,
     vault: Arc<Mutex<Vault>>,
     events: broadcast::Sender<CoreEvent>,
@@ -595,8 +657,10 @@ pub struct Backup {
 }
 
 impl Backup {
-    pub fn new(db: Arc<Db>, vault: Arc<Mutex<Vault>>, events: broadcast::Sender<CoreEvent>) -> Self {
+    pub fn new(db: Arc<Db>, vault: Arc<Mutex<Vault>>, events: broadcast::Sender<CoreEvent>, recovery_dir: PathBuf) -> Self {
         Self {
+            drive: drive::Drive::default(),
+            recovery_dir,
             db,
             vault,
             events,
@@ -640,9 +704,14 @@ impl Backup {
 
     pub fn status(&self) -> Result<BackupStatus> {
         let config = self.config()?;
-        let has_password = self.vault.lock().has(PASSWORD_SECRET);
+        let vault = self.vault.lock();
+        let drive = self.drive.status(&vault, &self.db)?;
+        let has_password = vault.has(PASSWORD_SECRET);
+        let conflicts = if vault.is_unlocked() { History::status(&self.db, &vault, &config.device_id)? } else { vec![] };
+        drop(vault);
         let st = self.state.lock();
         Ok(BackupStatus {
+            drive,
             config,
             has_password,
             syncing: self.syncing.load(Ordering::SeqCst),
@@ -650,6 +719,7 @@ impl Backup {
             last_error: st.last_error.clone(),
             last_summary: st.last_summary.clone(),
             peers: st.peers.clone(),
+            conflicts,
         })
     }
 
@@ -661,10 +731,12 @@ impl Backup {
 
     /// Set the sync password (same on every device). Stored in this device's vault.
     pub fn set_password(&self, password: &str) -> Result<()> {
+        let _drive = self.drive.sync_guard()?;
         if password.chars().count() < 8 {
             return Err(Error::Other("use at least 8 characters".into()));
         }
         self.vault.lock().set(PASSWORD_SECRET, password)?;
+        self.drive.invalidate();
         self.db.set_setting(SALT_KEY, &B64.encode(random::<16>()))?;
         self.keys.lock().clear();
         {
@@ -678,6 +750,7 @@ impl Backup {
 
     /// Forget derived keys (app locked).
     pub fn lock(&self) {
+        self.drive.cancel();
         self.keys.lock().clear();
     }
 
@@ -720,16 +793,24 @@ impl Backup {
     }
 
     fn encrypt_payload(&self, password: Option<&str>) -> Result<Vec<u8>> {
-        let payload = {
-            let v = self.vault.lock();
-            if !v.is_unlocked() {
-                return Err(Error::VaultLocked);
-            }
-            collect(&self.db, &v)?
-        };
+        self.encrypt_for(password, false)
+    }
+
+    fn encrypt_for(&self, password: Option<&str>, drive: bool) -> Result<Vec<u8>> {
+        let mut payload = crate::update_credentials(&self.db, &self.vault, |vault| {
+            let mut payload = collect_locked(&self.db, vault)?;
+            let mut history = History::load(&self.db, vault)?;
+            history.observe(&mut payload, &self.config()?.device_id)?;
+            history.save(&self.db, vault)?;
+            Ok(payload)
+        })?;
+        let mut cfg = self.config()?;
+        if drive {
+            // The standard portable header is readable. Keep names inside Drive ciphertext.
+            payload.drive_device_name = Some(std::mem::replace(&mut cfg.device_name, "Drive device".into()));
+        }
         let plain = Zeroizing::new(serde_json::to_vec(&payload)?);
         check_file_size(plain.len() as u64)?;
-        let cfg = self.config()?;
         let salt = match password {
             Some(_) => B64.encode(random::<16>()),
             None => self.own_salt()?,
@@ -740,21 +821,102 @@ impl Backup {
 
     fn decrypt(&self, bytes: &[u8], password: Option<&str>) -> Result<(Header, Payload)> {
         let (header, header_bytes, ct) = split_file(bytes)?;
-        let key = self.key_for(password, &header.salt, header.kdf)?;
-        let payload = open_file(&header, header_bytes, ct, &key)?;
+        let key = if header.device_id == RECOVERY_DEVICE {
+            let secret = self.vault.lock().get(RECOVERY_KEY)?.ok_or(Error::WrongPassword)?;
+            recovery_key(&secret)?
+        } else {
+            self.key_for(password, &header.salt, header.kdf)?
+        };
+        let mut payload = open_file(&header, header_bytes, ct, &key)?;
+        if header.device_id != RECOVERY_DEVICE {
+            payload.recovery_conflicts = None;
+        }
         Ok((header, payload))
     }
 
-    fn apply(&self, payload: &Payload) -> Result<MergeSummary> {
-        let sum = crate::update_credentials(&self.db, &self.vault, |vault| {
-            let (sum, ops) = merge(&self.db, payload)?;
+    fn snapshot(&self, before: &Payload, vault: &mut Vault) -> Result<()> {
+        let secret = match vault.get(RECOVERY_KEY)? {
+            Some(key) => key,
+            None => {
+                let key = Zeroizing::new(B64.encode(random::<32>()));
+                vault.set(RECOVERY_KEY, &key)?;
+                key
+            }
+        };
+        let plain = Zeroizing::new(serde_json::to_vec(before)?);
+        let bytes = seal_file(&plain, &*recovery_key(&secret)?, &B64.encode(random::<16>()), RECOVERY_DEVICE, "Local recovery")?;
+        std::fs::create_dir_all(&self.recovery_dir)?;
+        let path = self.recovery_dir.join(format!("before-{}-{}.{EXTENSION}", now_ms(), new_id()));
+        write_atomic(&path, &bytes, None)
+    }
+
+    fn apply(&self, mut payload: Payload, source: &str, mode: ImportMode) -> Result<MergeSummary> {
+        let device = self.config()?.device_id;
+        let (sum, changed_history) = crate::update_credentials(&self.db, &self.vault, |vault| {
+            let mut before = collect_locked(&self.db, vault)?;
+            let mut history = History::load(&self.db, vault)?;
+            history.observe(&mut before, &device)?;
+            before.recovery_conflicts = history.pending()?;
+            // prepare() keeps only the host rows to write. Remember which
+            // destination each fingerprint described before merging edits.
+            let destinations: HashMap<_, _> = payload.hosts.iter()
+                .map(|h| (h.id.clone(), (h.address.clone(), h.port, h.jump_host_id.clone())))
+                .collect();
+            let mut conflicts = MergeSummary::default();
+            if mode == ImportMode::Replace {
+                history.replace(&payload)?;
+                if let Some(conflicts) = payload.recovery_conflicts.take() {
+                    history.restore_pending(conflicts)?;
+                }
+                self.db.wipe_synced()?;
+                vault.delete_prefix("identity:")?;
+                vault.delete_prefix("dbconn:")?;
+            } else {
+                history.prepare(&mut payload, source, &mut conflicts)?;
+            }
+            let (mut sum, ops) = merge(&self.db, &payload)?;
             apply_secret_ops(vault, ops)?;
-            Ok(sum)
+            reconcile_host_keys(&self.db, &before, &payload.known_hosts, &destinations, mode == ImportMode::Replace, &mut sum)?;
+            sum.notes.extend(conflicts.notes);
+            if mode == ImportMode::Replace || sum.changed() || before.recovery_conflicts != history.pending()?
+                || serde_json::to_value(&before.known_hosts)? != serde_json::to_value(self.db.list_known_hosts()?)? {
+                self.snapshot(&before, vault)?;
+            }
+            let changed_history = history.versions_changed(&before);
+            history.save(&self.db, vault)?;
+            Ok((sum, changed_history))
         })?;
-        if sum.changed() || !sum.notes.is_empty() {
+        if changed_history || mode == ImportMode::Replace {
+            self.drive.history_changed();
+            self.state.lock().pushed = None;
+        }
+        if sum.changed() || !sum.notes.is_empty() || mode == ImportMode::Replace {
             let _ = self.events.send(CoreEvent::DataChanged { summary: sum.clone() });
         }
         Ok(sum)
+    }
+
+    pub fn resolve_conflict(&self, token: &str, use_incoming: bool) -> Result<BackupStatus> {
+        let device = self.config()?.device_id;
+        let summary = crate::update_credentials(&self.db, &self.vault, |vault| {
+            let mut before = collect_locked(&self.db, vault)?;
+            let mut history = History::load(&self.db, vault)?;
+            history.observe(&mut before, &device)?;
+            before.recovery_conflicts = history.pending()?;
+            let summary = history.resolve(&self.db, vault, &device, token, use_incoming)?;
+            self.snapshot(&before, vault)?;
+            history.save(&self.db, vault)?;
+            Ok(summary)
+        })?;
+        {
+            let mut state = self.state.lock();
+            state.pushed = None;
+            state.last_summary = None;
+        }
+        self.drive.history_changed();
+        let _ = self.events.send(CoreEvent::DataChanged { summary });
+        self.emit_status();
+        self.status()
     }
 
     // ----------------------------------------------------------- backup files
@@ -780,22 +942,14 @@ impl Backup {
     }
 
     pub fn import_file(&self, path: &Path, password: Option<&str>, mode: ImportMode) -> Result<MergeSummary> {
-        let (_, payload) = self.decrypt(&read_limited(path)?, password)?;
-        if payload.format != FORMAT {
-            return Err(Error::Other("not a Rookery data file".into()));
+        let (header, payload) = self.decrypt(&read_limited(path)?, password)?;
+        let sum = self.apply(payload, &header.device_name, mode)?;
+        {
+            let mut state = self.state.lock();
+            state.pushed = None;
+            state.seen.clear();
         }
-        let sum = crate::update_credentials(&self.db, &self.vault, |vault| {
-            if mode == ImportMode::Replace {
-                self.db.wipe_synced()?;
-                vault.delete_prefix("identity:")?;
-                vault.delete_prefix("dbconn:")?;
-            }
-            let (sum, ops) = merge(&self.db, &payload)?;
-            apply_secret_ops(vault, ops)?;
-            Ok(sum)
-        })?;
-        let _ = self.events.send(CoreEvent::DataChanged { summary: sum.clone() });
-        self.state.lock().pushed = None; // our sync file should reflect the import
+        self.emit_status();
         Ok(sum)
     }
 
@@ -870,7 +1024,7 @@ impl Backup {
             }
             let Ok(bytes) = read_limited_file(file) else { continue };
             let Ok((header, _, _)) = split_file(&bytes) else { continue };
-            if header.device_id == cfg.device_id {
+            if header.device_id == cfg.device_id || header.device_id == RECOVERY_DEVICE {
                 // Renamed exports and cloud conflict copies can carry our device ID.
                 continue;
             }
@@ -884,7 +1038,7 @@ impl Backup {
             };
             if !unchanged {
                 match self.decrypt(&bytes, None) {
-                    Ok((_, payload)) => match self.apply(&payload) {
+                    Ok((_, payload)) => match self.apply(payload, &header.device_name, ImportMode::Merge) {
                         Ok(sum) => {
                             merged_any = true;
                             total.added += sum.added;
@@ -981,6 +1135,10 @@ mod tests {
         Payload {
             format: FORMAT.into(),
             version: 1,
+            item_versions: Default::default(),
+            server_versions: Default::default(),
+            drive_device_name: None,
+            recovery_conflicts: None,
             groups: db.list_groups().unwrap(),
             hosts: db.list_hosts().unwrap(),
             identities: vec![],
@@ -1192,6 +1350,551 @@ mod tests {
         laptop.backup.sync_now(false).await.unwrap();
         assert!(laptop.db.get_identity(&login.id).is_err());
         assert!(!laptop.vault.lock().has(&login.secret_id("password")));
+    }
+
+    #[test]
+    fn independent_terminal_preferences_merge_without_reviving_removed_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = crate::Core::init(tmp.path().join("A")).unwrap();
+        let b = crate::Core::init(tmp.path().join("B")).unwrap();
+        for core in [&a, &b] {
+            core.vault.lock().create("master password").unwrap();
+        }
+        let path = tmp.path().join("prefs.rookerybackup");
+        let password = Some("backup password");
+        let key = "ui.terminal";
+        a.db.set_setting(key, &serde_json::json!({"theme":"blue","fontSize":12,"cursorBlink":true})).unwrap();
+        a.backup.export_file(&path, password).unwrap();
+        b.backup.import_file(&path, password, ImportMode::Merge).unwrap();
+        a.db.set_setting(key, &serde_json::json!({"theme":"red","fontSize":12})).unwrap();
+        b.db.set_setting(key, &serde_json::json!({"theme":"blue","fontSize":16,"cursorBlink":true,"cursorStyle":"bar"})).unwrap();
+        a.backup.export_file(&path, password).unwrap();
+        b.backup.import_file(&path, password, ImportMode::Merge).unwrap();
+        b.backup.export_file(&path, password).unwrap();
+        a.backup.import_file(&path, password, ImportMode::Merge).unwrap();
+        for core in [&a, &b] {
+            assert!(core.backup.status().unwrap().conflicts.is_empty());
+            assert_eq!(core.db.get_setting::<serde_json::Value>(key).unwrap().unwrap(),
+                serde_json::json!({"theme":"red","fontSize":16,"cursorStyle":"bar"}));
+        }
+    }
+
+    #[test]
+    fn settings_conflicts_survive_restart_and_keep_private_settings_local() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(tmp.path()).unwrap();
+        core.vault.lock().create("master password").unwrap();
+        core.db.set_setting("ui.terminal", &"local").unwrap();
+        core.db.set_setting("ui.session", &"device only").unwrap();
+        let mut peer = Payload {format: FORMAT.into(), version:1, ..Default::default()};
+        for key in ["ui.terminal","ui.session","backup.config","ui.keybindings"] {
+            peer.settings.push(SettingRecord {key:key.into(),value:"incoming".into(),updated_at:now_ms()+100000});
+        }
+        core.backup.apply(peer.clone(), "Other", ImportMode::Merge).unwrap();
+        assert_eq!(core.db.get_setting::<String>("ui.terminal").unwrap().unwrap(), "local");
+        assert_eq!(core.db.get_setting::<String>("ui.session").unwrap().unwrap(), "device only");
+        assert_eq!(core.db.get_setting::<String>("ui.keybindings").unwrap().unwrap(), "incoming");
+        let status=core.backup.status().unwrap();
+        assert_eq!(status.conflicts.len(),1);
+        drop(core);
+        let core=crate::Core::init(tmp.path()).unwrap();
+        core.vault.lock().unlock_master("master password").unwrap();
+        core.backup.resolve_conflict(&status.conflicts[0].token,true).unwrap();
+        assert_eq!(core.db.get_setting::<String>("ui.terminal").unwrap().unwrap(),"incoming");
+        core.backup.apply(peer,"Other",ImportMode::Merge).unwrap();
+        assert!(core.backup.status().unwrap().conflicts.is_empty());
+    }
+
+    #[test]
+    fn old_host_keys_are_advisory_and_new_exports_do_not_grant_legacy_trust() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(tmp.path()).unwrap();
+        core.vault.lock().create("master password").unwrap();
+        let h = host("web", "Web", 1);
+        core.db.put_host(&h).unwrap();
+        core.db.trust_host_key("web", "ssh-ed25519", "original").unwrap();
+        let exported = serde_json::to_value(collect(&core.db, &core.vault.lock()).unwrap()).unwrap();
+        assert!(exported.get("known_hosts").is_none());
+        assert_eq!(exported["host_key_references"][0]["fingerprint"], "original");
+        let legacy: Payload = serde_json::from_value(serde_json::json!({
+            "format": FORMAT, "version": 1, "hosts": [h],
+            "known_hosts": [{"host_id":"web","key_type":"ssh-ed25519","fingerprint":"foreign","first_seen":i64::MAX,"last_seen":1}],
+            "tombstones": [{"kind":"known_host","id":"web","deleted_at":i64::MAX}]
+        })).unwrap();
+        core.backup.apply(legacy.clone(), "Old", ImportMode::Merge).unwrap();
+        assert_eq!(core.db.get_known_host("web").unwrap().unwrap().fingerprint,"original");
+        core.db.forget_host_key("web").unwrap();
+        core.backup.apply(legacy, "Old", ImportMode::Replace).unwrap();
+        assert!(core.db.get_known_host("web").unwrap().is_none());
+    }
+
+    #[test]
+    fn resolved_preference_reset_survives_an_older_branch_with_an_independent_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = crate::Core::init(tmp.path().join("A")).unwrap();
+        let b = crate::Core::init(tmp.path().join("B")).unwrap();
+        for core in [&a, &b] { core.vault.lock().create("master password").unwrap(); }
+        let path = tmp.path().join("prefs.rookerybackup");
+        let password = Some("backup password");
+        let key = "ui.terminal";
+        a.db.set_setting(key, &serde_json::json!({"theme":"blue","fontSize":12})).unwrap();
+        a.backup.export_file(&path,password).unwrap();
+        b.backup.import_file(&path,password,ImportMode::Merge).unwrap();
+        b.db.set_setting(key, &serde_json::json!({"theme":"red","fontSize":12})).unwrap();
+        a.db.set_setting(key, &serde_json::json!({"fontSize":12})).unwrap();
+        b.backup.export_file(&path,password).unwrap();
+        a.backup.import_file(&path,password,ImportMode::Merge).unwrap();
+        let conflict = &a.backup.status().unwrap().conflicts[0];
+        a.backup.resolve_conflict(&conflict.token,false).unwrap();
+        b.db.set_setting(key, &serde_json::json!({"theme":"red","fontSize":18})).unwrap();
+        b.backup.export_file(&path,password).unwrap();
+        a.backup.import_file(&path,password,ImportMode::Merge).unwrap();
+        assert!(a.backup.status().unwrap().conflicts.is_empty());
+        assert_eq!(a.db.get_setting::<serde_json::Value>(key).unwrap().unwrap(),serde_json::json!({"fontSize":18}));
+    }
+
+    #[test]
+    fn drive_starts_disconnected_even_with_automatic_folder_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(tmp.path()).unwrap();
+        core.vault.lock().create("master password").unwrap();
+        let status = core.backup.set_config(Some(tmp.path().to_string_lossy().into()), true, "Office".into()).unwrap();
+        let json = serde_json::to_value(status).unwrap();
+        assert_eq!(json["config"]["auto"], true);
+        assert_eq!(json["drive"]["connected"], false);
+        assert_eq!(json["drive"]["auto"], false);
+    }
+
+    #[test]
+    fn backups_never_grant_or_replace_ssh_trust() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = crate::Core::init(tmp.path().join("A")).unwrap();
+        let b = crate::Core::init(tmp.path().join("B")).unwrap();
+        for core in [&a, &b] {
+            core.vault.lock().create("master password").unwrap();
+        }
+        let path = tmp.path().join("manual.rookerybackup");
+        let password = Some("backup password");
+        let mut h = host("web", "Web", 10);
+        a.db.put_host(&h).unwrap();
+        a.db.trust_host_key("web", "ssh-ed25519", "peer-key").unwrap();
+        a.backup.export_file(&path, password).unwrap();
+        b.backup.import_file(&path, password, ImportMode::Merge).unwrap();
+        assert!(b.db.get_known_host("web").unwrap().is_none());
+        b.db.put_known_host(&KnownHost {
+            host_id: "web".into(), key_type: "ssh-ed25519".into(),
+            fingerprint: "local-key".into(), first_seen: 1, last_seen: 1,
+        }).unwrap();
+        for mode in [ImportMode::Merge, ImportMode::Replace] {
+            let sum = b.backup.import_file(&path, password, mode).unwrap();
+            assert_eq!(b.db.get_known_host("web").unwrap().unwrap().fingerprint, "local-key");
+            assert!(sum.notes.iter().any(|note| note.contains("peer-key")));
+        }
+        a.db.forget_host_key("web").unwrap();
+        a.backup.export_file(&path, password).unwrap();
+        b.backup.import_file(&path, password, ImportMode::Merge).unwrap();
+        assert_eq!(b.db.get_known_host("web").unwrap().unwrap().fingerprint, "local-key");
+        h.port = 2222;
+        a.db.save_host(h).unwrap();
+        a.db.trust_host_key("web", "ssh-ed25519", "other-key").unwrap();
+        a.backup.export_file(&path, password).unwrap();
+        let mut local = b.db.get_host("web").unwrap();
+        local.port = 2200;
+        b.db.save_host(local).unwrap();
+        let sum = b.backup.import_file(&path, password, ImportMode::Merge).unwrap();
+        assert_eq!(b.db.get_host("web").unwrap().port, 2200);
+        assert!(!sum.notes.iter().any(|note| note.contains("other-key")));
+        b.backup.import_file(&path, password, ImportMode::Replace).unwrap();
+        assert!(b.db.get_known_host("web").unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn offline_settings_and_trust_are_safe_on_replay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let device = |name: &str| {
+            let core = crate::Core::init(tmp.path().join(name)).unwrap();
+            core.vault.lock().create("master password").unwrap();
+            core.backup.set_password("same sync password").unwrap();
+            core.backup.set_config(Some(shared.to_string_lossy().into()), true, name.into()).unwrap();
+            core
+        };
+        let a = device("A");
+        let b = device("B");
+        a.db.put_host(&host("web","Web",10)).unwrap();
+        a.db.set_setting("ui.terminal", &"base").unwrap();
+        a.db.set_setting("ui.session", &"private").unwrap();
+        a.db.put_setting(&SettingRecord {key:"future".into(), value:true.into(), updated_at:now_ms()+999999}).unwrap();
+        a.backup.sync_now(false).await.unwrap();
+        b.backup.sync_now(false).await.unwrap();
+        assert!(b.db.get_setting::<String>("ui.session").unwrap().is_none());
+        b.db.trust_host_key("web","ssh-ed25519","local").unwrap();
+        a.db.put_known_host(&KnownHost {
+            host_id:"web".into(),key_type:"ssh-ed25519".into(),fingerprint:"remote".into(),
+            first_seen:now_ms()+90000,last_seen:now_ms()+90000,
+        }).unwrap();
+        a.db.set_setting("ui.terminal", &"mac").unwrap();
+        b.db.set_setting("ui.terminal", &"office").unwrap();
+        b.db.set_setting("ui.keybindings", &serde_json::json!({"action":"F5"})).unwrap();
+        a.backup.sync_now(false).await.unwrap();
+        let status=b.backup.sync_now(false).await.unwrap();
+        assert_eq!(b.db.get_known_host("web").unwrap().unwrap().fingerprint,"local");
+        assert_eq!(status.conflicts.len(),1);
+        assert!(status.conflicts[0].name.contains("ui.terminal"));
+        assert_eq!(b.db.get_setting::<String>("ui.terminal").unwrap().unwrap(),"office");
+        b.backup.resolve_conflict(&status.conflicts[0].token,false).unwrap();
+        b.backup.sync_now(false).await.unwrap();
+        a.backup.sync_now(false).await.unwrap();
+        assert_eq!(a.db.get_setting::<String>("ui.terminal").unwrap().unwrap(),"office");
+        assert_eq!(a.db.get_setting::<serde_json::Value>("ui.keybindings").unwrap().unwrap()["action"],"F5");
+        b.db.forget_host_key("web").unwrap();
+        a.backup.sync_now(true).await.unwrap();
+        b.backup.sync_now(false).await.unwrap();
+        assert!(b.db.get_known_host("web").unwrap().is_none());
+        assert_eq!(a.db.get_known_host("web").unwrap().unwrap().fingerprint,"remote");
+    }
+
+    #[test]
+    fn recovery_restores_pending_secrets_and_rejects_stale_choices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = crate::Core::init(tmp.path().join("A")).unwrap();
+        let b = crate::Core::init(tmp.path().join("B")).unwrap();
+        for core in [&a, &b] {
+            core.vault.lock().create("master password").unwrap();
+        }
+        let path = tmp.path().join("manual.rookerybackup");
+        let password = Some("backup password");
+        let login = a.save_identity(crate::tests::identity("SSH"), Some("initial"), None, None, None).unwrap();
+        let id = login.secret_id("password");
+        a.backup.export_file(&path, password).unwrap();
+        b.backup.import_file(&path, password, ImportMode::Merge).unwrap();
+        a.delete_identity(&login.id).unwrap();
+        b.save_identity(login.clone(), Some("hidden edit"), None, None, None).unwrap();
+        b.backup.export_file(&path, password).unwrap();
+        a.backup.import_file(&path, password, ImportMode::Merge).unwrap();
+        let earlier = a.backup.status().unwrap().conflicts.pop().unwrap();
+        b.save_identity(login.clone(), Some("later edit"), None, None, None).unwrap();
+        b.backup.export_file(&path, password).unwrap();
+        a.backup.import_file(&path, password, ImportMode::Merge).unwrap();
+        let alternatives = a.backup.status().unwrap().conflicts;
+        assert_eq!(alternatives.len(), 2);
+        assert!(alternatives[0].source.contains("Latest"));
+        assert!(alternatives[1].source.contains("Earlier"));
+        assert_eq!(alternatives[1].token, earlier.token);
+        let pending = &alternatives[0];
+        assert_eq!(pending.local, "Deleted");
+        assert!(!a.vault.lock().has(&id));
+        let settings = a.db.get_setting::<serde_json::Value>("backup.server_history").unwrap();
+        assert!(!serde_json::to_string(&settings).unwrap().contains("hidden edit"));
+        a.backup.resolve_conflict(&pending.token, false).unwrap();
+        assert!(a.backup.status().unwrap().conflicts.is_empty());
+        let snapshot = std::fs::read_dir(a.data_dir.join("merge-recovery")).unwrap()
+            .map(|entry|entry.unwrap().path()).find(|p| {
+                let bytes = std::fs::read(p).unwrap();
+                assert!(!String::from_utf8_lossy(&bytes).contains("hidden edit"));
+                a.backup.decrypt(&bytes, None).unwrap().1.recovery_conflicts.is_some_and(|v|v.as_object().unwrap().len()==2)
+            }).unwrap();
+        a.backup.import_file(&snapshot, None, ImportMode::Replace).unwrap();
+        assert!(a.backup.resolve_conflict(&pending.token, true).is_err());
+        let fresh = &a.backup.status().unwrap().conflicts[0];
+        a.backup.resolve_conflict(&fresh.token, true).unwrap();
+        assert_eq!(a.vault.lock().get(&id).unwrap().unwrap().as_str(), "later edit");
+        a.backup.import_file(&path, password, ImportMode::Merge).unwrap();
+        assert!(a.backup.status().unwrap().conflicts.is_empty());
+    }
+
+    #[test]
+    fn restoring_a_disputed_group_restores_its_child_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = crate::Core::init(tmp.path().join("A")).unwrap();
+        let b = crate::Core::init(tmp.path().join("B")).unwrap();
+        for core in [&a, &b] {
+            core.vault.lock().create("master password").unwrap();
+        }
+        let path = tmp.path().join("manual.rookerybackup");
+        let password = Some("backup password");
+        let mut parent = a.db.save_group(crate::db::tests::group("Parent", None)).unwrap();
+        let child = a.db.save_group(crate::db::tests::group("Child", Some(&parent.id))).unwrap();
+        let mut server = host("web", "Web", 1);
+        server.group_id = Some(parent.id.clone());
+        a.db.put_host(&server).unwrap();
+        a.backup.export_file(&path, password).unwrap();
+        b.backup.import_file(&path, password, ImportMode::Merge).unwrap();
+        b.db.delete_group(&parent.id).unwrap();
+        parent.name = "Renamed".into();
+        a.db.save_group(parent.clone()).unwrap();
+        a.backup.export_file(&path, password).unwrap();
+        b.backup.import_file(&path, password, ImportMode::Merge).unwrap();
+        let pending = b.backup.status().unwrap().conflicts;
+        assert_eq!(pending.len(), 1);
+        b.backup.resolve_conflict(&pending[0].token, true).unwrap();
+        assert_eq!(b.db.get_host("web").unwrap().group_id, Some(parent.id.clone()));
+        assert_eq!(b.db.get_group(&child.id).unwrap().unwrap().parent_id, Some(parent.id));
+    }
+
+    #[test]
+    fn conflicting_group_moves_and_duplicate_aliases_are_recoverable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let device = |name: &str| {
+            let core = crate::Core::init(tmp.path().join(name)).unwrap();
+            core.vault.lock().create("master password").unwrap();
+            core
+        };
+        let a = device("A");
+        let b = device("B");
+        let path = tmp.path().join("manual.rookerybackup");
+        let password = Some("backup password");
+        let mut first = a.db.save_group(crate::db::tests::group("First", None)).unwrap();
+        let mut second = a.db.save_group(crate::db::tests::group("Second", None)).unwrap();
+        a.backup.export_file(&path, password).unwrap();
+        b.backup.import_file(&path, password, ImportMode::Merge).unwrap();
+        first.parent_id = Some(second.id.clone());
+        second.parent_id = Some(first.id.clone());
+        a.db.save_group(first.clone()).unwrap();
+        b.db.save_group(second.clone()).unwrap();
+        a.db.save_snippet(crate::db::tests::snippet("Remote", Some("run"))).unwrap();
+        let mut local = b.db.save_snippet(crate::db::tests::snippet("Local", Some("run"))).unwrap();
+        a.backup.export_file(&path, password).unwrap();
+        b.backup.import_file(&path, password, ImportMode::Merge).unwrap();
+        assert!(b.db.get_group(&first.id).unwrap().unwrap().parent_id.is_none());
+        assert_eq!(b.db.list_snippets().unwrap().len(), 2);
+        let status = b.backup.status().unwrap();
+        assert_eq!(status.conflicts.len(), 2);
+        for conflict in &status.conflicts {
+            assert!(b.backup.resolve_conflict(&conflict.token, true).is_err());
+        }
+        second.parent_id = None;
+        b.db.save_group(second).unwrap();
+        local.alias = Some("other".into());
+        b.db.save_snippet(local).unwrap();
+        for conflict in &status.conflicts {
+            b.backup.resolve_conflict(&conflict.token, true).unwrap();
+        }
+        assert!(b.backup.status().unwrap().conflicts.is_empty());
+        assert_eq!(b.db.get_group(&first.id).unwrap().unwrap().parent_id, first.parent_id);
+        assert!(b.db.list_snippets().unwrap().iter().any(|s|s.name=="Remote" && s.alias.as_deref()==Some("run")));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn offline_login_group_snippet_and_database_changes_survive_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let device = |name: &str| {
+            let core = crate::Core::init(tmp.path().join(name)).unwrap();
+            core.vault.lock().create("master password").unwrap();
+            core.backup.set_password("same sync password").unwrap();
+            core.backup.set_config(Some(shared.to_string_lossy().into()), true, name.into()).unwrap();
+            core
+        };
+        let a = device("Mac");
+        let b = device("Office");
+        let login = a.save_identity(crate::tests::identity("SSH"), Some("initial"), None, None, None).unwrap();
+        let conn = a.save_db_connection(crate::db::tests::db_conn("SQL"), Some("db-initial")).unwrap();
+        let mut group = a.db.save_group(crate::db::tests::group("Group", None)).unwrap();
+        let mut snip = a.db.save_snippet(crate::db::tests::snippet("Deploy", None)).unwrap();
+        a.backup.sync_now(false).await.unwrap();
+        b.backup.sync_now(false).await.unwrap();
+        let mut other_group = group.clone();
+        other_group.color = "#123456".into();
+        other_group.auto_sync_enabled = true;
+        b.db.save_group(other_group).unwrap();
+        group.name = "Renamed".into();
+        a.db.save_group(group).unwrap();
+        a.save_identity(login.clone(), Some("mac-secret"), Some("mac-key"), Some("mac-phrase"), Some("mac-sudo")).unwrap();
+        b.save_identity(login.clone(), Some("office-secret"), None, None, None).unwrap();
+        a.save_db_connection(conn.clone(), Some("mac-db-secret")).unwrap();
+        let mut other_conn = conn.clone();
+        other_conn.address = "another.example".into();
+        b.save_db_connection(other_conn, None).unwrap();
+        a.db.delete_snippet(&snip.id).unwrap();
+        snip.command = "private-command".into();
+        b.db.save_snippet(snip.clone()).unwrap();
+        a.backup.sync_now(false).await.unwrap();
+        let status = b.backup.sync_now(false).await.unwrap();
+        assert_eq!(status.conflicts.len(), 3, "{:?}", status.peers);
+        let rendered = serde_json::to_string(&status).unwrap();
+        for value in ["mac-secret", "mac-key", "mac-phrase", "mac-sudo", "office-secret", "mac-db-secret", "private-command"] {
+            assert!(!rendered.contains(value));
+        }
+        assert_eq!(b.vault.lock().get(&login.secret_id("password")).unwrap().unwrap().as_str(), "office-secret");
+        assert_eq!(b.vault.lock().get(&conn.secret_id()).unwrap().unwrap().as_str(), "db-initial");
+        let merged = b.db.list_groups().unwrap().pop().unwrap();
+        assert_eq!((&*merged.name, &*merged.color, merged.auto_sync_enabled), ("Renamed", "#123456", true));
+        drop(b);
+        let b = crate::Core::init(tmp.path().join("Office")).unwrap();
+        assert!(b.backup.status().unwrap().conflicts.is_empty());
+        b.vault.lock().unlock_master("master password").unwrap();
+        assert_eq!(b.backup.status().unwrap().conflicts.len(), 3);
+        for conflict in status.conflicts {
+            b.backup.resolve_conflict(&conflict.token, !conflict.name.contains("Deploy")).unwrap();
+        }
+        b.backup.sync_now(false).await.unwrap();
+        assert!(a.backup.sync_now(false).await.unwrap().conflicts.is_empty());
+        for core in [&a, &b] {
+            let vault = core.vault.lock();
+            for (kind, value) in [("password","mac-secret"), ("key","mac-key"), ("passphrase","mac-phrase"), ("sudo","mac-sudo")] {
+                assert_eq!(vault.get(&login.secret_id(kind)).unwrap().unwrap().as_str(), value);
+            }
+            assert_eq!(vault.get(&conn.secret_id()).unwrap().unwrap().as_str(), "mac-db-secret");
+            assert_eq!(core.db.get_db_connection(&conn.id).unwrap().address, conn.address);
+            assert_eq!(core.db.list_snippets().unwrap()[0].command, "private-command");
+        }
+        assert!(!a.db.list_groups().unwrap()[0].auto_sync_enabled);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn offline_server_edits_merge_without_losing_either_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let device = |name: &str| {
+            let core = crate::Core::init(tmp.path().join(name)).unwrap();
+            core.vault.lock().create("master password").unwrap();
+            core.backup.set_password("same sync password").unwrap();
+            core.backup.set_config(Some(shared.to_string_lossy().into()), true, name.into()).unwrap();
+            core
+        };
+        let a = device("Mac");
+        let b = device("Office");
+        let mut mac = a.db.save_host(host("", "web", 0)).unwrap();
+        let mut tunnel = crate::db::tests::db_conn("Tunnel");
+        tunnel.via = DbVia::Ssh;
+        tunnel.host_id = Some(mac.id.clone());
+        let tunnel = a.save_db_connection(tunnel, Some("db secret")).unwrap();
+        a.backup.sync_now(false).await.unwrap();
+        b.backup.sync_now(false).await.unwrap();
+        let mut office = mac.clone();
+        mac.name = "renamed".into();
+        office.port = 2222;
+        a.db.save_host(mac.clone()).unwrap();
+        b.db.save_host(office).unwrap();
+        a.backup.sync_now(false).await.unwrap();
+        b.backup.sync_now(false).await.unwrap();
+        a.backup.sync_now(false).await.unwrap();
+        for core in [&a, &b] {
+            let merged = core.db.get_host(&mac.id).unwrap();
+            assert_eq!((merged.name.as_str(), merged.port), ("renamed", 2222));
+        }
+
+        let mut left = a.db.get_host(&mac.id).unwrap();
+        let mut right = b.db.get_host(&mac.id).unwrap();
+        left.port = 3333;
+        right.port = 4444;
+        a.db.save_host(left).unwrap();
+        b.db.save_host(right).unwrap();
+        a.backup.sync_now(false).await.unwrap();
+        let status = b.backup.sync_now(false).await.unwrap();
+        assert_eq!(status.conflicts.len(), 1, "{status:?}");
+        assert_eq!(b.db.get_host(&mac.id).unwrap().port, 4444);
+        let token = &status.conflicts[0].token;
+        assert!(b.backup.resolve_conflict(token, true).unwrap().conflicts.is_empty());
+        assert!(b.backup.resolve_conflict(token, true).is_err());
+        b.backup.sync_now(false).await.unwrap();
+        assert!(a.backup.sync_now(false).await.unwrap().conflicts.is_empty());
+        assert_eq!(a.db.get_host(&mac.id).unwrap().port, 3333);
+        assert_eq!(b.db.get_host(&mac.id).unwrap().port, 3333);
+
+        a.db.delete_host(&mac.id).unwrap();
+        let mut edited = b.db.get_host(&mac.id).unwrap();
+        edited.name = "survived".into();
+        b.db.save_host(edited).unwrap();
+        a.backup.sync_now(false).await.unwrap();
+        let status = b.backup.sync_now(false).await.unwrap();
+        assert_eq!(b.db.get_db_connection(&tunnel.id).unwrap().host_id, Some(mac.id.clone()));
+        assert_eq!(status.conflicts[0].incoming, "Deleted");
+        b.backup.resolve_conflict(&status.conflicts[0].token, false).unwrap();
+        b.backup.sync_now(false).await.unwrap();
+        a.backup.sync_now(false).await.unwrap();
+        assert_eq!(a.db.get_host(&mac.id).unwrap().name, "survived");
+        assert_eq!(a.db.get_db_connection(&tunnel.id).unwrap().host_id, Some(mac.id.clone()));
+    }
+
+    #[test]
+    fn resolving_a_server_after_group_deletion_keeps_trust_local_until_review() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = crate::Core::init(tmp.path().join("a")).unwrap();
+        let b = crate::Core::init(tmp.path().join("b")).unwrap();
+        for core in [&a, &b] {
+            core.vault.lock().create("master password").unwrap();
+        }
+        let path = tmp.path().join("a.rookerybackup");
+        let password = Some("backup password");
+        let mut group = crate::db::tests::group("Web", None);
+        group.id = "group".into();
+        group.updated_at = 1;
+        a.db.put_group(&group).unwrap();
+        let mut server = host("web", "web", 10);
+        server.group_id = Some(group.id.clone());
+        a.db.put_host(&server).unwrap();
+        a.backup.export_file(&path, password).unwrap();
+        b.backup.import_file(&path, password, ImportMode::Merge).unwrap();
+        b.db.put_known_host(&KnownHost {
+            host_id: "web".into(), key_type: "ssh-ed25519".into(),
+            fingerprint: "original".into(), first_seen: 1, last_seen: 1,
+        }).unwrap();
+        b.db.delete_group(&group.id).unwrap();
+        server.port = 2222;
+        a.db.save_host(server).unwrap();
+        a.db.trust_host_key("web", "ssh-ed25519", "other destination").unwrap();
+        a.backup.export_file(&path, password).unwrap();
+        b.backup.import_file(&path, password, ImportMode::Merge).unwrap();
+        let status = b.backup.status().unwrap();
+        assert_eq!(status.conflicts.len(), 1);
+        assert_eq!(b.db.get_known_host("web").unwrap().unwrap().fingerprint, "original");
+        b.backup.resolve_conflict(&status.conflicts[0].token, true).unwrap();
+        let chosen = b.db.get_host("web").unwrap();
+        assert!(b.db.get_known_host("web").unwrap().is_none());
+        assert_eq!(chosen.port, 2222);
+        assert!(chosen.group_id.is_none());
+    }
+
+    #[test]
+    fn legacy_merge_and_recovery_survive_restart_and_failed_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = crate::Core::init(tmp.path()).unwrap();
+        core.vault.lock().create("master password").unwrap();
+        core.db.put_host(&host("one", "local-only", 10)).unwrap();
+        let path = tmp.path().join("legacy.rookerybackup");
+        let old = Payload {
+            format: FORMAT.into(), version: 1,
+            hosts: vec![host("one", "legacy", 20), host("two", "second", 30)],
+            ..Default::default()
+        };
+        let plain = serde_json::to_vec(&old).unwrap();
+        assert!(!String::from_utf8_lossy(&plain).contains("server_versions"));
+        let salt = random::<16>();
+        let key = derive("old password", &salt, KDF).unwrap();
+        let file = seal_file(&plain, &key, &B64.encode(salt), "old", "Office").unwrap();
+        std::fs::write(&path, file).unwrap();
+        let dir = tmp.path().join("merge-recovery");
+        std::fs::write(&dir, "blocked").unwrap();
+        assert!(core.backup.import_file(&path, Some("old password"), ImportMode::Merge).is_err());
+        assert!(core.db.get_host("two").is_err());
+        assert_eq!(core.db.get_host("one").unwrap().name, "local-only");
+        assert!(core.backup.status().unwrap().conflicts.is_empty());
+        std::fs::remove_file(&dir).unwrap();
+        core.backup.import_file(&path, Some("old password"), ImportMode::Merge).unwrap();
+        assert_eq!(core.db.get_host("two").unwrap().name, "second");
+        let recovery = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        assert!(!String::from_utf8_lossy(&std::fs::read(&recovery).unwrap()).contains("local-only"));
+        drop(core);
+        let core = crate::Core::init(tmp.path()).unwrap();
+        core.vault.lock().unlock_master("master password").unwrap();
+        let status = core.backup.status().unwrap();
+        assert_eq!(status.conflicts.len(), 1);
+        let stale = &status.conflicts[0].token;
+        core.db.put_host(&host("one", "changed again", 50)).unwrap();
+        assert!(core.backup.resolve_conflict(stale, true).is_err());
+        let fresh = core.backup.status().unwrap();
+        assert_ne!(fresh.conflicts[0].token, *stale);
+        core.backup.resolve_conflict(&fresh.conflicts[0].token, true).unwrap();
+        assert_eq!(core.db.get_host("one").unwrap().name, "legacy");
+        assert_eq!(core.backup.inspect_file(&recovery, None).unwrap().hosts, 1);
+        core.backup.import_file(&recovery, None, ImportMode::Replace).unwrap();
+        assert_eq!(core.db.get_host("one").unwrap().name, "local-only");
+        assert!(core.db.get_host("two").is_err());
     }
 
     /// Two app instances ("PC" and "Laptop") sharing one sync folder, like Google Drive would.

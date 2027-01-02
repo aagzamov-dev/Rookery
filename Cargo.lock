@@ -4533,6 +4533,7 @@ dependencies = [
  "portable-pty",
  "rand 0.10.3",
  "rand 0.8.8",
+ "reqwest",
  "ring",
  "rusqlite",
  "rusqlite_migration",

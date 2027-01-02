@@ -261,8 +261,11 @@ function TitleBar({ onQuickConnect }: { onQuickConnect: (d: HostDraft) => void }
 function BackupChip() {
   const status = useBackup((s) => s.status);
   const notice = useBackup((s) => s.notice);
-  const lastSyncAt = !notice && status?.config.folder && !status.syncing && !status.last_error && status.has_password
-    ? status.last_sync_at
+  const conflicts = status?.conflicts.length ?? 0;
+  const drive = status?.drive;
+  const source = status?.config.folder ? status : drive?.connected ? drive : null;
+  const lastSyncAt = !conflicts && !notice && source && !source.syncing && !source.last_error && status?.has_password
+    ? source.last_sync_at
     : null;
   const now = useDisplayTime(!!lastSyncAt, 30_000);
   // "3 added from Laptop" fades after a few seconds.
@@ -275,7 +278,15 @@ function BackupChip() {
   const cfg = status?.config;
   let text = "Local only · not backed up";
   let tone = "bg-panel2 text-muted";
-  if (notice) {
+  if (conflicts) {
+    text = `${conflicts} sync conflict${conflicts === 1 ? "" : "s"}`;
+    tone = "bg-[#44391A] text-[#F7CB6A]";
+  } else if (drive?.syncing) {
+    text = "Syncing Drive…";
+  } else if (drive?.connected && drive.last_error) {
+    text = "Drive sync problem";
+    tone = "bg-[#33232A] text-prod-fg";
+  } else if (notice) {
     text = `Synced · ${summaryText(notice.summary)}`;
     tone = "bg-[#1e3d33] text-[#86E0B6]";
   } else if (cfg?.folder && status) {
@@ -288,11 +299,13 @@ function BackupChip() {
       tone = "bg-[#44391A] text-[#F7CB6A]";
     } else if (lastSyncAt) text = `Synced ${ago(lastSyncAt, now)}`;
     else text = "Sync on";
+  } else if (drive?.connected) {
+    text = lastSyncAt ? `Drive synced ${ago(lastSyncAt, now)}` : "Drive connected";
   }
   return (
     <button
       onClick={() => useTabs.getState().openPage("backup")}
-      title={status?.last_error ?? "Backup & sync"}
+      title={drive?.last_error ?? status?.last_error ?? "Backup & sync"}
       className={clsx("flex-none rounded-full px-2.5 py-1 text-xs hover:brightness-110", tone)}
     >
       {text}
